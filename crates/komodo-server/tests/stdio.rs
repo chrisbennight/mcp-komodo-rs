@@ -131,6 +131,7 @@ async fn stdio_reads_with_log_filter(filter: &str, profile: &str) {
             .await
             .unwrap();
         let response = reply(&mut output).await;
+        assert!(response["result"].get("resultType").is_none(), "{response}");
         if id == 3 {
             assert_eq!(response["result"]["structuredContent"]["reachable"], true);
             assert_eq!(response["result"]["structuredContent"]["version"], "2.1.2");

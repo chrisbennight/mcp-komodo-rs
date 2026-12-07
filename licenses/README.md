@@ -11,8 +11,8 @@ their exact published source revision, obtained from `.cargo_vcs_info.json`.
 Each override is tied to a package version and revision; an upgrade needs a
 new review. The sse-stream manifest offers MIT or Apache-2.0 but supplies neither
 text, so its bundle includes the canonical Apache-2.0 text and source attribution.
-The rmcp upstream license describes a licensing transition; its entire notice
-is preserved rather than replacing it with the manifest's shorter declaration.
+The rmcp crate's own license file describes a licensing transition; its entire
+notice is packaged rather than replaced with the manifest's shorter declaration.
 
 This archive covers Rust package notices. It does not replace review of native
 library obligations or the base image's distribution terms. Keep the source
