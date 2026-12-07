@@ -558,5 +558,7 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert!(body["result"].is_null(), "{body}");
+        // -32022 is the MCP error for an unsupported protocol version.
+        assert_eq!(body["error"]["code"], -32022, "{body}");
     }
 }
