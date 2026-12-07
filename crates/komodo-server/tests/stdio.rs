@@ -163,6 +163,84 @@ async fn stdio_reads_with_log_filter(filter: &str, profile: &str) {
 }
 
 #[tokio::test]
+async fn mcp_2026_07_28_requests_are_served_without_initialize() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/read"))
+        .and(body_partial_json(json!({"type":"GetVersion"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"version":"2.1.2"})))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_komodo-mcp-rs"))
+        .arg("--stdio")
+        .env_clear()
+        .env("KOMODO_MCP_READ_API_KEY", "synthetic-read-key")
+        .env("KOMODO_MCP_READ_API_SECRET", "synthetic-read-secret")
+        .env("KOMODO_MCP_UPSTREAM_URL", upstream.uri())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let meta = |version: &str| {
+        json!({
+            "io.modelcontextprotocol/protocolVersion":version,
+            "io.modelcontextprotocol/clientCapabilities":{}
+        })
+    };
+    for (id, request) in [
+        (
+            1,
+            json!({"method":"tools/list","params":{"_meta":meta("2026-07-28")}}),
+        ),
+        (
+            2,
+            json!({"method":"tools/call","params":{
+                "name":"system.status","arguments":{},"_meta":meta("2026-07-28")}}),
+        ),
+        (
+            3,
+            json!({"method":"tools/list","params":{"_meta":meta("2099-01-01")}}),
+        ),
+    ] {
+        let mut request = request;
+        request["jsonrpc"] = json!("2.0");
+        request["id"] = json!(id);
+        input
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let response = reply(&mut output).await;
+        assert_eq!(response["id"], id, "{response}");
+        match id {
+            1 => {
+                assert_eq!(response["result"]["resultType"], "complete", "{response}");
+                let tools = response["result"]["tools"].as_array().expect("tools");
+                assert!(tools.iter().any(|tool| tool["name"] == "system.status"));
+            }
+            2 => {
+                assert_eq!(response["result"]["resultType"], "complete", "{response}");
+                assert_eq!(
+                    response["result"]["structuredContent"],
+                    json!({"version":"2.1.2","reachable":true})
+                );
+            }
+            _ => assert_eq!(response["error"]["code"], -32022, "{response}"),
+        }
+    }
+    drop(input);
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[tokio::test]
 async fn invalid_initialize_never_echoes_peer_data_in_errors() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_komodo-mcp-rs"))
         .arg("--stdio")
