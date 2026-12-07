@@ -20,8 +20,8 @@ use komodo_mcp::{KomodoMcp, execution::ExecutionBudget};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
     model::{
-        CallToolRequestParams, CallToolResult, CustomRequest, CustomResult, ListToolsResult,
-        PaginatedRequestParams, ServerInfo,
+        CallToolRequestParams, CallToolResponse, CustomRequest, CustomResult, ListToolsResult,
+        PaginatedRequestParams, ProtocolVersion, ServerConfig,
     },
     service::RequestContext,
 };
@@ -144,8 +144,12 @@ pub(crate) struct ScopedMcp {
 }
 
 impl ServerHandler for ScopedMcp {
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         self.handler.get_info()
+    }
+
+    fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
+        self.handler.supported_protocol_versions()
     }
 
     async fn list_tools(
@@ -160,7 +164,7 @@ impl ServerHandler for ScopedMcp {
         &self,
         params: CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResponse, ErrorData> {
         let lease = context
             .extensions
             .get::<Parts>()

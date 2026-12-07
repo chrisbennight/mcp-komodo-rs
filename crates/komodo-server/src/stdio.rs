@@ -4,7 +4,7 @@ use std::{io, sync::Arc, time::Duration};
 
 use rmcp::{
     RoleServer,
-    model::{ClientJsonRpcMessage, JsonRpcMessage, RequestId, ServerJsonRpcMessage},
+    model::{ClientJsonRpcMessage, ClientRequest, JsonRpcMessage, RequestId, ServerJsonRpcMessage},
     transport::Transport,
 };
 use tokio::{
@@ -21,12 +21,18 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// A partial input buffer survives cancellation of `receive`. Requests remain
 /// counted until their response has been written, so a blocked stdout cannot
 /// accumulate an unbounded response queue. This transport is local-only.
+///
+/// The server speaks MCP 2025-11-25, whose lifecycle starts with `initialize`;
+/// only `ping` may come first. Any other request before `initialize` closes
+/// the stream, so the server reports an initialization failure and writes
+/// nothing back to the peer.
 pub struct BoundedStdio<R, W> {
     read: BufReader<R>,
     line: Vec<u8>,
     write: Arc<Mutex<W>>,
     pending: Arc<std::sync::Mutex<Vec<RequestId>>>,
     closed: bool,
+    initialized: bool,
 }
 
 impl<R: AsyncRead, W> BoundedStdio<R, W> {
@@ -38,6 +44,7 @@ impl<R: AsyncRead, W> BoundedStdio<R, W> {
             write: Arc::new(Mutex::new(write)),
             pending: Arc::default(),
             closed: false,
+            initialized: false,
         }
     }
 }
@@ -100,6 +107,16 @@ where
         let message = serde_json::from_slice::<ClientJsonRpcMessage>(&self.line).ok();
         self.line.clear();
         if let Some(JsonRpcMessage::Request(request)) = &message {
+            if !self.initialized {
+                match request.request {
+                    ClientRequest::InitializeRequest(_) => self.initialized = true,
+                    ClientRequest::PingRequest(_) => {}
+                    _ => {
+                        self.closed = true;
+                        return None;
+                    }
+                }
+            }
             let mut pending = self.pending.lock().expect("pending request lock");
             if pending.len() >= MAX_PENDING_REQUESTS || pending.contains(&request.id) {
                 self.closed = true;
@@ -188,6 +205,30 @@ mod tests {
             }
             assert_eq!(transport.receive().await.is_some(), release);
         }
+    }
+
+    #[tokio::test]
+    async fn requests_before_initialize_close_the_stream_except_ping() {
+        let ping = "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":1}\n";
+        let list = "{\"jsonrpc\":\"2.0\",\"method\":\"tools/list\",\"id\":2}\n";
+        let mut transport = BoundedStdio::new(
+            std::io::Cursor::new(format!("{ping}{list}{ping}")),
+            tokio::io::sink(),
+        );
+        assert!(transport.receive().await.is_some());
+        assert!(transport.receive().await.is_none());
+        assert!(transport.receive().await.is_none());
+
+        let initialize = "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":3,\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"0\"}}}\n";
+        let mut transport = BoundedStdio::new(
+            std::io::Cursor::new(format!("{initialize}{list}")),
+            tokio::io::sink(),
+        );
+        assert!(transport.receive().await.is_some());
+        assert!(matches!(
+            transport.receive().await,
+            Some(JsonRpcMessage::Request(_))
+        ));
     }
 
     #[tokio::test]
