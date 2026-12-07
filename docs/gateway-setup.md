@@ -72,6 +72,19 @@ blindly to make a mismatch disappear. Re-preview the complete intended manifest 
 resolve quarantine findings before requesting publication approval. Preserve
 unrelated manifests and use the control plane's current revision precondition.
 
+Tool names use underscores, not dots (for example `stacks_deploy`), so the
+server's own names match `^[a-zA-Z0-9_-]{1,64}$`, which some clients require.
+A gateway-qualified name such as `komodo.stacks_deploy` still
+contains the gateway's dot separator. Clients with that rule can use it only if
+the gateway presents tool names without dots.
+
+Earlier images published dotted names such as `stacks.deploy`. When a gateway
+that admitted the dotted names moves to an image with underscore names, every
+tool in the selected profile is new to it: admit all of them again under their
+new names and update any authorization rule that names a Komodo tool as part of
+the same upgrade. Until then the gateway hides or quarantines the whole Komodo
+catalog.
+
 When using a reduced HTTP capability profile, pass the same `--tool-profile`
 value to both metadata export commands and the serving process. A full scaffold
 does not describe a restricted deployment. The gateway still applies user policy
@@ -92,7 +105,7 @@ and factual behavior without importing library-authored policy requirements.
 First check `/healthz` or run `komodo-mcp-rs --healthcheck`. Success proves only
 that the process is serving requests. Through your configured gateway and MCP
 client, connect (with `initialize` on MCP `2025-11-25`; MCP `2026-07-28` needs
-none), list tools, then call `system.status` with
+none), list tools, then call `system_status` with
 `{}`. This is the first check that exercises upstream read credentials. Confirm
 an unauthorized identity cannot invoke a mutation before enabling operational
 use. Test mutations only against disposable resources. Follow

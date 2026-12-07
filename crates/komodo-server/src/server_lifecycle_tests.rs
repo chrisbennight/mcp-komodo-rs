@@ -402,7 +402,7 @@ async fn literal_tokens_use_authenticated_native_files_in_both_directions() {
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     let arguments = json!({"selector":"stack","secret":{"source":"custom","file":upload["file"]}});
     let written = fixture
-        .json_response(fixture.request("stacks.webhook.secret.write", &arguments))
+        .json_response(fixture.request("stacks_webhook_secret_write", &arguments))
         .await;
     assert_eq!(
         written["result"]["structuredContent"]["applied"],
@@ -410,11 +410,11 @@ async fn literal_tokens_use_authenticated_native_files_in_both_directions() {
     );
     assert!(!written.to_string().contains("fixture-write-token"));
     let replay = fixture
-        .json_response(fixture.request("stacks.webhook.secret.write", &arguments))
+        .json_response(fixture.request("stacks_webhook_secret_write", &arguments))
         .await;
     assert!(replay.get("error").is_some());
     let read = fixture
-        .json_response(fixture.request("stacks.webhook.secret.read", &json!({"selector":"stack"})))
+        .json_response(fixture.request("stacks_webhook_secret_read", &json!({"selector":"stack"})))
         .await;
     assert!(!read.to_string().contains("fixture-read-token"));
     assert_eq!(read["result"]["structuredContent"]["valueAvailable"], true);
@@ -473,7 +473,7 @@ async fn authenticated_http_content_reads_work_without_administrative_credential
     let response = fixture
         .router
         .clone()
-        .oneshot(fixture.request("stacks.environment.read", &json!({"selector":"stack"})))
+        .oneshot(fixture.request("stacks_environment_read", &json!({"selector":"stack"})))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -487,7 +487,7 @@ async fn authenticated_http_content_reads_work_without_administrative_credential
     let response = fixture
         .router
         .clone()
-        .oneshot(fixture.request("stacks.stop", &json!({"selector":"stack"})))
+        .oneshot(fixture.request("stacks_stop", &json!({"selector":"stack"})))
         .await
         .unwrap();
     let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
@@ -506,13 +506,13 @@ async fn authenticated_http_content_reads_work_without_administrative_credential
 #[tokio::test]
 async fn timeout_during_resolution_never_submits_an_action_configuration_or_file_write() {
     for (tool, arguments) in [
-        ("stacks.stop", json!({"selector":"stack"})),
+        ("stacks_stop", json!({"selector":"stack"})),
         (
-            "stacks.environment.write",
+            "stacks_environment_write",
             json!({"selector":"stack","environment":"synthetic"}),
         ),
         (
-            "stacks.file.write",
+            "stacks_file_write",
             json!({"selector":"stack","file_path":"compose.yaml","contents":"synthetic"}),
         ),
     ] {
@@ -550,13 +550,13 @@ async fn dropped_http_future_cancels_resolution_and_new_calls_wait_for_handler_c
         fixture
             .router
             .clone()
-            .oneshot(fixture.request("stacks.stop", &json!({"selector":"stack"}))),
+            .oneshot(fixture.request("stacks_stop", &json!({"selector":"stack"}))),
     );
     fixture.wait_for("ListStacks").await;
     let overloaded = fixture
         .router
         .clone()
-        .oneshot(fixture.request("system.status", &json!({})))
+        .oneshot(fixture.request("system_status", &json!({})))
         .await
         .unwrap();
     assert_eq!(overloaded.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -571,7 +571,7 @@ async fn dropped_http_future_cancels_resolution_and_new_calls_wait_for_handler_c
     let next = fixture
         .router
         .clone()
-        .oneshot(fixture.request("system.status", &json!({})))
+        .oneshot(fixture.request("system_status", &json!({})))
         .await
         .unwrap();
     assert_eq!(
@@ -592,7 +592,7 @@ async fn cancellation_after_submission_keeps_the_outcome_uncertain_and_does_not_
     let response = fixture
         .router
         .clone()
-        .oneshot(fixture.request("stacks.stop", &json!({"selector":"stack"})))
+        .oneshot(fixture.request("stacks_stop", &json!({"selector":"stack"})))
         .await
         .unwrap();
     let body = to_bytes(response.into_body(), 4096).await.unwrap();
@@ -617,7 +617,7 @@ async fn shutdown_cancels_work_and_readiness_without_disabling_liveness() {
         fixture
             .router
             .clone()
-            .oneshot(fixture.request("stacks.stop", &json!({"selector":"stack"}))),
+            .oneshot(fixture.request("stacks_stop", &json!({"selector":"stack"}))),
     );
     fixture.wait_for("ListStacks").await;
     fixture.cancellation.cancel();
@@ -641,7 +641,7 @@ async fn shutdown_cancels_work_and_readiness_without_disabling_liveness() {
     let refused = fixture
         .router
         .clone()
-        .oneshot(fixture.request("system.status", &json!({})))
+        .oneshot(fixture.request("system_status", &json!({})))
         .await
         .unwrap();
     assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);

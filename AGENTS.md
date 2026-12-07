@@ -34,7 +34,7 @@ review.
   gateway identity JWT. Network membership is not authentication.
 - Read and mutation handlers use distinct least-privileged Komodo credentials.
 - Mutations validate their complete bounded input before the upstream call and
-  are never retried. Ambiguous outcomes require `operations.status`
+  are never retried. Ambiguous outcomes require `operations_status`
   reconciliation.
 - Do not add generic create/update/delete. Configuration changes require
   narrow typed partial intents, complete validation before the upstream call,

@@ -146,7 +146,7 @@ async fn exercise_tools(client: &reqwest::Client, url: &str, identity: &str) {
         identity,
         "tools/call",
         json!({
-            "name":"stacks.environment.read", "arguments":{"selector":RESOURCE}
+            "name":"stacks_environment_read", "arguments":{"selector":RESOURCE}
         }),
     )
     .await;
@@ -157,7 +157,7 @@ async fn exercise_tools(client: &reqwest::Client, url: &str, identity: &str) {
         identity,
         "tools/call",
         json!({
-            "name":"stacks.environment.write", "arguments":{"selector":RESOURCE,"environment":WRITE}
+            "name":"stacks_environment_write", "arguments":{"selector":RESOURCE,"environment":WRITE}
         }),
     )
     .await;
@@ -168,7 +168,7 @@ async fn exercise_tools(client: &reqwest::Client, url: &str, identity: &str) {
         identity,
         "tools/call",
         json!({
-            "name":"system.status", "arguments":{}
+            "name":"system_status", "arguments":{}
         }),
     )
     .await;
@@ -217,7 +217,7 @@ async fn exercise_files(client: &reqwest::Client, url: &str, identity: &str) -> 
         identity,
         "tools/call",
         json!({
-            "name":"stacks.webhook.secret.write","arguments":{"selector":RESOURCE,
+            "name":"stacks_webhook_secret_write","arguments":{"selector":RESOURCE,
                 "secret":{"source":"custom","file":upload["result"]["file"]}}
         }),
     )
@@ -230,7 +230,7 @@ async fn exercise_files(client: &reqwest::Client, url: &str, identity: &str) -> 
         identity,
         "tools/call",
         json!({
-            "name":"stacks.webhook.secret.read","arguments":{"selector":RESOURCE}
+            "name":"stacks_webhook_secret_read","arguments":{"selector":RESOURCE}
         }),
     )
     .await;
@@ -272,7 +272,7 @@ async fn exercise_history_files(
         identity,
         "tools/call",
         json!({
-        "name":"operations.status", "arguments":{"operation_id":"history-document"}
+        "name":"operations_status", "arguments":{"operation_id":"history-document"}
         }),
     )
     .await;
@@ -364,7 +364,7 @@ async fn exercise_credential_failure(
         identity,
         "tools/call",
         json!({
-            "name":"stacks.webhook.secret.write", "arguments":{"selector":RESOURCE,
+            "name":"stacks_webhook_secret_write", "arguments":{"selector":RESOURCE,
                 "secret":{"source":"custom","file":failed_upload["result"]["file"]}}
         }),
     )
@@ -378,7 +378,7 @@ async fn exercise_credential_failure(
     let detail = &failure["result"]["structuredContent"]["data"];
     assert_eq!(detail["outcome"], "unknown");
     assert_eq!(detail["retrySafe"], false);
-    assert_eq!(detail["reconcileWith"], "stacks.webhook.secret.read");
+    assert_eq!(detail["reconcileWith"], "stacks_webhook_secret_read");
     assert_eq!(detail["upstream"]["httpStatus"], 503);
     assert_eq!(
         detail["upstream"]["diagnostic"]["trace"][0],

@@ -222,212 +222,212 @@ impl ToolBehavior {
 pub const TOOL_REGISTRY: &[ToolSpec] = &[
     read_spec(
         ToolKind::SystemStatus,
-        "system.status",
+        "system_status",
         "Check Komodo Core reachability and version without returning configuration.",
     ),
     read_spec(
         ToolKind::ServersSearch,
-        "servers.search",
+        "servers_search",
         "Find servers with normalized health and typed Core list facts, including addresses and public keys.",
     ),
     read_spec(
         ToolKind::ServersStatus,
-        "servers.status",
+        "servers_status",
         "Get one server's normalized health and typed Core list facts, including addresses, public keys, and alert metadata.",
     ),
     read_spec(
         ToolKind::ServersNetworksSearch,
-        "servers.networks.search",
+        "servers_networks_search",
         "Search a server's Docker network inventory, retaining names, identifiers, drivers, IPAM subnets and gateways, and attachment flags reported by Core. Results use bounded collection pages.",
     ),
     read_spec(
         ToolKind::ServersNetworksRead,
-        "servers.networks.read",
+        "servers_networks_read",
         "Read a named network on one server with typed IPAM settings, options, labels, and attached endpoint identifiers and MAC, IPv4, and IPv6 addresses reported by Core.",
     ),
     read_spec(
         ToolKind::StacksSearch,
-        "stacks.search",
+        "stacks_search",
         "Find stacks with normalized health and typed Core list facts, including images, placement, and repository provenance.",
     ),
     read_spec(
         ToolKind::StacksStatus,
-        "stacks.status",
+        "stacks_status",
         "Get one stack's normalized health and typed Core list facts, including images, placement, and repository provenance.",
     ),
     read_spec(
         ToolKind::StacksDiagnostics,
-        "stacks.diagnostics",
+        "stacks_diagnostics",
         "Diagnose one stack: state, Docker status text, missing Compose files, per-service image and update signals, and deploy-vs-latest drift. Never returns file contents, environment, or logs.",
     ),
     read_spec(
         ToolKind::StacksConfigRead,
-        "stacks.config.read",
-        "Read one stack's complete ordinary configuration and compatibility summary, including placement, repository references, update settings, file dependencies, Compose, environment, and commands. The literal webhook token is available through stacks.webhook.secret.read native files.",
+        "stacks_config_read",
+        "Read one stack's complete ordinary configuration and compatibility summary, including placement, repository references, update settings, file dependencies, Compose, environment, and commands. The literal webhook token is available through stacks_webhook_secret_read native files.",
     ),
     read_spec(
         ToolKind::StacksComposeRead,
-        "stacks.compose.read",
+        "stacks_compose_read",
         "Read one stack's Compose file contents for a chosen source: configured, latest, or deployed. Returns file paths and full contents; excludes environment and the webhook secret.",
     ),
     read_spec(
         ToolKind::StacksEnvironmentRead,
-        "stacks.environment.read",
+        "stacks_environment_read",
         "Read one stack's environment text as reported by Core.",
     ),
     read_spec(
         ToolKind::StacksCommandsRead,
-        "stacks.commands.read",
+        "stacks_commands_read",
         "Read one stack's stored pre-deploy and post-deploy commands and their working directories.",
     ),
     read_spec(
         ToolKind::StacksWebhookStatus,
-        "stacks.webhook.status",
+        "stacks_webhook_status",
         "Report whether one stack's webhook is enabled, whether it forces deploy, and whether its secret is custom or inherited. Never returns the secret value.",
     ),
     read_spec(
         ToolKind::StacksWebhookSecretRead,
-        "stacks.webhook.secret.read",
+        "stacks_webhook_secret_read",
         "Read one stack's custom webhook token through native file transfer outside model context. An inherited token reports its source and valueAvailable false because the stack API does not return Core's shared token.",
     ),
     read_spec(
         ToolKind::StacksLogsTail,
-        "stacks.logs.tail",
+        "stacks_logs_tail",
         "Tail one stack's container logs (1-5000 lines, up to 50 named services). Returns bounded stdout and stderr as reported by Core; stack configuration has its own typed reads.",
     ),
     read_spec(
         ToolKind::DeploymentsSearch,
-        "deployments.search",
+        "deployments_search",
         "Find deployments with normalized health and typed Core list facts, including image, container name, and placement.",
     ),
     read_spec(
         ToolKind::DeploymentsStatus,
-        "deployments.status",
+        "deployments_status",
         "Get one deployment's normalized health and typed Core list facts, including image and placement.",
     ),
     read_spec(
         ToolKind::BuildsSearch,
-        "builds.search",
+        "builds_search",
         "Find builds with normalized health and typed Core list facts, including version, builder, and repository provenance.",
     ),
     read_spec(
         ToolKind::BuildsStatus,
-        "builds.status",
+        "builds_status",
         "Get one build's normalized health and typed Core list facts, including version and repository provenance.",
     ),
     read_spec(
         ToolKind::ReposSearch,
-        "repos.search",
+        "repos_search",
         "Find managed repositories with normalized health and typed Core list facts, including URLs, branch, placement, and commit provenance.",
     ),
     read_spec(
         ToolKind::ReposStatus,
-        "repos.status",
+        "repos_status",
         "Get one repository's normalized health and typed Core list facts, including URLs, branch, placement, and commit provenance.",
     ),
     read_spec(
         ToolKind::OperationsSearch,
-        "operations.search",
+        "operations_search",
         "Search one bounded operation page, optionally filtering by exact resource target, operation kind, normalized outcome, and start-time range. Retains correlation, initiating user, version, operation-specific data, and configuration history. Ordinary history remains inline; explicit credential fields use native original files.",
     ),
     read_spec(
         ToolKind::OperationsStatus,
-        "operations.status",
+        "operations_status",
         "Get one operation by stable id with outcome, correlation, initiating user, version, commit, operation-specific data, and configuration history. Ordinary history remains inline; explicit credential fields use native original files. Command logs have their own typed read.",
     ),
     read_spec(
         ToolKind::OperationsLogsRead,
-        "operations.logs.read",
+        "operations_logs_read",
         "Read one operation's command logs by its stable id: stage, command, stdout, and stderr per step.",
     ),
     write_spec(
         ToolKind::StacksDeploy,
-        "stacks.deploy",
+        "stacks_deploy",
         "Deploy one existing stack by exact name or id. Never retried.",
         ToolBehavior::mutation().destructive().open_world(),
     ),
     write_spec(
         ToolKind::StacksRestart,
-        "stacks.restart",
+        "stacks_restart",
         "Restart one existing stack by exact name or id. Never retried.",
         ToolBehavior::mutation(),
     ),
     write_spec(
         ToolKind::StacksStop,
-        "stacks.stop",
-        "Stop all services of one existing stack by exact name or id using Komodo's default termination timeout, preserving its containers. Never retried. For ambiguous outcomes, use operations.search to find the operation id, then operations.status to inspect it before deciding whether to submit again.",
+        "stacks_stop",
+        "Stop all services of one existing stack by exact name or id using Komodo's default termination timeout, preserving its containers. Never retried. For ambiguous outcomes, use operations_search to find the operation id, then operations_status to inspect it before deciding whether to submit again.",
         ToolBehavior::mutation().destructive().idempotent(),
     ),
     write_spec(
         ToolKind::DeploymentsDeploy,
-        "deployments.deploy",
+        "deployments_deploy",
         "Deploy one existing deployment by exact name or id. Never retried.",
         ToolBehavior::mutation().destructive().open_world(),
     ),
     write_spec(
         ToolKind::DeploymentsRestart,
-        "deployments.restart",
+        "deployments_restart",
         "Restart one existing deployment by exact name or id. Never retried.",
         ToolBehavior::mutation(),
     ),
     write_spec(
         ToolKind::BuildsRun,
-        "builds.run",
+        "builds_run",
         "Run one existing build by exact name or id. Never retried.",
         ToolBehavior::mutation().open_world(),
     ),
     write_spec(
         ToolKind::BuildsCancel,
-        "builds.cancel",
+        "builds_cancel",
         "Cancel one active build by exact name or id. Never retried.",
         ToolBehavior::mutation().destructive().idempotent(),
     ),
     write_spec(
         ToolKind::ReposPull,
-        "repos.pull",
+        "repos_pull",
         "Pull one managed repository by exact name or id. Never retried.",
         ToolBehavior::mutation().destructive().open_world(),
     ),
     write_spec(
         ToolKind::StacksConfigPatch,
-        "stacks.config.patch",
-        "Patch supplied structural fields (file mode, run directory, file paths, env-file path); omitted fields stay unchanged and an empty file_paths list clears the list. Does not deploy. Komodo may retain submitted configuration. Never retried. Returns applied field names, not values; reconcile with stacks.config.read.",
+        "stacks_config_patch",
+        "Patch supplied structural fields (file mode, run directory, file paths, env-file path); omitted fields stay unchanged and an empty file_paths list clears the list. Does not deploy. Komodo may retain submitted configuration. Never retried. Returns applied field names, not values; reconcile with stacks_config_read.",
         ToolBehavior::mutation().destructive(),
     ),
     write_spec(
         ToolKind::StacksComposeWrite,
-        "stacks.compose.write",
-        "Replace the entire inline Compose text; empty contents clears it. Source mode determines whether inline content is used; this does not change mode or deploy. Komodo may retain submitted configuration. Never retried. Returns applied field names, not contents; reconcile with stacks.compose.read using source configured.",
+        "stacks_compose_write",
+        "Replace the entire inline Compose text; empty contents clears it. Source mode determines whether inline content is used; this does not change mode or deploy. Komodo may retain submitted configuration. Never retried. Returns applied field names, not contents; reconcile with stacks_compose_read using source configured.",
         ToolBehavior::mutation().destructive(),
     ),
     write_spec(
         ToolKind::StacksEnvironmentWrite,
-        "stacks.environment.write",
-        "Replace the entire environment text, not individual variables; an empty string clears it. Updates configuration without deploying. Komodo may retain submitted configuration. Never retried. Returns applied field names, not values; reconcile with stacks.environment.read.",
+        "stacks_environment_write",
+        "Replace the entire environment text, not individual variables; an empty string clears it. Updates configuration without deploying. Komodo may retain submitted configuration. Never retried. Returns applied field names, not values; reconcile with stacks_environment_read.",
         ToolBehavior::mutation().destructive(),
     ),
     write_spec(
         ToolKind::StacksCommandsWrite,
-        "stacks.commands.write",
-        "Replace each supplied pre-deploy or post-deploy command; omitted commands stay unchanged and an empty command clears its text. Stores commands for later deployment with upstream execution privileges; does not execute or deploy now. Komodo may retain submitted configuration. Never retried. Returns applied field names, not values; reconcile with stacks.commands.read.",
+        "stacks_commands_write",
+        "Replace each supplied pre-deploy or post-deploy command; omitted commands stay unchanged and an empty command clears its text. Stores commands for later deployment with upstream execution privileges; does not execute or deploy now. Komodo may retain submitted configuration. Never retried. Returns applied field names, not values; reconcile with stacks_commands_read.",
         ToolBehavior::mutation().destructive(),
     ),
     write_spec(
         ToolKind::StacksFileWrite,
-        "stacks.file.write",
-        "Replace one file's contents in files-on-host or repo mode; an empty string writes an empty file. Komodo owns file-path and mode enforcement. Komodo may retain submitted configuration. Never retried. Returns target, applied field, file path, and an operation id, not contents; reconcile with operations.status before further actions.",
+        "stacks_file_write",
+        "Replace one file's contents in files-on-host or repo mode; an empty string writes an empty file. Komodo owns file-path and mode enforcement. Komodo may retain submitted configuration. Never retried. Returns target, applied field, file path, and an operation id, not contents; reconcile with operations_status before further actions.",
         ToolBehavior::mutation().destructive(),
     ),
     write_spec(
         ToolKind::StacksWebhookUpdate,
-        "stacks.webhook.update",
-        "Set supplied webhook enabled and force-deploy flags; omitted flags stay unchanged. Changes future webhook handling without deploying now. Never retried. Returns applied field names, not the secret; reconcile with stacks.webhook.status.",
+        "stacks_webhook_update",
+        "Set supplied webhook enabled and force-deploy flags; omitted flags stay unchanged. Changes future webhook handling without deploying now. Never retried. Returns applied field names, not the secret; reconcile with stacks_webhook_status.",
         ToolBehavior::mutation().destructive(),
     ),
     write_spec(
         ToolKind::StacksWebhookSecretWrite,
-        "stacks.webhook.secret.write",
-        "Set a custom webhook token from a completed native credential file, or explicitly restore inheritance of Core's shared token. Does not deploy. Komodo may retain the submitted secret in its own operation history. Never retried. Returns the applied field name, not the value; reconcile with stacks.webhook.status for its source or the governed stacks.webhook.secret.read for a custom value.",
+        "stacks_webhook_secret_write",
+        "Set a custom webhook token from a completed native credential file, or explicitly restore inheritance of Core's shared token. Does not deploy. Komodo may retain the submitted secret in its own operation history. Never retried. Returns the applied field name, not the value; reconcile with stacks_webhook_status for its source or the governed stacks_webhook_secret_read for a custom value.",
         ToolBehavior::mutation().destructive(),
     ),
 ];
@@ -623,7 +623,7 @@ const fn default_log_tail() -> u64 {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct OperationLogsInput {
-    /// Exact operation id returned by `operations.search`.
+    /// Exact operation id returned by `operations_search`.
     /// Must be 1 to 128 UTF-8 bytes with no control characters.
     #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     operation_id: String,
@@ -891,7 +891,7 @@ struct OperationStatusInput {
     /// Detail includes configuration history and operation-specific data; summary omits them.
     #[serde(default)]
     projection: Projection,
-    /// Exact operation id returned by `operations.search`.
+    /// Exact operation id returned by `operations_search`.
     /// Must be 1 to 128 UTF-8 bytes with no control characters.
     #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     operation_id: String,
@@ -1155,7 +1155,7 @@ struct ServiceDiagnostic {
 )]
 struct StackConfigView {
     /// Complete ordinary configuration, using Core field names. Literal token
-    /// bytes are available through stacks.webhook.secret.read native files.
+    /// bytes are available through `stacks_webhook_secret_read` native files.
     configuration: StackConfigDetail,
     /// Stack name.
     name: String,
@@ -2149,7 +2149,7 @@ impl KomodoMcp {
             .admin()?
             .execute(action, &target_id)
             .await
-            .map_err(|error| self.mutation_error(error, &target_id, "operations.search"))?;
+            .map_err(|error| self.mutation_error(error, &target_id, "operations_search"))?;
         structured(normalize_receipt(receipt, target_id))
     }
 
@@ -2210,7 +2210,7 @@ impl KomodoMcp {
         self.admin()?
             .update_stack(&target, &patch)
             .await
-            .map_err(|error| self.mutation_error(error, &target, "stacks.config.read"))?;
+            .map_err(|error| self.mutation_error(error, &target, "stacks_config_read"))?;
         structured(ConfigWriteResult { target, applied })
     }
 
@@ -2229,7 +2229,7 @@ impl KomodoMcp {
         self.admin()?
             .update_stack(&target, &patch)
             .await
-            .map_err(|error| self.mutation_error(error, &target, "stacks.compose.read"))?;
+            .map_err(|error| self.mutation_error(error, &target, "stacks_compose_read"))?;
         structured(ConfigWriteResult {
             target,
             applied: vec!["fileContents".to_owned()],
@@ -2251,7 +2251,7 @@ impl KomodoMcp {
         self.admin()?
             .update_stack(&target, &patch)
             .await
-            .map_err(|error| self.mutation_error(error, &target, "stacks.environment.read"))?;
+            .map_err(|error| self.mutation_error(error, &target, "stacks_environment_read"))?;
         structured(ConfigWriteResult {
             target,
             applied: vec!["environment".to_owned()],
@@ -2284,7 +2284,7 @@ impl KomodoMcp {
         self.admin()?
             .update_stack(&target, &patch)
             .await
-            .map_err(|error| self.mutation_error(error, &target, "stacks.commands.read"))?;
+            .map_err(|error| self.mutation_error(error, &target, "stacks_commands_read"))?;
         structured(ConfigWriteResult { target, applied })
     }
 
@@ -2301,7 +2301,7 @@ impl KomodoMcp {
             .admin()?
             .write_stack_file(&target, &input.file_path, &input.contents)
             .await
-            .map_err(|error| self.mutation_error(error, &target, "operations.search"))?;
+            .map_err(|error| self.mutation_error(error, &target, "operations_search"))?;
         structured(FileWriteResult {
             target,
             applied: vec!["file".to_owned()],
@@ -2338,7 +2338,7 @@ impl KomodoMcp {
         self.admin()?
             .update_stack(&target, &patch)
             .await
-            .map_err(|error| self.mutation_error(error, &target, "stacks.webhook.status"))?;
+            .map_err(|error| self.mutation_error(error, &target, "stacks_webhook_status"))?;
         structured(ConfigWriteResult { target, applied })
     }
 
@@ -2381,7 +2381,7 @@ impl KomodoMcp {
         self.admin()?
             .update_stack(&target, &patch)
             .await
-            .map_err(|error| self.mutation_error(error, &target, "stacks.webhook.secret.read"))?;
+            .map_err(|error| self.mutation_error(error, &target, "stacks_webhook_secret_read"))?;
         structured(ConfigWriteResult {
             target,
             applied: vec!["webhookSecret".to_owned()],
@@ -3488,7 +3488,7 @@ mod tests {
         }
         assert!(
             handler
-                .dispatch(&CallToolRequestParams::new("system.status"))
+                .dispatch(&CallToolRequestParams::new("system_status"))
                 .await
                 .is_ok()
         );
@@ -3740,7 +3740,7 @@ mod tests {
             Box::pin(async move {
                 self.before_read()?;
                 // The listed page never contains `operation-1`; only `update`
-                // resolves that id. A page-scanning `operations.status` would
+                // resolves that id. A page-scanning `operations_status` would
                 // therefore fail to find it, so the stable-lookup test can only
                 // pass when the handler calls `update`.
                 if page == 2 {
@@ -4132,13 +4132,13 @@ mod tests {
     #[tokio::test]
     async fn administrative_submission_rechecks_cancellation_after_resolution() {
         for (tool, input) in [
-            ("stacks.stop", json!({"selector":"stack-1"})),
+            ("stacks_stop", json!({"selector":"stack-1"})),
             (
-                "stacks.environment.write",
+                "stacks_environment_write",
                 json!({"selector":"stack-1","environment":"synthetic"}),
             ),
             (
-                "stacks.file.write",
+                "stacks_file_write",
                 json!({"selector":"stack-1","file_path":"compose.yaml","contents":"synthetic"}),
             ),
         ] {
@@ -4241,42 +4241,42 @@ mod tests {
     async fn capability_profiles_hide_and_reject_excluded_tools_without_granting_access() {
         use super::ToolProfile;
         let status = [
-            "system.status",
-            "servers.search",
-            "servers.status",
-            "servers.networks.search",
-            "servers.networks.read",
-            "stacks.search",
-            "stacks.status",
-            "deployments.search",
-            "deployments.status",
-            "builds.search",
-            "builds.status",
-            "repos.search",
-            "repos.status",
-            "operations.search",
-            "operations.status",
-            "stacks.webhook.status",
+            "system_status",
+            "servers_search",
+            "servers_status",
+            "servers_networks_search",
+            "servers_networks_read",
+            "stacks_search",
+            "stacks_status",
+            "deployments_search",
+            "deployments_status",
+            "builds_search",
+            "builds_status",
+            "repos_search",
+            "repos_status",
+            "operations_search",
+            "operations_status",
+            "stacks_webhook_status",
         ];
         let content = [
-            "stacks.diagnostics",
-            "stacks.config.read",
-            "stacks.compose.read",
-            "stacks.environment.read",
-            "stacks.commands.read",
-            "stacks.webhook.secret.read",
-            "stacks.logs.tail",
-            "operations.logs.read",
+            "stacks_diagnostics",
+            "stacks_config_read",
+            "stacks_compose_read",
+            "stacks_environment_read",
+            "stacks_commands_read",
+            "stacks_webhook_secret_read",
+            "stacks_logs_tail",
+            "operations_logs_read",
         ];
         let actions = [
-            "stacks.deploy",
-            "stacks.restart",
-            "stacks.stop",
-            "deployments.deploy",
-            "deployments.restart",
-            "builds.run",
-            "builds.cancel",
-            "repos.pull",
+            "stacks_deploy",
+            "stacks_restart",
+            "stacks_stop",
+            "deployments_deploy",
+            "deployments_restart",
+            "builds_run",
+            "builds_cancel",
+            "repos_pull",
         ];
         for (profile, extra) in [
             (ToolProfile::Status, &[][..]),
@@ -4323,7 +4323,7 @@ mod tests {
         );
         assert_eq!(
             local
-                .dispatch(&CallToolRequestParams::new("stacks.stop"))
+                .dispatch(&CallToolRequestParams::new("stacks_stop"))
                 .await
                 .unwrap_err()
                 .code,
@@ -4338,28 +4338,28 @@ mod tests {
         for (profile, name, args, field, expected) in [
             (
                 ToolProfile::Status,
-                "servers.status",
+                "servers_status",
                 json!({"selector":"server-1"}),
                 "health",
                 json!("healthy"),
             ),
             (
                 ToolProfile::ReadOnly,
-                "stacks.environment.read",
+                "stacks_environment_read",
                 json!({"selector":"stack-1"}),
                 "environment",
                 json!("TOKEN=sentinel-env\n"),
             ),
             (
                 ToolProfile::Operations,
-                "stacks.stop",
+                "stacks_stop",
                 json!({"selector":"stack-1"}),
                 "target",
                 json!("stack-1"),
             ),
             (
                 ToolProfile::Full,
-                "stacks.environment.write",
+                "stacks_environment_write",
                 json!({"selector":"stack-1", "environment":"TEST=1"}),
                 "applied",
                 json!(["environment"]),
@@ -4403,8 +4403,8 @@ mod tests {
         let search = KomodoMcp::list_tools_payload()
             .tools
             .into_iter()
-            .find(|tool| tool.name == "servers.search")
-            .expect("servers.search is published");
+            .find(|tool| tool.name == "servers_search")
+            .expect("servers_search is published");
         let input = Value::Object((*search.input_schema).clone());
         assert!(validates(
             &input,
@@ -4434,6 +4434,24 @@ mod tests {
                 "truncated": false
             })
         ));
+    }
+
+    #[test]
+    fn published_tool_names_use_only_portable_characters() {
+        // Some MCP clients accept only names matching ^[a-zA-Z0-9_-]{1,64}$,
+        // so a dot or any other character would make a tool unusable there.
+        let catalog = KomodoMcp::list_tools_payload();
+        assert_eq!(catalog.tools.len(), TOOL_REGISTRY.len());
+        for tool in &catalog.tools {
+            let name = tool.name.as_ref();
+            assert!(
+                (1..=64).contains(&name.len())
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+                "tool name {name:?} must match ^[a-zA-Z0-9_-]{{1,64}}$"
+            );
+        }
     }
 
     #[test]
@@ -4505,21 +4523,21 @@ mod tests {
     fn read_behavior_claims_are_exact() {
         assert_behavior(
             &[
-                "system.status",
-                "servers.search",
-                "servers.status",
-                "servers.networks.search",
-                "servers.networks.read",
-                "stacks.search",
-                "stacks.status",
-                "deployments.search",
-                "deployments.status",
-                "builds.search",
-                "builds.status",
-                "repos.search",
-                "repos.status",
-                "operations.search",
-                "operations.status",
+                "system_status",
+                "servers_search",
+                "servers_status",
+                "servers_networks_search",
+                "servers_networks_read",
+                "stacks_search",
+                "stacks_status",
+                "deployments_search",
+                "deployments_status",
+                "builds_search",
+                "builds_status",
+                "repos_search",
+                "repos_status",
+                "operations_search",
+                "operations_status",
             ],
             ToolBehavior {
                 read_only: true,
@@ -4533,7 +4551,7 @@ mod tests {
     #[test]
     fn mutation_behavior_claims_are_operation_specific() {
         assert_behavior(
-            &["stacks.deploy", "deployments.deploy", "repos.pull"],
+            &["stacks_deploy", "deployments_deploy", "repos_pull"],
             ToolBehavior {
                 read_only: false,
                 destructive: true,
@@ -4542,7 +4560,7 @@ mod tests {
             },
         );
         assert_behavior(
-            &["stacks.restart", "deployments.restart"],
+            &["stacks_restart", "deployments_restart"],
             ToolBehavior {
                 read_only: false,
                 destructive: false,
@@ -4551,7 +4569,7 @@ mod tests {
             },
         );
         assert_behavior(
-            &["builds.run"],
+            &["builds_run"],
             ToolBehavior {
                 read_only: false,
                 destructive: false,
@@ -4560,7 +4578,7 @@ mod tests {
             },
         );
         assert_behavior(
-            &["builds.cancel", "stacks.stop"],
+            &["builds_cancel", "stacks_stop"],
             ToolBehavior {
                 read_only: false,
                 destructive: true,
@@ -4616,7 +4634,7 @@ mod tests {
         ] {
             let result = handler
                 .dispatch(
-                    &CallToolRequestParams::new("servers.networks.search")
+                    &CallToolRequestParams::new("servers_networks_search")
                         .with_arguments(arguments(&input)),
                 )
                 .await
@@ -4631,7 +4649,7 @@ mod tests {
         }
         let result = handler
             .dispatch(
-                &CallToolRequestParams::new("servers.networks.search")
+                &CallToolRequestParams::new("servers_networks_search")
                     .with_arguments(arguments(&json!({"server":"mini","query":"absent"}))),
             )
             .await
@@ -4647,7 +4665,7 @@ mod tests {
         let handler = KomodoMcp::read_only(Arc::new(FakeApi::default()));
         let result = handler
             .dispatch(
-                &CallToolRequestParams::new("servers.networks.read")
+                &CallToolRequestParams::new("servers_networks_read")
                     .with_arguments(arguments(&json!({"server":"mini","network":"network-z"}))),
             )
             .await
@@ -4690,37 +4708,37 @@ mod tests {
         let api = Arc::new(FakeApi::default());
         let handler = KomodoMcp::read_only(api.clone());
         for (name, input) in [
-            ("servers.networks.search", json!({"server":"","query":null})),
+            ("servers_networks_search", json!({"server":"","query":null})),
             (
-                "servers.networks.search",
+                "servers_networks_search",
                 json!({"server":"mini","query":"\n"}),
             ),
             (
-                "servers.networks.search",
+                "servers_networks_search",
                 json!({"server":"mini","query":"é".repeat(65)}),
             ),
             (
-                "servers.networks.search",
+                "servers_networks_search",
                 json!({"server":"mini","window":{"limit":0}}),
             ),
             (
-                "servers.networks.search",
+                "servers_networks_search",
                 json!({"server":"mini","window":{"offset":2_097_153}}),
             ),
             (
-                "servers.networks.read",
+                "servers_networks_read",
                 json!({"server":"mini","network":""}),
             ),
             (
-                "servers.networks.read",
+                "servers_networks_read",
                 json!({"server":"\n","network":"network-z"}),
             ),
             (
-                "servers.networks.read",
+                "servers_networks_read",
                 json!({"server":"mini","network":"é".repeat(65)}),
             ),
             (
-                "servers.networks.read",
+                "servers_networks_read",
                 json!({"server":"mini","network":"network-z","endpoint":"/raw"}),
             ),
         ] {
@@ -4739,7 +4757,7 @@ mod tests {
     #[tokio::test]
     async fn server_search_preserves_address_public_keys_and_tags() {
         let request =
-            CallToolRequestParams::new("servers.search").with_arguments(arguments(&json!({
+            CallToolRequestParams::new("servers_search").with_arguments(arguments(&json!({
                 "query": "MIN",
                 "limit": 20,
                 "offset": 0
@@ -4767,7 +4785,7 @@ mod tests {
     async fn resource_status_preserves_placement_images_and_repository_provenance() {
         for (tool, selector, expected) in [
             (
-                "stacks.status",
+                "stacks_status",
                 "stack-1",
                 json!({
                     "server_id":"server-1", "server_name":"mini", "branch":"main",
@@ -4776,7 +4794,7 @@ mod tests {
                 }),
             ),
             (
-                "deployments.status",
+                "deployments_status",
                 "deployment-1",
                 json!({
                     "custom_name":"worker-container", "image":"registry.example.test/worker:2",
@@ -4784,7 +4802,7 @@ mod tests {
                 }),
             ),
             (
-                "builds.status",
+                "builds_status",
                 "build-1",
                 json!({
                     "builder_id":"builder-1", "repo_link":"https://git.example.test/operator/build",
@@ -4792,7 +4810,7 @@ mod tests {
                 }),
             ),
             (
-                "repos.status",
+                "repos_status",
                 "repo-1",
                 json!({
                     "repo_link":"https://git.example.test/operator/services", "branch":"main",
@@ -4823,12 +4841,12 @@ mod tests {
         let stop = catalog
             .tools
             .iter()
-            .find(|tool| tool.name == "stacks.stop")
+            .find(|tool| tool.name == "stacks_stop")
             .expect("discoverable stack stop");
         let description = stop.description.as_deref().expect("stop guidance");
-        assert!(description.contains("operations.search"));
-        assert!(description.contains("operations.status"));
-        let request = CallToolRequestParams::new("stacks.stop").with_arguments(arguments(&json!({
+        assert!(description.contains("operations_search"));
+        assert!(description.contains("operations_status"));
+        let request = CallToolRequestParams::new("stacks_stop").with_arguments(arguments(&json!({
             "selector": "stack-1"
         })));
         let output = handler()
@@ -4845,14 +4863,14 @@ mod tests {
     #[tokio::test]
     async fn stack_stop_rejects_invalid_missing_and_ambiguous_selectors() {
         for selector in ["", "bad\nselector", "missing", "gateway", "STACK-1"] {
-            let request = CallToolRequestParams::new("stacks.stop")
+            let request = CallToolRequestParams::new("stacks_stop")
                 .with_arguments(arguments(&json!({ "selector": selector })));
             assert!(
                 handler().dispatch(&request).await.is_err(),
                 "{selector:?} must not submit a stop operation"
             );
         }
-        let request = CallToolRequestParams::new("stacks.stop")
+        let request = CallToolRequestParams::new("stacks_stop")
             .with_arguments(arguments(&json!({ "selector": "x".repeat(257) })));
         assert!(handler().dispatch(&request).await.is_err());
     }
@@ -4860,13 +4878,13 @@ mod tests {
     #[tokio::test]
     async fn selectors_and_limits_are_bounded_before_upstream_mutation() {
         let request =
-            CallToolRequestParams::new("stacks.deploy").with_arguments(arguments(&json!({
+            CallToolRequestParams::new("stacks_deploy").with_arguments(arguments(&json!({
                 "selector": "bad\nselector"
             })));
         assert!(handler().dispatch(&request).await.is_err());
 
         let request =
-            CallToolRequestParams::new("servers.search").with_arguments(arguments(&json!({
+            CallToolRequestParams::new("servers_search").with_arguments(arguments(&json!({
                 "query": null,
                 "limit": 0,
                 "offset": 0
@@ -4883,12 +4901,12 @@ mod tests {
         let handler = KomodoMcp::new(read.clone(), Arc::new(FakeApi::default()));
         let mut cases = Vec::new();
         for name in [
-            "servers.search",
-            "stacks.search",
-            "deployments.search",
-            "builds.search",
-            "repos.search",
-            "operations.search",
+            "servers_search",
+            "stacks_search",
+            "deployments_search",
+            "builds_search",
+            "repos_search",
+            "operations_search",
         ] {
             for args in [
                 json!({"limit":0}),
@@ -4902,38 +4920,38 @@ mod tests {
             }
         }
         for name in [
-            "servers.status",
-            "stacks.status",
-            "stacks.diagnostics",
-            "stacks.config.read",
-            "stacks.compose.read",
-            "stacks.environment.read",
-            "stacks.commands.read",
-            "stacks.webhook.status",
-            "stacks.webhook.secret.read",
-            "stacks.logs.tail",
-            "deployments.status",
-            "builds.status",
-            "repos.status",
+            "servers_status",
+            "stacks_status",
+            "stacks_diagnostics",
+            "stacks_config_read",
+            "stacks_compose_read",
+            "stacks_environment_read",
+            "stacks_commands_read",
+            "stacks_webhook_status",
+            "stacks_webhook_secret_read",
+            "stacks_logs_tail",
+            "deployments_status",
+            "builds_status",
+            "repos_status",
         ] {
             for selector in [String::new(), "bad\nselector".into(), "é".repeat(65)] {
                 cases.push((name, json!({"selector":selector})));
             }
         }
         cases.extend([
-            ("operations.search", json!({"page":u64::from(u32::MAX) + 1})),
-            ("operations.search", json!({"page":-1})),
-            ("operations.status", json!({"operation_id":""})),
+            ("operations_search", json!({"page":u64::from(u32::MAX) + 1})),
+            ("operations_search", json!({"page":-1})),
+            ("operations_status", json!({"operation_id":""})),
             (
-                "operations.logs.read",
+                "operations_logs_read",
                 json!({"operation_id":"é".repeat(65)}),
             ),
             (
-                "stacks.logs.tail",
+                "stacks_logs_tail",
                 json!({"selector":"stack-1", "tail":5001}),
             ),
             (
-                "stacks.logs.tail",
+                "stacks_logs_tail",
                 json!({"selector":"stack-1", "services":vec!["api"; 51]}),
             ),
         ]);
@@ -4951,7 +4969,7 @@ mod tests {
                 "{name} called upstream"
             );
         }
-        let valid = CallToolRequestParams::new("servers.search").with_arguments(arguments(
+        let valid = CallToolRequestParams::new("servers_search").with_arguments(arguments(
             &json!({"query":"é".repeat(64), "limit":50, "offset":10000}),
         ));
         assert_eq!(
@@ -4984,12 +5002,12 @@ mod tests {
             )
         };
         for name in [
-            "servers.search",
-            "stacks.search",
-            "deployments.search",
-            "builds.search",
-            "repos.search",
-            "operations.search",
+            "servers_search",
+            "stacks_search",
+            "deployments_search",
+            "builds_search",
+            "repos_search",
+            "operations_search",
         ] {
             let input = schema(name);
             for valid in [
@@ -5014,64 +5032,64 @@ mod tests {
             );
         }
         assert!(validates(
-            &schema("operations.search"),
+            &schema("operations_search"),
             &json!({"page":100})
         ));
         assert!(validates(
-            &schema("operations.search"),
+            &schema("operations_search"),
             &json!({"page":101})
         ));
         assert!(validates(
-            &schema("operations.search"),
+            &schema("operations_search"),
             &json!({"page":u32::MAX})
         ));
         assert!(!validates(
-            &schema("operations.search"),
+            &schema("operations_search"),
             &json!({"page":u64::from(u32::MAX) + 1})
         ));
         // The deprecated stable-id lookup page remains ignored, without a new bound.
         assert!(validates(
-            &schema("operations.status"),
+            &schema("operations_status"),
             &json!({"operation_id":"id", "page":u32::MAX})
         ));
         for (name, valid, invalid) in [
             (
-                "servers.status",
+                "servers_status",
                 json!({"selector":"x".repeat(128)}),
                 json!({"selector":""}),
             ),
             (
-                "stacks.logs.tail",
+                "stacks_logs_tail",
                 json!({"selector":"stack", "tail":5000, "services":vec!["api"; 50]}),
                 json!({"selector":"stack", "services":vec!["api"; 51]}),
             ),
             (
-                "stacks.config.patch",
+                "stacks_config_patch",
                 json!({"selector":"stack", "file_paths":vec!["compose.yaml"; 50]}),
                 json!({"selector":"stack", "file_paths":vec!["compose.yaml"; 51]}),
             ),
             (
-                "stacks.config.patch",
+                "stacks_config_patch",
                 json!({"selector":"stack", "file_paths":[]}),
                 json!({"selector":"stack", "file_paths":[""]}),
             ),
             (
-                "stacks.file.write",
+                "stacks_file_write",
                 json!({"selector":"stack", "file_path":"x".repeat(512), "contents":""}),
                 json!({"selector":"stack", "file_path":"x".repeat(513), "contents":""}),
             ),
             (
-                "stacks.environment.write",
+                "stacks_environment_write",
                 json!({"selector":"stack", "environment":"x".repeat(262_144)}),
                 json!({"selector":"stack", "environment":"x".repeat(262_145)}),
             ),
             (
-                "stacks.commands.write",
+                "stacks_commands_write",
                 json!({"selector":"stack", "pre_deploy":{"command":"", "path":""}}),
                 json!({"selector":"stack", "pre_deploy":{"command":"", "path":"x".repeat(513)}}),
             ),
             (
-                "stacks.webhook.secret.write",
+                "stacks_webhook_secret_write",
                 json!({"selector":"stack", "secret":{"source":"custom","file":{"uri":"mcp-file://fixture/webhook"}}}),
                 json!({"selector":"stack", "secret":""}),
             ),
@@ -5086,7 +5104,7 @@ mod tests {
     async fn mutations_resolve_one_existing_resource_and_submit_its_stable_id() {
         for selector in ["gateway", "missing", "STACK-1"] {
             let request =
-                CallToolRequestParams::new("stacks.deploy").with_arguments(arguments(&json!({
+                CallToolRequestParams::new("stacks_deploy").with_arguments(arguments(&json!({
                     "selector": selector
                 })));
             assert!(
@@ -5095,7 +5113,7 @@ mod tests {
             );
         }
 
-        let request = CallToolRequestParams::new("repos.pull").with_arguments(arguments(&json!({
+        let request = CallToolRequestParams::new("repos_pull").with_arguments(arguments(&json!({
             "selector": "SOURCE"
         })));
         let output = handler()
@@ -5121,7 +5139,7 @@ mod tests {
                 ("search", json!({"limit":1})),
                 ("status", json!({"selector":selector})),
             ] {
-                let name = format!("{prefix}.{suffix}");
+                let name = format!("{prefix}_{suffix}");
                 let tool = TOOL_REGISTRY
                     .iter()
                     .find(|spec| spec.name == name)
@@ -5178,13 +5196,13 @@ mod tests {
     #[tokio::test]
     async fn operation_summaries_omit_history_without_publishing_native_files() {
         for (name, input) in [
-            ("operations.search", json!({"page":3})),
+            ("operations_search", json!({"page":3})),
             (
-                "operations.status",
+                "operations_status",
                 json!({"operation_id":"history-document"}),
             ),
             (
-                "operations.status",
+                "operations_status",
                 json!({"operation_id":"malformed-history"}),
             ),
         ] {
@@ -5219,7 +5237,7 @@ mod tests {
             }
             assert_eq!(views[1], views[2], "default detail preserves history");
             let mut expected = views[1].clone();
-            let records = if name == "operations.search" {
+            let records = if name == "operations_search" {
                 expected["items"]
                     .as_array_mut()
                     .unwrap()
@@ -5243,10 +5261,10 @@ mod tests {
         let read = Arc::new(FakeApi::default());
         let handler = KomodoMcp::read_only(read.clone());
         for (name, mut input) in [
-            ("stacks.search", json!({})),
-            ("stacks.status", json!({"selector":"stack-1"})),
-            ("operations.search", json!({})),
-            ("operations.status", json!({"operation_id":"operation-1"})),
+            ("stacks_search", json!({})),
+            ("stacks_status", json!({"selector":"stack-1"})),
+            ("operations_search", json!({})),
+            ("operations_status", json!({"operation_id":"operation-1"})),
         ] {
             input["projection"] = json!("unsupported");
             assert_eq!(
@@ -5264,7 +5282,7 @@ mod tests {
         );
         let mutation = TOOL_REGISTRY
             .iter()
-            .find(|spec| spec.name == "stacks.stop")
+            .find(|spec| spec.name == "stacks_stop")
             .unwrap()
             .catalog_tool();
         assert!(!validates(
@@ -5303,7 +5321,7 @@ mod tests {
         ] {
             let output = handler()
                 .dispatch(
-                    &CallToolRequestParams::new("stacks.search").with_arguments(arguments(&input)),
+                    &CallToolRequestParams::new("stacks_search").with_arguments(arguments(&input)),
                 )
                 .await
                 .unwrap()
@@ -5323,7 +5341,7 @@ mod tests {
         }
         let output = handler()
             .dispatch(
-                &CallToolRequestParams::new("stacks.status")
+                &CallToolRequestParams::new("stacks_status")
                     .with_arguments(arguments(&json!({"selector":"paged-stack"}))),
             )
             .await
@@ -5350,7 +5368,7 @@ mod tests {
         ] {
             let output = handler()
                 .dispatch(
-                    &CallToolRequestParams::new("operations.search")
+                    &CallToolRequestParams::new("operations_search")
                         .with_arguments(arguments(&json!({"page":5,"filter":filter}))),
                 )
                 .await
@@ -5363,7 +5381,7 @@ mod tests {
         }
         let empty = handler()
             .dispatch(
-                &CallToolRequestParams::new("operations.search").with_arguments(arguments(
+                &CallToolRequestParams::new("operations_search").with_arguments(arguments(
                     &json!({"page":5,"filter":{"target":{"kind":"Stack","id":"another-id"}}}),
                 )),
             )
@@ -5389,7 +5407,7 @@ mod tests {
         ] {
             let error = handler
                 .dispatch(
-                    &CallToolRequestParams::new("operations.search")
+                    &CallToolRequestParams::new("operations_search")
                         .with_arguments(arguments(&json!({"filter":filter}))),
                 )
                 .await
@@ -5411,7 +5429,7 @@ mod tests {
         ] {
             let read = Arc::new(FakeApi::default());
             let handler = KomodoMcp::status_only(read.clone());
-            let request = CallToolRequestParams::new("operations.search")
+            let request = CallToolRequestParams::new("operations_search")
                 .with_arguments(arguments(&json!({"page":page})));
             let output = handler
                 .dispatch(&request)
@@ -5433,7 +5451,7 @@ mod tests {
     async fn operation_limit_does_not_skip_the_rest_of_an_upstream_page() {
         let mut ids = Vec::new();
         for offset in 0..3 {
-            let request = CallToolRequestParams::new("operations.search")
+            let request = CallToolRequestParams::new("operations_search")
                 .with_arguments(arguments(&json!({"page":2, "offset":offset, "limit":1})));
             let output = handler()
                 .dispatch(&request)
@@ -5496,81 +5514,81 @@ mod tests {
     async fn every_advertised_tool_dispatches_to_a_structured_contract() {
         let search = json!({ "query": null, "limit": 20, "offset": 0 });
         let selector_cases = [
-            ("servers.status", "server-1"),
-            ("stacks.status", "stack-1"),
-            ("stacks.diagnostics", "stack-1"),
-            ("stacks.config.read", "stack-1"),
-            ("stacks.environment.read", "stack-1"),
-            ("stacks.commands.read", "stack-1"),
-            ("stacks.webhook.status", "stack-1"),
-            ("stacks.webhook.secret.read", "stack-1"),
-            ("stacks.logs.tail", "stack-1"),
-            ("deployments.status", "deployment-1"),
-            ("builds.status", "build-1"),
-            ("repos.status", "repo-1"),
-            ("stacks.deploy", "stack-1"),
-            ("stacks.restart", "stack-1"),
-            ("stacks.stop", "stack-1"),
-            ("deployments.deploy", "deployment-1"),
-            ("deployments.restart", "deployment-1"),
-            ("builds.run", "build-1"),
-            ("builds.cancel", "build-1"),
-            ("repos.pull", "repo-1"),
+            ("servers_status", "server-1"),
+            ("stacks_status", "stack-1"),
+            ("stacks_diagnostics", "stack-1"),
+            ("stacks_config_read", "stack-1"),
+            ("stacks_environment_read", "stack-1"),
+            ("stacks_commands_read", "stack-1"),
+            ("stacks_webhook_status", "stack-1"),
+            ("stacks_webhook_secret_read", "stack-1"),
+            ("stacks_logs_tail", "stack-1"),
+            ("deployments_status", "deployment-1"),
+            ("builds_status", "build-1"),
+            ("repos_status", "repo-1"),
+            ("stacks_deploy", "stack-1"),
+            ("stacks_restart", "stack-1"),
+            ("stacks_stop", "stack-1"),
+            ("deployments_deploy", "deployment-1"),
+            ("deployments_restart", "deployment-1"),
+            ("builds_run", "build-1"),
+            ("builds_cancel", "build-1"),
+            ("repos_pull", "repo-1"),
         ];
         let mut cases = vec![
-            ("system.status", json!({})),
-            ("servers.search", search.clone()),
-            ("servers.networks.search", json!({"server":"server-1"})),
+            ("system_status", json!({})),
+            ("servers_search", search.clone()),
+            ("servers_networks_search", json!({"server":"server-1"})),
             (
-                "servers.networks.read",
+                "servers_networks_read",
                 json!({"server":"server-1","network":"network-z"}),
             ),
-            ("stacks.search", search.clone()),
-            ("deployments.search", search.clone()),
-            ("builds.search", search.clone()),
-            ("repos.search", search),
+            ("stacks_search", search.clone()),
+            ("deployments_search", search.clone()),
+            ("builds_search", search.clone()),
+            ("repos_search", search),
             (
-                "operations.search",
+                "operations_search",
                 json!({ "page": 0, "query": null, "limit": 20 }),
             ),
             (
-                "operations.status",
+                "operations_status",
                 json!({ "operation_id": "operation-1", "page": 0 }),
             ),
             (
-                "operations.logs.read",
+                "operations_logs_read",
                 json!({ "operation_id": "operation-1" }),
             ),
             (
-                "stacks.compose.read",
+                "stacks_compose_read",
                 json!({ "selector": "stack-1", "source": "configured" }),
             ),
             (
-                "stacks.config.patch",
+                "stacks_config_patch",
                 json!({ "selector": "stack-1", "run_directory": "stacks/x" }),
             ),
             (
-                "stacks.compose.write",
+                "stacks_compose_write",
                 json!({ "selector": "stack-1", "contents": "services: {}\n" }),
             ),
             (
-                "stacks.environment.write",
+                "stacks_environment_write",
                 json!({ "selector": "stack-1", "environment": "A=b\n" }),
             ),
             (
-                "stacks.commands.write",
+                "stacks_commands_write",
                 json!({ "selector": "stack-1", "pre_deploy": { "command": "echo hi" } }),
             ),
             (
-                "stacks.file.write",
+                "stacks_file_write",
                 json!({ "selector": "stack-1", "file_path": "compose.yaml", "contents": "x" }),
             ),
             (
-                "stacks.webhook.update",
+                "stacks_webhook_update",
                 json!({ "selector": "stack-1", "enabled": true }),
             ),
             (
-                "stacks.webhook.secret.write",
+                "stacks_webhook_secret_write",
                 json!({ "selector": "stack-1", "secret": {"source":"custom","file":{"uri":"mcp-file://fixture/webhook"}} }),
             ),
         ];
@@ -5615,7 +5633,7 @@ mod tests {
         }
 
         let status = handler()
-            .dispatch(&CallToolRequestParams::new("system.status").with_arguments(Map::new()))
+            .dispatch(&CallToolRequestParams::new("system_status").with_arguments(Map::new()))
             .await
             .expect("system status")
             .structured_content
@@ -5763,12 +5781,12 @@ mod tests {
     #[tokio::test]
     async fn positive_selection_limits_use_bounded_inventory_without_a_count_ceiling() {
         for name in [
-            "servers.search",
-            "stacks.search",
-            "deployments.search",
-            "builds.search",
-            "repos.search",
-            "operations.search",
+            "servers_search",
+            "stacks_search",
+            "deployments_search",
+            "builds_search",
+            "repos_search",
+            "operations_search",
         ] {
             let input = json!({"limit": 100_000});
             let tool = KomodoMcp::list_tools_payload()
@@ -5872,44 +5890,44 @@ mod tests {
     async fn uncertain_writes_return_specific_safe_reconciliation_without_retry() {
         for (name, input, read) in [
             (
-                "stacks.stop",
+                "stacks_stop",
                 json!({"selector":"stack-1"}),
-                "operations.search",
+                "operations_search",
             ),
             (
-                "stacks.config.patch",
+                "stacks_config_patch",
                 json!({"selector":"stack-1", "run_directory":"private-sentinel"}),
-                "stacks.config.read",
+                "stacks_config_read",
             ),
             (
-                "stacks.compose.write",
+                "stacks_compose_write",
                 json!({"selector":"stack-1", "contents":"private-sentinel"}),
-                "stacks.compose.read",
+                "stacks_compose_read",
             ),
             (
-                "stacks.environment.write",
+                "stacks_environment_write",
                 json!({"selector":"stack-1", "environment":"private-sentinel"}),
-                "stacks.environment.read",
+                "stacks_environment_read",
             ),
             (
-                "stacks.commands.write",
+                "stacks_commands_write",
                 json!({"selector":"stack-1", "pre_deploy":{"command":"private-sentinel", "path":"."}}),
-                "stacks.commands.read",
+                "stacks_commands_read",
             ),
             (
-                "stacks.file.write",
+                "stacks_file_write",
                 json!({"selector":"stack-1", "file_path":"private-sentinel", "contents":"private-sentinel"}),
-                "operations.search",
+                "operations_search",
             ),
             (
-                "stacks.webhook.update",
+                "stacks_webhook_update",
                 json!({"selector":"stack-1", "enabled":true}),
-                "stacks.webhook.status",
+                "stacks_webhook_status",
             ),
             (
-                "stacks.webhook.secret.write",
+                "stacks_webhook_secret_write",
                 json!({"selector":"stack-1", "secret":{"source":"custom","file":{"uri":"mcp-file://fixture/webhook"}}}),
-                "stacks.webhook.secret.read",
+                "stacks_webhook_secret_read",
             ),
         ] {
             let admin = Arc::new(FakeApi {
@@ -6144,7 +6162,7 @@ mod tests {
     #[test]
     fn diagnostics_has_standard_read_behavior() {
         assert_behavior(
-            &["stacks.diagnostics"],
+            &["stacks_diagnostics"],
             ToolBehavior {
                 read_only: true,
                 destructive: false,
@@ -6339,28 +6357,28 @@ mod tests {
         let handler = KomodoMcp::new(api.clone(), api.clone());
         for (name, key, value, collection, page) in [
             (
-                "stacks.diagnostics",
+                "stacks_diagnostics",
                 "selector",
                 "stack-1",
                 "services",
                 "servicesPage",
             ),
             (
-                "stacks.config.read",
+                "stacks_config_read",
                 "selector",
                 "stack-1",
                 "filePaths",
                 "filePathsPage",
             ),
             (
-                "stacks.compose.read",
+                "stacks_compose_read",
                 "selector",
                 "stack-1",
                 "files",
                 "filesPage",
             ),
             (
-                "operations.logs.read",
+                "operations_logs_read",
                 "operation_id",
                 "operation-1",
                 "logs",
@@ -6407,7 +6425,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 output[collection].as_array().unwrap().len(),
-                usize::from(name == "stacks.diagnostics")
+                usize::from(name == "stacks_diagnostics")
             );
             assert_eq!(output[page]["available"], true);
             assert_eq!(output[page]["nextOffset"], Value::Null);
@@ -6418,7 +6436,7 @@ mod tests {
         ] {
             let output = handler
                 .dispatch(
-                    &CallToolRequestParams::new("stacks.compose.read")
+                    &CallToolRequestParams::new("stacks_compose_read")
                         .with_arguments(arguments(&json!({"selector":selector,"source":source}))),
                 )
                 .await
@@ -6433,11 +6451,11 @@ mod tests {
     #[tokio::test]
     async fn large_collection_windows_are_published_and_reach_each_read_handler() {
         for (name, key, value, page) in [
-            ("stacks.diagnostics", "selector", "stack-1", "servicesPage"),
-            ("stacks.config.read", "selector", "stack-1", "filePathsPage"),
-            ("stacks.compose.read", "selector", "stack-1", "filesPage"),
+            ("stacks_diagnostics", "selector", "stack-1", "servicesPage"),
+            ("stacks_config_read", "selector", "stack-1", "filePathsPage"),
+            ("stacks_compose_read", "selector", "stack-1", "filesPage"),
             (
-                "operations.logs.read",
+                "operations_logs_read",
                 "operation_id",
                 "operation-1",
                 "logsPage",
@@ -6472,7 +6490,7 @@ mod tests {
             .with_credential_files("fixture-owner".into(), files.clone());
         let output = handler
             .dispatch(
-                &CallToolRequestParams::new("operations.status")
+                &CallToolRequestParams::new("operations_status")
                     .with_arguments(arguments(&json!({"operation_id":"history-document"}))),
             )
             .await
@@ -6503,7 +6521,7 @@ mod tests {
 
         let local = KomodoMcp::read_only(Arc::new(FakeApi::default()))
             .dispatch(
-                &CallToolRequestParams::new("operations.status")
+                &CallToolRequestParams::new("operations_status")
                     .with_arguments(arguments(&json!({"operation_id":"history-document"}))),
             )
             .await
@@ -6526,7 +6544,7 @@ mod tests {
             .with_credential_files("fixture-owner".into(), files.clone());
         let first = handler
             .dispatch(
-                &CallToolRequestParams::new("operations.search")
+                &CallToolRequestParams::new("operations_search")
                     .with_arguments(arguments(&json!({"page":3,"limit":1}))),
             )
             .await
@@ -6544,7 +6562,7 @@ mod tests {
         assert!(files.published.lock().unwrap().is_empty());
         let last = handler
             .dispatch(
-                &CallToolRequestParams::new("operations.search")
+                &CallToolRequestParams::new("operations_search")
                     .with_arguments(arguments(&json!({"page":3,"limit":1,"offset":1}))),
             )
             .await
@@ -6564,7 +6582,7 @@ mod tests {
             .with_credential_files("fixture-owner".into(), files.clone());
         let output = handler
             .dispatch(
-                &CallToolRequestParams::new("operations.search")
+                &CallToolRequestParams::new("operations_search")
                     .with_arguments(arguments(&json!({"page":4,"limit":2}))),
             )
             .await
@@ -6594,7 +6612,7 @@ mod tests {
     async fn malformed_history_does_not_block_status_without_native_files() {
         let output = KomodoMcp::read_only(Arc::new(FakeApi::default()))
             .dispatch(
-                &CallToolRequestParams::new("operations.status")
+                &CallToolRequestParams::new("operations_status")
                     .with_arguments(arguments(&json!({"operation_id":"malformed-history"}))),
             )
             .await
@@ -6618,7 +6636,7 @@ mod tests {
         // so a successful lookup here proves the handler used the stable-id path
         // rather than scanning the supplied `page`.
         let request =
-            CallToolRequestParams::new("operations.status").with_arguments(arguments(&json!({
+            CallToolRequestParams::new("operations_status").with_arguments(arguments(&json!({
                 "operation_id": "operation-1",
                 "page": 7
             })));
@@ -6632,7 +6650,7 @@ mod tests {
         assert_eq!(output["status"], "Complete");
 
         let missing =
-            CallToolRequestParams::new("operations.status").with_arguments(arguments(&json!({
+            CallToolRequestParams::new("operations_status").with_arguments(arguments(&json!({
                 "operation_id": "operation-absent"
             })));
         assert!(
@@ -6650,14 +6668,14 @@ mod tests {
             open_world: false,
         };
         let reads = [
-            "stacks.config.read",
-            "stacks.compose.read",
-            "stacks.environment.read",
-            "stacks.commands.read",
-            "stacks.webhook.secret.read",
-            "stacks.logs.tail",
-            "operations.logs.read",
-            "stacks.webhook.status",
+            "stacks_config_read",
+            "stacks_compose_read",
+            "stacks_environment_read",
+            "stacks_commands_read",
+            "stacks_webhook_secret_read",
+            "stacks_logs_tail",
+            "operations_logs_read",
+            "stacks_webhook_status",
         ];
         assert_behavior(&reads, read);
     }
@@ -6674,7 +6692,7 @@ mod tests {
     #[tokio::test]
     async fn webhook_secret_read_returns_custom_value_but_never_the_inherited_one() {
         let (custom, trust) = dispatch_read(
-            "stacks.webhook.secret.read",
+            "stacks_webhook_secret_read",
             json!({ "selector": "stack-1" }),
         )
         .await;
@@ -6686,7 +6704,7 @@ mod tests {
         assert_eq!(trust, json!({ "untrusted": true }));
 
         let (inherited, _) = dispatch_read(
-            "stacks.webhook.secret.read",
+            "stacks_webhook_secret_read",
             json!({ "selector": "stack-2" }),
         )
         .await;
@@ -6697,7 +6715,7 @@ mod tests {
 
     #[tokio::test]
     async fn credential_contract_has_no_inline_fallback_and_validates_before_upstream() {
-        let request = CallToolRequestParams::new("stacks.webhook.secret.read")
+        let request = CallToolRequestParams::new("stacks_webhook_secret_read")
             .with_arguments(arguments(&json!({"selector":"stack-1"})));
         let handler = KomodoMcp::new(Arc::new(FakeApi::default()), Arc::new(FakeApi::default()));
         let error = handler.dispatch(&request).await.unwrap_err();
@@ -6719,7 +6737,7 @@ mod tests {
             };
             let handler = KomodoMcp::new(read.clone(), admin.clone())
                 .with_credential_files("fixture-owner".into(), Arc::new(files));
-            let request = CallToolRequestParams::new("stacks.webhook.secret.write").with_arguments(
+            let request = CallToolRequestParams::new("stacks_webhook_secret_write").with_arguments(
                 arguments(&json!({"selector":"stack-1","secret":{
                     "source":"custom","file":{"uri":"mcp-file://fixture/webhook"}
                 }})),
@@ -6746,7 +6764,7 @@ mod tests {
             let files = Arc::new(TestCredentialFiles::default());
             let handler = KomodoMcp::new(Arc::new(FakeApi::default()), admin.clone())
                 .with_credential_files("fixture-owner".into(), files.clone());
-            let request = CallToolRequestParams::new("stacks.webhook.secret.write")
+            let request = CallToolRequestParams::new("stacks_webhook_secret_write")
                 .with_arguments(arguments(&json!({"selector":"stack-1","secret":secret})));
             let output = handler.dispatch(&request).await.unwrap();
             assert_eq!(
@@ -6773,7 +6791,7 @@ mod tests {
     #[tokio::test]
     async fn compose_read_selects_the_requested_source() {
         let (configured, _) = dispatch_read(
-            "stacks.compose.read",
+            "stacks_compose_read",
             json!({ "selector": "stack-1", "source": "configured" }),
         )
         .await;
@@ -6787,7 +6805,7 @@ mod tests {
 
         for (source, expected) in [("deployed", "deployed-body"), ("latest", "latest-body")] {
             let (view, _) = dispatch_read(
-                "stacks.compose.read",
+                "stacks_compose_read",
                 json!({ "selector": "stack-1", "source": source }),
             )
             .await;
@@ -6815,7 +6833,7 @@ mod tests {
     #[tokio::test]
     async fn config_read_preserves_ordinary_content_and_omits_only_the_literal_token() {
         let (config, trust) =
-            dispatch_read("stacks.config.read", json!({ "selector": "stack-1" })).await;
+            dispatch_read("stacks_config_read", json!({ "selector": "stack-1" })).await;
         assert_eq!(config["runDirectory"], "stacks/gateway");
         assert_eq!(config["webhookSecretSource"], "custom");
         assert_eq!(config["hasComposeContents"], true);
@@ -6847,7 +6865,7 @@ mod tests {
         }).as_object().unwrap() {
             assert_eq!(&ordinary[key], expected, "preserves {key}");
         }
-        let (absent, _) = dispatch_read("stacks.config.read", json!({"selector":"stack-2"})).await;
+        let (absent, _) = dispatch_read("stacks_config_read", json!({"selector":"stack-2"})).await;
         assert!(absent["configuration"]["auto_pull"].is_null());
         assert!(absent["configuration"]["additional_env_files"].is_null());
     }
@@ -6863,7 +6881,7 @@ mod tests {
             }
             handler
                 .dispatch(
-                    &CallToolRequestParams::new("stacks.commands.write").with_arguments(arguments(
+                    &CallToolRequestParams::new("stacks_commands_write").with_arguments(arguments(
                         &json!({"selector":"stack-1","pre_deploy":command}),
                     )),
                 )
@@ -6880,11 +6898,11 @@ mod tests {
     #[tokio::test]
     async fn environment_and_commands_reads_return_core_contents() {
         let (environment, _) =
-            dispatch_read("stacks.environment.read", json!({ "selector": "stack-1" })).await;
+            dispatch_read("stacks_environment_read", json!({ "selector": "stack-1" })).await;
         assert_eq!(environment["environment"], "TOKEN=sentinel-env\n");
 
         let (commands, _) =
-            dispatch_read("stacks.commands.read", json!({ "selector": "stack-1" })).await;
+            dispatch_read("stacks_commands_read", json!({ "selector": "stack-1" })).await;
         assert_eq!(commands["preDeploy"]["command"], "echo pre");
         assert_eq!(commands["preDeploy"]["shellMode"], true);
         assert!(commands["postDeploy"]["shellMode"].is_null());
@@ -6894,7 +6912,7 @@ mod tests {
     #[tokio::test]
     async fn log_tail_enforces_line_and_service_bounds() {
         for tail in [0, 5001] {
-            let request = CallToolRequestParams::new("stacks.logs.tail")
+            let request = CallToolRequestParams::new("stacks_logs_tail")
                 .with_arguments(arguments(&json!({ "selector": "stack-1", "tail": tail })));
             assert!(
                 handler().dispatch(&request).await.is_err(),
@@ -6902,7 +6920,7 @@ mod tests {
             );
         }
         let services: Vec<String> = (0..51).map(|index| format!("svc-{index}")).collect();
-        let request = CallToolRequestParams::new("stacks.logs.tail").with_arguments(arguments(
+        let request = CallToolRequestParams::new("stacks_logs_tail").with_arguments(arguments(
             &json!({ "selector": "stack-1", "services": services }),
         ));
         assert!(
@@ -6911,7 +6929,7 @@ mod tests {
         );
 
         let (log, trust) = dispatch_read(
-            "stacks.logs.tail",
+            "stacks_logs_tail",
             json!({ "selector": "stack-1", "tail": 200, "timestamps": true }),
         )
         .await;
@@ -6922,7 +6940,7 @@ mod tests {
     #[tokio::test]
     async fn operation_logs_read_returns_records_and_maps_not_found() {
         let (logs, trust) = dispatch_read(
-            "operations.logs.read",
+            "operations_logs_read",
             json!({ "operation_id": "operation-1" }),
         )
         .await;
@@ -6930,7 +6948,7 @@ mod tests {
         assert_eq!(logs["logs"][0]["stdout"], "ok");
         assert_eq!(trust, json!({ "untrusted": true }));
 
-        let missing = CallToolRequestParams::new("operations.logs.read")
+        let missing = CallToolRequestParams::new("operations_logs_read")
             .with_arguments(arguments(&json!({ "operation_id": "operation-absent" })));
         let error = handler()
             .dispatch(&missing)
@@ -6947,13 +6965,13 @@ mod tests {
     fn configuration_write_discovery_discloses_retention_and_reconciliation() {
         let catalog = KomodoMcp::list_tools_payload();
         for (name, reconciliation) in [
-            ("stacks.config.patch", "stacks.config.read"),
-            ("stacks.compose.write", "stacks.compose.read"),
-            ("stacks.environment.write", "stacks.environment.read"),
-            ("stacks.commands.write", "stacks.commands.read"),
-            ("stacks.file.write", "operations.status"),
-            ("stacks.webhook.update", "stacks.webhook.status"),
-            ("stacks.webhook.secret.write", "stacks.webhook.secret.read"),
+            ("stacks_config_patch", "stacks_config_read"),
+            ("stacks_compose_write", "stacks_compose_read"),
+            ("stacks_environment_write", "stacks_environment_read"),
+            ("stacks_commands_write", "stacks_commands_read"),
+            ("stacks_file_write", "operations_status"),
+            ("stacks_webhook_update", "stacks_webhook_status"),
+            ("stacks_webhook_secret_write", "stacks_webhook_secret_read"),
         ] {
             let tool = catalog.tools.iter().find(|tool| tool.name == name).unwrap();
             let description = tool.description.as_deref().unwrap();
@@ -6962,7 +6980,7 @@ mod tests {
                 "{name} reconciliation"
             );
             assert!(catalog.tools.iter().any(|tool| tool.name == reconciliation));
-            if name != "stacks.webhook.update" {
+            if name != "stacks_webhook_update" {
                 assert!(
                     description.contains("Komodo may retain"),
                     "{name} retention"
@@ -6975,13 +6993,13 @@ mod tests {
     fn configuration_replacements_have_standard_destructive_mutation_behavior() {
         assert_behavior(
             &[
-                "stacks.config.patch",
-                "stacks.compose.write",
-                "stacks.environment.write",
-                "stacks.commands.write",
-                "stacks.file.write",
-                "stacks.webhook.update",
-                "stacks.webhook.secret.write",
+                "stacks_config_patch",
+                "stacks_compose_write",
+                "stacks_environment_write",
+                "stacks_commands_write",
+                "stacks_file_write",
+                "stacks_webhook_update",
+                "stacks_webhook_secret_write",
             ],
             ToolBehavior::mutation().destructive(),
         );
@@ -6990,7 +7008,7 @@ mod tests {
     #[tokio::test]
     async fn webhook_writes_apply_fields_and_never_echo_the_secret() {
         let updated = dispatch_write(
-            "stacks.webhook.update",
+            "stacks_webhook_update",
             json!({ "selector": "stack-1", "enabled": true, "force_deploy": false }),
         )
         .await;
@@ -7000,7 +7018,7 @@ mod tests {
             json!(["webhookEnabled", "webhookForceDeploy"])
         );
 
-        let empty = CallToolRequestParams::new("stacks.webhook.update")
+        let empty = CallToolRequestParams::new("stacks_webhook_update")
             .with_arguments(arguments(&json!({ "selector": "stack-1" })));
         assert!(
             handler().dispatch(&empty).await.is_err(),
@@ -7008,7 +7026,7 @@ mod tests {
         );
 
         let secret = dispatch_write(
-            "stacks.webhook.secret.write",
+            "stacks_webhook_secret_write",
             json!({ "selector": "stack-1", "secret": {"source":"custom","file":{"uri":"mcp-file://fixture/webhook"}} }),
         )
         .await;
@@ -7020,7 +7038,7 @@ mod tests {
         );
 
         // Inline values are outside this contract. Inheritance is a named intent.
-        let empty = CallToolRequestParams::new("stacks.webhook.secret.write")
+        let empty = CallToolRequestParams::new("stacks_webhook_secret_write")
             .with_arguments(arguments(&json!({ "selector": "stack-1", "secret": "" })));
         assert!(
             handler().dispatch(&empty).await.is_err(),
@@ -7045,7 +7063,7 @@ mod tests {
             }),
             Arc::new(admin),
         );
-        let request = CallToolRequestParams::new("stacks.webhook.update").with_arguments(
+        let request = CallToolRequestParams::new("stacks_webhook_update").with_arguments(
             arguments(&json!({ "selector": "stack-1", "enabled": true, "force_deploy": false })),
         );
         mcp.dispatch(&request).await.expect("webhook update");
@@ -7078,7 +7096,7 @@ mod tests {
     #[tokio::test]
     async fn content_writes_report_applied_fields_and_never_echo_values() {
         let compose = dispatch_write(
-            "stacks.compose.write",
+            "stacks_compose_write",
             json!({ "selector": "stack-1", "contents": "services:\n  api: SENTINEL\n" }),
         )
         .await;
@@ -7090,7 +7108,7 @@ mod tests {
         );
 
         let environment = dispatch_write(
-            "stacks.environment.write",
+            "stacks_environment_write",
             json!({ "selector": "stack-1", "environment": "TOKEN=SENTINEL\n" }),
         )
         .await;
@@ -7098,7 +7116,7 @@ mod tests {
         assert!(!environment.to_string().contains("SENTINEL"));
 
         let commands = dispatch_write(
-            "stacks.commands.write",
+            "stacks_commands_write",
             json!({
                 "selector": "stack-1",
                 "pre_deploy": { "command": "echo SENTINEL" },
@@ -7112,7 +7130,7 @@ mod tests {
 
     #[tokio::test]
     async fn config_patch_requires_a_field_and_reports_only_names() {
-        let empty = CallToolRequestParams::new("stacks.config.patch")
+        let empty = CallToolRequestParams::new("stacks_config_patch")
             .with_arguments(arguments(&json!({ "selector": "stack-1" })));
         assert!(
             handler().dispatch(&empty).await.is_err(),
@@ -7120,7 +7138,7 @@ mod tests {
         );
 
         let patched = dispatch_write(
-            "stacks.config.patch",
+            "stacks_config_patch",
             json!({ "selector": "stack-1", "run_directory": "stacks/gw", "files_on_host": true }),
         )
         .await;
@@ -7131,7 +7149,7 @@ mod tests {
     #[tokio::test]
     async fn file_write_returns_a_reconciliation_receipt_via_the_admin_client() {
         let receipt = dispatch_write(
-            "stacks.file.write",
+            "stacks_file_write",
             json!({ "selector": "stack-1", "file_path": "compose.yaml", "contents": "SENTINEL" }),
         )
         .await;
@@ -7152,7 +7170,7 @@ mod tests {
     #[tokio::test]
     async fn writes_reject_oversized_content_and_bad_paths() {
         let huge = "x".repeat(super::MAX_WRITE_CONTENT_BYTES + 1);
-        let big = CallToolRequestParams::new("stacks.compose.write").with_arguments(arguments(
+        let big = CallToolRequestParams::new("stacks_compose_write").with_arguments(arguments(
             &json!({ "selector": "stack-1", "contents": huge }),
         ));
         assert!(
@@ -7160,7 +7178,7 @@ mod tests {
             "oversized content must be rejected"
         );
 
-        let bad_path = CallToolRequestParams::new("stacks.file.write").with_arguments(arguments(
+        let bad_path = CallToolRequestParams::new("stacks_file_write").with_arguments(arguments(
             &json!({ "selector": "stack-1", "file_path": "bad\npath", "contents": "x" }),
         ));
         assert!(

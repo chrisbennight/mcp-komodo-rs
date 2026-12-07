@@ -503,7 +503,7 @@ mod tests {
                         .header("MCP-Protocol-Version", "2025-11-25")
                         .body(Body::from(
                             json!({"jsonrpc":"2.0", "id":1,"method":"tools/call",
-                    "params":{"name":"system.status","arguments":{}}})
+                    "params":{"name":"system_status","arguments":{}}})
                             .to_string(),
                         ))
                         .unwrap(),
@@ -548,10 +548,10 @@ mod tests {
                         .header("X-MCP-Identity", token.as_str())
                         .header("MCP-Protocol-Version", version)
                         .header("Mcp-Method", "tools/call")
-                        .header("Mcp-Name", "system.status")
+                        .header("Mcp-Name", "system_status")
                         .body(Body::from(
                             json!({"jsonrpc":"2.0", "id":2, "method":"tools/call",
-                                "params":{"name":"system.status","arguments":{},"_meta":{
+                                "params":{"name":"system_status","arguments":{},"_meta":{
                                     "io.modelcontextprotocol/protocolVersion":version,
                                     "io.modelcontextprotocol/clientCapabilities":{}}}})
                             .to_string(),

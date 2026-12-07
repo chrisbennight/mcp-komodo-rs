@@ -102,12 +102,12 @@ async fn stdio_reads_with_log_filter(filter: &str, profile: &str) {
     let catalog = reply(&mut output).await;
     assert!(catalog["result"].get("resultType").is_none(), "{catalog}");
     let tools = catalog["result"]["tools"].as_array().expect("tools");
-    assert!(tools.iter().any(|tool| tool["name"] == "system.status"));
+    assert!(tools.iter().any(|tool| tool["name"] == "system_status"));
     for name in [
-        "stacks.config.read",
-        "stacks.compose.read",
-        "stacks.environment.read",
-        "stacks.logs.tail",
+        "stacks_config_read",
+        "stacks_compose_read",
+        "stacks_environment_read",
+        "stacks_logs_tail",
     ] {
         assert!(tools.iter().any(|tool| tool["name"] == name));
     }
@@ -115,9 +115,9 @@ async fn stdio_reads_with_log_filter(filter: &str, profile: &str) {
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
     }
     for (id, name) in [
-        (3, "system.status"),
-        (4, "stacks.stop"),
-        (5, "stacks.environment.read"),
+        (3, "system_status"),
+        (4, "stacks_stop"),
+        (5, "stacks_environment_read"),
     ] {
         let args = if id == 5 {
             json!({"selector":"stack"})
@@ -180,7 +180,7 @@ async fn mcp_2026_07_28_requests_are_served_without_initialize() {
     };
     let list = json!({"method":"tools/list","params":{"_meta":meta("2026-07-28")}});
     let call = json!({"method":"tools/call","params":{
-        "name":"system.status","arguments":{},"_meta":meta("2026-07-28")}});
+        "name":"system_status","arguments":{},"_meta":meta("2026-07-28")}});
     let unknown = json!({"method":"tools/list","params":{"_meta":meta("2099-01-01")}});
     // Each order runs in a fresh process: one starts with a supported request,
     // the other with an unknown version that is refused before the session
@@ -216,7 +216,7 @@ async fn mcp_2026_07_28_requests_are_served_without_initialize() {
                 1 => {
                     assert_eq!(response["result"]["resultType"], "complete", "{response}");
                     let tools = response["result"]["tools"].as_array().expect("tools");
-                    assert!(tools.iter().any(|tool| tool["name"] == "system.status"));
+                    assert!(tools.iter().any(|tool| tool["name"] == "system_status"));
                 }
                 2 => {
                     assert_eq!(response["result"]["resultType"], "complete", "{response}");
