@@ -24,13 +24,13 @@ transports the credential bytes. Ordinary content keeps its read/write contract.
 
 ## Things to try
 
-**Find a stack and check its state.** Use `stacks.search` to find resources, then
-`stacks.status` to inspect one by name or ID. The local profile also includes
+**Find a stack and check its state.** Use `stacks_search` to find resources, then
+`stacks_status` to inspect one by name or ID. The local profile also includes
 status tools for servers, deployments, builds, repositories, and operations.
 [Connect a local client](docs/quickstart.md).
 
 **Deploy a change and follow the result.** With the gateway profile and the
-required authorization, call `stacks.deploy`, then use the operation receipt to
+required authorization, call `stacks_deploy`, then use the operation receipt to
 check progress. An interrupted write may already have reached Komodo;
 [reconcile its outcome](docs/reconciliation.md) before trying again.
 
@@ -39,8 +39,8 @@ environment, configuration, diagnostics, and logs with read credentials. The
 operator chooses access, disclosure, and approval policy.
 [See the tool reference](docs/tool-surface.md).
 
-**Check network addressing.** Use `servers.networks.search` for one server's
-network inventory and `servers.networks.read` for IPAM settings and attached
+**Check network addressing.** Use `servers_networks_search` for one server's
+network inventory and `servers_networks_read` for IPAM settings and attached
 endpoint addresses. Network addresses, options, and labels remain ordinary facts;
 the operator owns disclosure policy.
 
@@ -89,8 +89,8 @@ The server does not load `.env` files itself. Keep credentials out of command
 arguments and committed configuration. Client configuration locations and secret
 interfaces vary; see the [full quickstart](docs/quickstart.md).
 
-Connect the client and call `system.status` with `{}`. A successful response
-includes `reachable: true` and your Core version. Then call `stacks.search` with
+Connect the client and call `system_status` with `{}`. A successful response
+includes `reachable: true` and your Core version. Then call `stacks_search` with
 `{"limit": 10}` to find a resource. Local stdio needs no gateway or administrative
 key. Configuration, diagnostics, and logs are available with read credentials;
 the read-only profile excludes mutations.

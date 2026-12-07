@@ -53,9 +53,9 @@ stdio to an unauthenticated network listener.
 
 ## First call
 
-Connect the client, initialize MCP, and list tools. Call `system.status` with
+Connect the client, initialize MCP, and list tools. Call `system_status` with
 `{}`. A result with `reachable: true` and the Core version confirms the process
-can authenticate to the upstream read API. Then try `stacks.search` with
+can authenticate to the upstream read API. Then try `stacks_search` with
 `{"limit": 10}`. Configuration, logs, diagnostics, Compose, and environment
 reads are available through their typed tools. Mutations are absent from this
 profile and rejected even if called by name. Literal credential values require
@@ -79,7 +79,7 @@ Core version. See [compatibility](compatibility.md).
 | --- | --- |
 | The client cannot start the server | Use the absolute binary path and `--stdio`; check that the build completed and the file is executable. |
 | The server exits at startup | Confirm the child process receives all three required variables. A variable in a shell is not automatically present in a separately launched desktop client. |
-| `system.status` fails | Check Core reachability from the client process, the Core base URL, and the service user's read permissions. Never include credential values in a report. |
+| `system_status` fails | Check Core reachability from the client process, the Core base URL, and the service user's read permissions. Never include credential values in a report. |
 | A tool is missing | Check the selected capability profile and upstream credentials. All reads are included; mutations require a mutating profile and a complete admin credential pair. |
 | Search finds no matching resources | Check the search text and the resources visible to the read identity. A successful connection does not grant access to every resource. |
 

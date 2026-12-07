@@ -15,8 +15,8 @@ to Komodo.
 
 ## Receipt available
 
-Execution tools and `stacks.file.write` normally return an `operationId`.
-Call `operations.status` with `{"operation_id":"<operationId>"}`. The lookup
+Execution tools and `stacks_file_write` normally return an `operationId`.
+Call `operations_status` with `{"operation_id":"<operationId>"}`. The lookup
 uses that stable ID. Check `outcome`, not just the presence of a receipt:
 `accepted` and `running` are pending; `succeeded` and `failed` are completed;
 `unknown` means the reported state cannot establish a completed result.
@@ -39,20 +39,20 @@ which stage the request reached.
 
 | Write | Evidence to inspect when no receipt is available |
 | --- | --- |
-| Stack deploy/restart/stop | `operations.search`, then `operations.status` for a positively identified receipt; `stacks.status` for current resource state |
-| Deployment deploy/restart | Operation search/status and `deployments.status` |
-| Build run/cancel | Operation search/status and `builds.status` |
-| Repository pull | Operation search/status and `repos.status` |
-| `stacks.file.write` | Operation search/status and operator inspection of the intended file in Core; no generic filesystem read is exposed |
-| `stacks.config.patch` | `stacks.config.read` gives shape/presence metadata; an operator must check exact structural values through Core when that metadata is insufficient |
-| `stacks.compose.write` | Authorized `stacks.compose.read` with the configured source; compare only the intended contents |
-| `stacks.environment.write` | Authorized `stacks.environment.read`; compare only the intended environment |
-| `stacks.commands.write` | Authorized `stacks.commands.read`; compare only the fields submitted |
-| `stacks.webhook.update` | `stacks.webhook.status`; compare enabled/force-deploy flags |
-| `stacks.webhook.secret.write` | `stacks.webhook.status` for source; native `stacks.webhook.secret.read` file transfer for a custom-value comparison outside model context |
+| Stack deploy/restart/stop | `operations_search`, then `operations_status` for a positively identified receipt; `stacks_status` for current resource state |
+| Deployment deploy/restart | Operation search/status and `deployments_status` |
+| Build run/cancel | Operation search/status and `builds_status` |
+| Repository pull | Operation search/status and `repos_status` |
+| `stacks_file_write` | Operation search/status and operator inspection of the intended file in Core; no generic filesystem read is exposed |
+| `stacks_config_patch` | `stacks_config_read` gives shape/presence metadata; an operator must check exact structural values through Core when that metadata is insufficient |
+| `stacks_compose_write` | Authorized `stacks_compose_read` with the configured source; compare only the intended contents |
+| `stacks_environment_write` | Authorized `stacks_environment_read`; compare only the intended environment |
+| `stacks_commands_write` | Authorized `stacks_commands_read`; compare only the fields submitted |
+| `stacks_webhook_update` | `stacks_webhook_status`; compare enabled/force-deploy flags |
+| `stacks_webhook_secret_write` | `stacks_webhook_status` for source; native `stacks_webhook_secret_read` file transfer for a custom-value comparison outside model context |
 
 Use the mutation error's `target` as the `selector` for stack reads.
-`operations.search` retains its operation-ID/kind substring and accepts typed
+`operations_search` retains its operation-ID/kind substring and accepts typed
 filters for the exact resource target, operation kind, normalized outcome, and
 start-time interval. Use the intended target and relevant time interval to
 narrow reconciliation candidates before following result pages. Search/status results include

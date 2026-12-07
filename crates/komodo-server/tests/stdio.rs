@@ -101,12 +101,12 @@ async fn stdio_reads_with_log_filter(filter: &str, profile: &str) {
     input.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n").await.unwrap();
     let catalog = reply(&mut output).await;
     let tools = catalog["result"]["tools"].as_array().expect("tools");
-    assert!(tools.iter().any(|tool| tool["name"] == "system.status"));
+    assert!(tools.iter().any(|tool| tool["name"] == "system_status"));
     for name in [
-        "stacks.config.read",
-        "stacks.compose.read",
-        "stacks.environment.read",
-        "stacks.logs.tail",
+        "stacks_config_read",
+        "stacks_compose_read",
+        "stacks_environment_read",
+        "stacks_logs_tail",
     ] {
         assert!(tools.iter().any(|tool| tool["name"] == name));
     }
@@ -114,9 +114,9 @@ async fn stdio_reads_with_log_filter(filter: &str, profile: &str) {
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
     }
     for (id, name) in [
-        (3, "system.status"),
-        (4, "stacks.stop"),
-        (5, "stacks.environment.read"),
+        (3, "system_status"),
+        (4, "stacks_stop"),
+        (5, "stacks_environment_read"),
     ] {
         let args = if id == 5 {
             json!({"selector":"stack"})

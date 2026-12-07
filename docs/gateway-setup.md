@@ -91,7 +91,7 @@ and factual behavior without importing library-authored policy requirements.
 
 First check `/healthz` or run `komodo-mcp-rs --healthcheck`. Success proves only
 that the process is serving requests. Through your configured gateway and MCP
-client, initialize the connection, list tools, then call `system.status` with
+client, initialize the connection, list tools, then call `system_status` with
 `{}`. This is the first check that exercises upstream read credentials. Confirm
 an unauthorized identity cannot invoke a mutation before enabling operational
 use. Test mutations only against disposable resources. Follow
