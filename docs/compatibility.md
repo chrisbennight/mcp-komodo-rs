@@ -82,8 +82,9 @@ The server supports MCP `2025-11-25`, negotiated with `initialize`, and MCP
 `2026-07-28`, where each request names its protocol version in `_meta` and
 needs no `initialize`. Both are served through stateless Streamable HTTP at
 `/mcp`, or local stdio with `--stdio`. Requests for a later, unknown revision
-are refused with error `-32022`. On stdio, the first request must be `ping`,
-`initialize`, or a request that names its protocol version. The stdio
+are refused with error `-32022`. On stdio, until `initialize` arrives, every
+request other than `ping` must name its protocol version; any other request
+ends the session without a reply. The stdio
 integration tests launch the real executable, use both protocol versions, list
 tools, and check status and content reads without admin credentials and
 excluded mutations against a loopback fake Core.
