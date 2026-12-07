@@ -577,5 +577,8 @@ mod tests {
                 assert_eq!(body["error"]["code"], -32022, "{body}");
             }
         }
+        // Every request Komodo received, matched or not: one from the
+        // 2025-11-25 call and one from the 2026-07-28 call, none from the refusal.
+        assert_eq!(upstream.received_requests().await.unwrap().len(), 2);
     }
 }

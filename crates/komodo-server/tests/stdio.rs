@@ -169,77 +169,72 @@ async fn mcp_2026_07_28_requests_are_served_without_initialize() {
         .and(path("/read"))
         .and(body_partial_json(json!({"type":"GetVersion"})))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"version":"2.1.2"})))
-        .expect(1)
+        .expect(2)
         .mount(&upstream)
         .await;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_komodo-mcp-rs"))
-        .arg("--stdio")
-        .env_clear()
-        .env("KOMODO_MCP_READ_API_KEY", "synthetic-read-key")
-        .env("KOMODO_MCP_READ_API_SECRET", "synthetic-read-secret")
-        .env("KOMODO_MCP_UPSTREAM_URL", upstream.uri())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut input = child.stdin.take().unwrap();
-    let mut output = BufReader::new(child.stdout.take().unwrap());
     let meta = |version: &str| {
         json!({
             "io.modelcontextprotocol/protocolVersion":version,
             "io.modelcontextprotocol/clientCapabilities":{}
         })
     };
-    // The unknown version is sent first, so the test covers a fresh process
-    // refusing it and the session continuing for a supported version.
-    for (id, request) in [
-        (
-            3,
-            json!({"method":"tools/list","params":{"_meta":meta("2099-01-01")}}),
-        ),
-        (
-            1,
-            json!({"method":"tools/list","params":{"_meta":meta("2026-07-28")}}),
-        ),
-        (
-            2,
-            json!({"method":"tools/call","params":{
-                "name":"system.status","arguments":{},"_meta":meta("2026-07-28")}}),
-        ),
+    let list = json!({"method":"tools/list","params":{"_meta":meta("2026-07-28")}});
+    let call = json!({"method":"tools/call","params":{
+        "name":"system.status","arguments":{},"_meta":meta("2026-07-28")}});
+    let unknown = json!({"method":"tools/list","params":{"_meta":meta("2099-01-01")}});
+    // Each order runs in a fresh process: one starts with a supported request,
+    // the other with an unknown version that is refused before the session
+    // continues.
+    for requests in [
+        [(1, list.clone()), (2, call.clone()), (3, unknown.clone())],
+        [(3, unknown), (1, list), (2, call)],
     ] {
-        let mut request = request;
-        request["jsonrpc"] = json!("2.0");
-        request["id"] = json!(id);
-        input
-            .write_all(format!("{request}\n").as_bytes())
-            .await
+        let mut child = Command::new(env!("CARGO_BIN_EXE_komodo-mcp-rs"))
+            .arg("--stdio")
+            .env_clear()
+            .env("KOMODO_MCP_READ_API_KEY", "synthetic-read-key")
+            .env("KOMODO_MCP_READ_API_SECRET", "synthetic-read-secret")
+            .env("KOMODO_MCP_UPSTREAM_URL", upstream.uri())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
             .unwrap();
-        let response = reply(&mut output).await;
-        assert_eq!(response["id"], id, "{response}");
-        match id {
-            1 => {
-                assert_eq!(response["result"]["resultType"], "complete", "{response}");
-                let tools = response["result"]["tools"].as_array().expect("tools");
-                assert!(tools.iter().any(|tool| tool["name"] == "system.status"));
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        for (id, mut request) in requests {
+            request["jsonrpc"] = json!("2.0");
+            request["id"] = json!(id);
+            input
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+            let response = reply(&mut output).await;
+            assert_eq!(response["id"], id, "{response}");
+            match id {
+                1 => {
+                    assert_eq!(response["result"]["resultType"], "complete", "{response}");
+                    let tools = response["result"]["tools"].as_array().expect("tools");
+                    assert!(tools.iter().any(|tool| tool["name"] == "system.status"));
+                }
+                2 => {
+                    assert_eq!(response["result"]["resultType"], "complete", "{response}");
+                    assert_eq!(
+                        response["result"]["structuredContent"],
+                        json!({"version":"2.1.2","reachable":true})
+                    );
+                }
+                _ => assert_eq!(response["error"]["code"], -32022, "{response}"),
             }
-            2 => {
-                assert_eq!(response["result"]["resultType"], "complete", "{response}");
-                assert_eq!(
-                    response["result"]["structuredContent"],
-                    json!({"version":"2.1.2","reachable":true})
-                );
-            }
-            _ => assert_eq!(response["error"]["code"], -32022, "{response}"),
         }
+        drop(input);
+        let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(status.success());
     }
-    drop(input);
-    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(status.success());
 }
 
 #[tokio::test]
