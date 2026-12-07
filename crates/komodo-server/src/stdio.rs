@@ -4,7 +4,10 @@ use std::{io, sync::Arc, time::Duration};
 
 use rmcp::{
     RoleServer,
-    model::{ClientJsonRpcMessage, ClientRequest, JsonRpcMessage, RequestId, ServerJsonRpcMessage},
+    model::{
+        ClientJsonRpcMessage, ClientRequest, GetMeta, JsonRpcMessage, RequestId,
+        ServerJsonRpcMessage,
+    },
     transport::Transport,
 };
 use tokio::{
@@ -22,10 +25,10 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// counted until their response has been written, so a blocked stdout cannot
 /// accumulate an unbounded response queue. This transport is local-only.
 ///
-/// The server speaks MCP 2025-11-25, whose lifecycle starts with `initialize`;
-/// only `ping` may come first. Any other request before `initialize` closes
-/// the stream, so the server reports an initialization failure and writes
-/// nothing back to the peer.
+/// Until `initialize` arrives (MCP 2025-11-25 and earlier), every request other
+/// than `ping` must name its protocol version in `_meta`, as MCP 2026-07-28
+/// requires of each request. Any other request closes the stream, so the
+/// server writes nothing back to the peer for it.
 pub struct BoundedStdio<R, W> {
     read: BufReader<R>,
     line: Vec<u8>,
@@ -108,9 +111,10 @@ where
         self.line.clear();
         if let Some(JsonRpcMessage::Request(request)) = &message {
             if !self.initialized {
-                match request.request {
+                match &request.request {
                     ClientRequest::InitializeRequest(_) => self.initialized = true,
                     ClientRequest::PingRequest(_) => {}
+                    request if request.get_meta().protocol_version().is_some() => {}
                     _ => {
                         self.closed = true;
                         return None;
@@ -229,6 +233,16 @@ mod tests {
             transport.receive().await,
             Some(JsonRpcMessage::Request(_))
         ));
+
+        // A request that names its version passes, but it does not open the
+        // stream for later requests that name none.
+        let inline = "{\"jsonrpc\":\"2.0\",\"method\":\"tools/list\",\"id\":4,\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}\n";
+        let mut transport = BoundedStdio::new(
+            std::io::Cursor::new(format!("{inline}{list}")),
+            tokio::io::sink(),
+        );
+        assert!(transport.receive().await.is_some());
+        assert!(transport.receive().await.is_none());
     }
 
     #[tokio::test]

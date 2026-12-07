@@ -78,19 +78,23 @@ state fields, update pagination, operation receipt id encoding, and API-key
 headers against the exact target tag. Loopback wire tests should verify retained
 facts and literal credential boundaries using synthetic values.
 
-The MCP protocol version is `2025-11-25`, served through stateless Streamable
-HTTP at `/mcp`, or local stdio with `--stdio`. Requests for a later MCP
-revision, such as `2026-07-28`, are refused, and stdio accepts only `ping`
-before `initialize`. The stdio integration
-test launches the real executable, negotiates this protocol version, lists tools,
-and checks status and content reads without admin credentials and excluded mutations against a loopback fake Core.
+The server supports MCP `2025-11-25`, negotiated with `initialize`, and MCP
+`2026-07-28`, where each request names its protocol version in `_meta` and
+needs no `initialize`. Both are served through stateless Streamable HTTP at
+`/mcp`, or local stdio with `--stdio`. Requests for a later, unknown revision
+are refused with error `-32022`. On stdio, until `initialize` arrives, every
+request other than `ping` must name its protocol version; any other request
+ends the session without a reply. The stdio
+integration tests launch the real executable, use both protocol versions, list
+tools, and check status and content reads without admin credentials and
+excluded mutations against a loopback fake Core.
 
 | Component | Supported contract | Evidence |
 | --- | --- | --- |
 | Komodo Core | 2.1.2 request/response shapes | Loopback wire tests; no live deployment certification |
 | Resource and operation metadata | 2.1.2 and 2.3.3 list/detail fields | Version-pinned source comparison and loopback metadata regressions |
 | Network reads | Versioned 2.1.2 and 2.3.3 named requests and typed addressing facts | Loopback wire tests and MCP discovery, detail, and pagination regressions |
-| MCP | 2025-11-25 | Pinned rmcp SDK and binary stdio integration test |
+| MCP | 2025-11-25 and 2026-07-28 | Pinned rmcp SDK, HTTP router tests and binary stdio integration tests for both versions |
 | HTTP access | Gateway bearer plus verified identity JWT | Production-router status call with loopback JWKS/Core and rejected bearer/JWT tests |
 | Local access | Selected stdio capability profile, process-owner trust | Binary initialization, discovery, content read and mutation denial tests |
 | Container build target | Linux amd64 | Source-image liveness smoke test |
