@@ -166,6 +166,37 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn native_file_authorization_accepts_mcp_2026_07_28_requests() {
+    let fixture = Fixture::new(Duration::from_secs(2)).await;
+    for (transports, authorized) in [(json!(["http"]), true), (json!(["https"]), false)] {
+        let mut request = fixture.request("unused", &json!({})).map(|_| {
+            Body::from(
+                json!({"jsonrpc":"2.0","id":1,"method":"files/authorizeUpload","params":{
+                    "size":13,
+                    "_meta":{
+                        "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities":{"files":{
+                            "upload":true,"download":true,"transports":transports
+                        }}
+                    }
+                }})
+                .to_string(),
+            )
+        });
+        let headers = request.headers_mut();
+        headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        headers.insert("mcp-method", "files/authorizeUpload".parse().unwrap());
+        let response = fixture.json_response(request).await;
+        assert_eq!(
+            response["result"]["upload"]["url"].is_string(),
+            authorized,
+            "{response}"
+        );
+        assert_eq!(response.get("error").is_some(), !authorized, "{response}");
+    }
+}
+
+#[tokio::test]
 #[allow(
     clippy::too_many_lines,
     reason = "Keep the authenticated native upload, foreign-owner rejection, and download scenario together."

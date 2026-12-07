@@ -433,7 +433,7 @@ mod tests {
             .and(matches_header("x-api-key", "read"))
             .and(body_json(json!({"type":"GetVersion","params":{}})))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"version":"2.1.2"})))
-            .expect(1)
+            .expect(2)
             .mount(&upstream)
             .await;
         let jwks = MockServer::start().await;
@@ -524,41 +524,61 @@ mod tests {
             }
         }
 
-        // A complete request for a later MCP revision is refused before any
-        // upstream read; the mock above still expects exactly one call.
-        let response = router
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/mcp")
-                    .header(header::HOST, "localhost")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header(header::ACCEPT, "application/json, text/event-stream")
-                    .header(
-                        header::AUTHORIZATION,
-                        "Bearer 0123456789abcdef0123456789abcdef",
-                    )
-                    .header("X-MCP-Identity", token.as_str())
-                    .header("MCP-Protocol-Version", "2026-07-28")
-                    .header("Mcp-Method", "tools/call")
-                    .header("Mcp-Name", "system.status")
-                    .body(Body::from(
-                        json!({"jsonrpc":"2.0", "id":2, "method":"tools/call",
-                            "params":{"name":"system.status","arguments":{},"_meta":{
-                                "io.modelcontextprotocol/protocolVersion":"2026-07-28",
-                                "io.modelcontextprotocol/clientCapabilities":{}}}})
-                        .to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status = response.status();
-        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert!(body["result"].is_null(), "{body}");
-        // -32022 is the MCP error for an unsupported protocol version.
-        assert_eq!(body["error"]["code"], -32022, "{body}");
+        // MCP 2026-07-28 requests carry their protocol version in headers and
+        // `_meta` instead of an `initialize` handshake. A revision this server
+        // does not list is refused before any upstream read, so the mock above
+        // sees exactly one more call, from the 2026-07-28 request.
+        for (version, expected) in [
+            ("2026-07-28", StatusCode::OK),
+            ("2099-01-01", StatusCode::BAD_REQUEST),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header(header::HOST, "localhost")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::ACCEPT, "application/json, text/event-stream")
+                        .header(
+                            header::AUTHORIZATION,
+                            "Bearer 0123456789abcdef0123456789abcdef",
+                        )
+                        .header("X-MCP-Identity", token.as_str())
+                        .header("MCP-Protocol-Version", version)
+                        .header("Mcp-Method", "tools/call")
+                        .header("Mcp-Name", "system.status")
+                        .body(Body::from(
+                            json!({"jsonrpc":"2.0", "id":2, "method":"tools/call",
+                                "params":{"name":"system.status","arguments":{},"_meta":{
+                                    "io.modelcontextprotocol/protocolVersion":version,
+                                    "io.modelcontextprotocol/clientCapabilities":{}}}})
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(status, expected, "{body}");
+            if expected == StatusCode::OK {
+                assert_eq!(
+                    body["result"]["structuredContent"],
+                    json!({"version":"2.1.2","reachable":true}),
+                    "{body}"
+                );
+                assert_eq!(body["result"]["resultType"], "complete", "{body}");
+            } else {
+                assert!(body["result"].is_null(), "{body}");
+                // -32022 is the MCP error for an unsupported protocol version.
+                assert_eq!(body["error"]["code"], -32022, "{body}");
+            }
+        }
+        // Every request Komodo received, matched or not: one from the
+        // 2025-11-25 call and one from the 2026-07-28 call, none from the refusal.
+        assert_eq!(upstream.received_requests().await.unwrap().len(), 2);
     }
 }
