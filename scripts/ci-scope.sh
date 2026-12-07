@@ -39,7 +39,7 @@ else
       crates/*) rust=true; image=true; publish=true ;;
       Dockerfile|.dockerignore|licenses/*|LICENSE|THIRD_PARTY_NOTICES.md)
         image=true; publish=true ;;
-      scripts/test_image.sh|scripts/scan_image.sh|scripts/record_build.py|scripts/publish_image.py|scripts/package_release_evidence.py|scripts/package_notices.py)
+      scripts/test_image.sh|scripts/scan_image.sh|scripts/use_classic_image_store.py|scripts/record_build.py|scripts/publish_image.py|scripts/package_release_evidence.py|scripts/package_notices.py)
         image=true ;;
       deny.toml) deps=true ;;
     esac

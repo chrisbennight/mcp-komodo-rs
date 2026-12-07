@@ -36,6 +36,11 @@ source checks, build the image, and smoke it before publishing to
 receives the job's `GITHUB_TOKEN` through stdin. Pull requests, forks, and manual
 validation runs do not publish.
 
+Jobs that build the image first switch the runner's Docker to its classic image
+store. Publication identifies the tested image by its configuration digest, which
+only the classic store reports as the local image ID; the containerd store would
+also push a multi-manifest index that publication refuses.
+
 | Source | Image tags |
 | --- | --- |
 | Current `main` push | `sha-<full commit SHA>` and `latest` |
