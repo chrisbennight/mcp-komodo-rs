@@ -72,6 +72,15 @@ blindly to make a mismatch disappear. Re-preview the complete intended manifest 
 resolve quarantine findings before requesting publication approval. Preserve
 unrelated manifests and use the control plane's current revision precondition.
 
+Tool names use underscores, not dots (for example `stacks_deploy`, qualified as
+`komodo.stacks_deploy`), so clients that accept only `^[a-zA-Z0-9_-]{1,64}$`
+names can call them. Earlier images published dotted names such as
+`stacks.deploy`. When a gateway that admitted the dotted names moves to an
+image with underscore names, every tool is new to it: admit all of them again
+under their new names and update any authorization rule that names a Komodo
+tool as part of the same upgrade. Until then the gateway hides or quarantines
+the whole Komodo catalog.
+
 When using a reduced HTTP capability profile, pass the same `--tool-profile`
 value to both metadata export commands and the serving process. A full scaffold
 does not describe a restricted deployment. The gateway still applies user policy
