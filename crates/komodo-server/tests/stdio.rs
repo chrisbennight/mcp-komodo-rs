@@ -192,7 +192,13 @@ async fn mcp_2026_07_28_requests_are_served_without_initialize() {
             "io.modelcontextprotocol/clientCapabilities":{}
         })
     };
+    // The unknown version is sent first, so the test covers a fresh process
+    // refusing it and the session continuing for a supported version.
     for (id, request) in [
+        (
+            3,
+            json!({"method":"tools/list","params":{"_meta":meta("2099-01-01")}}),
+        ),
         (
             1,
             json!({"method":"tools/list","params":{"_meta":meta("2026-07-28")}}),
@@ -201,10 +207,6 @@ async fn mcp_2026_07_28_requests_are_served_without_initialize() {
             2,
             json!({"method":"tools/call","params":{
                 "name":"system.status","arguments":{},"_meta":meta("2026-07-28")}}),
-        ),
-        (
-            3,
-            json!({"method":"tools/list","params":{"_meta":meta("2099-01-01")}}),
         ),
     ] {
         let mut request = request;

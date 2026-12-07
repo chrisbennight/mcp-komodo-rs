@@ -53,7 +53,9 @@ stdio to an unauthenticated network listener.
 
 ## First call
 
-Connect the client, initialize MCP, and list tools. Call `system.status` with
+Connect the client and list tools. An MCP `2025-11-25` client starts with
+`initialize`; an MCP `2026-07-28` client skips it and names its protocol version
+in each request's `_meta`. Call `system.status` with
 `{}`. A result with `reachable: true` and the Core version confirms the process
 can authenticate to the upstream read API. Then try `stacks.search` with
 `{"limit": 10}`. Configuration, logs, diagnostics, Compose, and environment
@@ -61,9 +63,10 @@ reads are available through their typed tools. Mutations are absent from this
 profile and rejected even if called by name. Literal credential values require
 native file transfer, which the HTTP gateway runtime provides.
 
-The integration test exercises the real binary through stdin/stdout, performs
-initialization and tool discovery, calls status against a loopback fake Core,
-reads environment content without admin credentials, and checks that mutations are denied:
+The integration tests exercise the real binary through stdin/stdout with both
+protocol versions, perform tool discovery, call status against a loopback fake
+Core, read environment content without admin credentials, and check that
+mutations are denied:
 
 ```sh
 cargo test --locked -p komodo-server --test stdio
