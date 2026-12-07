@@ -100,6 +100,7 @@ async fn stdio_reads_with_log_filter(filter: &str, profile: &str) {
     );
     input.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n").await.unwrap();
     let catalog = reply(&mut output).await;
+    assert!(catalog["result"].get("resultType").is_none(), "{catalog}");
     let tools = catalog["result"]["tools"].as_array().expect("tools");
     assert!(tools.iter().any(|tool| tool["name"] == "system.status"));
     for name in [

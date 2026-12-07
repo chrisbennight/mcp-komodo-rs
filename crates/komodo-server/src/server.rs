@@ -71,7 +71,7 @@ pub fn build_router(
             .with_cancellation_token(cancellation.child_token())
             .with_allowed_hosts(allowed_hosts)
             .with_allowed_origins(allowed_origins)
-            .with_stateful_mode(false)
+            .with_legacy_session_mode(false)
             .with_json_response(true),
     );
 
@@ -518,7 +518,45 @@ mod tests {
                     body["result"]["structuredContent"],
                     json!({"version":"2.1.2","reachable":true})
                 );
+                // 2025-11-25 results keep their wire shape without the later
+                // revision's result discriminator.
+                assert!(body["result"].get("resultType").is_none(), "{body}");
             }
         }
+
+        // A complete request for a later MCP revision is refused before any
+        // upstream read; the mock above still expects exactly one call.
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ACCEPT, "application/json, text/event-stream")
+                    .header(
+                        header::AUTHORIZATION,
+                        "Bearer 0123456789abcdef0123456789abcdef",
+                    )
+                    .header("X-MCP-Identity", token.as_str())
+                    .header("MCP-Protocol-Version", "2026-07-28")
+                    .header("Mcp-Method", "tools/call")
+                    .header("Mcp-Name", "system.status")
+                    .body(Body::from(
+                        json!({"jsonrpc":"2.0", "id":2, "method":"tools/call",
+                            "params":{"name":"system.status","arguments":{},"_meta":{
+                                "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                                "io.modelcontextprotocol/clientCapabilities":{}}}})
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body["result"].is_null(), "{body}");
     }
 }

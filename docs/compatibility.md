@@ -79,7 +79,9 @@ headers against the exact target tag. Loopback wire tests should verify retained
 facts and literal credential boundaries using synthetic values.
 
 The MCP protocol version is `2025-11-25`, served through stateless Streamable
-HTTP at `/mcp`, or local stdio with `--stdio`. The stdio integration
+HTTP at `/mcp`, or local stdio with `--stdio`. Requests for a later MCP
+revision, such as `2026-07-28`, are refused, and stdio accepts only `ping`
+before `initialize`. The stdio integration
 test launches the real executable, negotiates this protocol version, lists tools,
 and checks status and content reads without admin credentials and excluded mutations against a loopback fake Core.
 
