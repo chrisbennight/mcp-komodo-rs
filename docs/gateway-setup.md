@@ -74,7 +74,7 @@ unrelated manifests and use the control plane's current revision precondition.
 
 Tool names use underscores, not dots (for example `stacks_deploy`), so the
 server's own names match `^[a-zA-Z0-9_-]{1,64}$`, which some clients require.
-A gateway-qualified name such as `komodo.stacks_deploy`, still
+A gateway-qualified name such as `komodo.stacks_deploy` still
 contains the gateway's dot separator. Clients with that rule can use it only if
 the gateway presents tool names without dots.
 
