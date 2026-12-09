@@ -37,6 +37,9 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+# Already resolved through rustls and jsonwebtoken; used only to generate an
+# RSA key and sign RS256 tokens at test time.
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"] }
 ed25519-dalek.workspace = true
 wiremock.workspace = true
 

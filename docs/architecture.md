@@ -27,6 +27,13 @@ seconds. Their expiration may be no more than 330 seconds in the future. These
 bounds prevent an otherwise valid signed token from becoming a long-lived
 credential.
 
+When [Authentik tokens](configuration.md#authentik-tokens-optional) are
+configured, a gateway may instead send only an Authentik access token as the
+bearer. The server checks the static bearers first and verifies a
+non-matching bearer as an RS256 Authentik token with its own issuer, audience,
+expiry, and actor checks. That path does not apply the identity-token age and
+lifetime bounds above; Authentik's short token validity limits its lifetime.
+
 `komodo-mcp` parses the exact Rust-derived input schema and validates runtime
 bounds before choosing a read-only or administrative API client. `komodo-api`
 then sends one typed Komodo envelope over a proxy-free, redirect-free client.

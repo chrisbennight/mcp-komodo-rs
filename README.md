@@ -114,7 +114,7 @@ credentials, and rejection of unavailable operations. It uses a loopback fake. S
 | Gateway HTTP | All typed reads and selected mutations; native credential file transfer | Read credentials, optional separate admin credentials, and a gateway implementing identity, authorization, and approval |
 
 The HTTP endpoint requires a rotating gateway bearer and a verified identity JWT
-on every MCP request. A Komodo API key alone cannot authenticate an ordinary
+on every MCP request, or an optional verified Authentik access token in their place. A Komodo API key alone cannot authenticate an ordinary
 client to it. The gateway owns per-user policy and approvals; tool annotations
 do not grant access. [Configure the gateway profile](docs/gateway-setup.md).
 

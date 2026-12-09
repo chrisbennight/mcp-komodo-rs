@@ -10,7 +10,10 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::JwkSet};
+use jsonwebtoken::{
+    Algorithm, DecodingKey, Validation, decode, decode_header,
+    jwk::{AlgorithmParameters, JwkSet, KeyAlgorithm},
+};
 use serde::{Deserialize, Serialize};
 use subtle::{Choice, ConstantTimeEq};
 use thiserror::Error;
@@ -95,6 +98,10 @@ pub enum AuthConfigError {
     InvalidIdentitySettings,
     #[error("failed to construct the identity verification client")]
     IdentityClient,
+    #[error(
+        "Authentik audience must be non-empty without surrounding whitespace or control characters"
+    )]
+    InvalidAuthentikAudience,
 }
 
 fn validate_bearer(value: &str) -> Result<(), AuthConfigError> {
@@ -323,6 +330,218 @@ impl IdentityVerifier {
     }
 }
 
+/// Settings for accepting an Authentik-issued access token as the bearer.
+#[derive(Debug, Clone)]
+pub struct AuthentikSettings {
+    /// Key source, exact issuer, and required outermost `act.sub`.
+    pub verifier: IdentityVerifierSettings,
+    /// Value that the token's `aud` claim must contain.
+    pub audience: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthentikClaims {
+    sub: String,
+    act: ActorClaim,
+}
+
+/// How the background task keeps the Authentik key set current.
+#[derive(Debug, Clone, Copy)]
+struct AuthentikRefresh {
+    /// Time between scheduled refreshes after a successful fetch.
+    interval: Duration,
+    /// Minimum time between the previous fetch attempt and an early refresh
+    /// requested because a token named an unknown key.
+    early_refresh_spacing: Duration,
+    /// First retry delay after a failed fetch; it doubles up to `interval`.
+    first_retry: Duration,
+}
+
+impl Default for AuthentikRefresh {
+    fn default() -> Self {
+        Self {
+            interval: Duration::from_mins(5),
+            early_refresh_spacing: MINIMUM_JWKS_REFRESH_INTERVAL,
+            first_retry: Duration::from_secs(1),
+        }
+    }
+}
+
+/// A request for an early key refresh, shared by verifiers and the refresh task.
+#[derive(Default)]
+struct EarlyRefresh {
+    requested: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl EarlyRefresh {
+    /// Ask once; further misses before the next fetch starts are coalesced.
+    fn request(&self) {
+        if !self
+            .requested
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.notify.notify_one();
+        }
+    }
+}
+
+/// Verifies Authentik access tokens exchanged by Tyk for this server.
+///
+/// Requests never fetch keys. A background task loads the Authentik key set at
+/// startup, retries with backoff while it is unavailable, refreshes it on a
+/// fixed interval, and performs at most one early refresh per spacing period
+/// when a token names an unknown key. Verification uses only the cached set and
+/// accepts only RS256 signatures from RSA keys.
+#[derive(Clone)]
+pub struct AuthentikVerifier {
+    settings: Arc<AuthentikSettings>,
+    keys: tokio::sync::watch::Receiver<Option<Arc<JwkSet>>>,
+    early_refresh: Arc<EarlyRefresh>,
+}
+
+impl AuthentikVerifier {
+    /// Validate the settings and start the background key refresh task, which
+    /// stops when `cancellation` fires or every verifier clone is dropped.
+    /// Call from within a Tokio runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unsafe key URL, an empty issuer, an invalid
+    /// actor or audience, or a client construction failure.
+    pub fn start(
+        settings: AuthentikSettings,
+        cancellation: tokio_util::sync::CancellationToken,
+    ) -> Result<Self, AuthConfigError> {
+        Self::start_with_refresh(settings, AuthentikRefresh::default(), cancellation)
+    }
+
+    fn start_with_refresh(
+        settings: AuthentikSettings,
+        refresh: AuthentikRefresh,
+        cancellation: tokio_util::sync::CancellationToken,
+    ) -> Result<Self, AuthConfigError> {
+        let audience = settings.audience.as_str();
+        if audience.is_empty()
+            || audience.trim() != audience
+            || audience.chars().any(char::is_control)
+        {
+            return Err(AuthConfigError::InvalidAuthentikAudience);
+        }
+        // Reuse the identity verifier's URL policy, redirect-free client, and
+        // size-bounded fetch; its own on-demand cache is never used here.
+        let fetcher = IdentityVerifier::new(settings.verifier.clone())?;
+        let (sender, keys) = tokio::sync::watch::channel(None);
+        let early_refresh = Arc::new(EarlyRefresh::default());
+        tokio::spawn(refresh_authentik_keys(
+            fetcher,
+            sender,
+            Arc::clone(&early_refresh),
+            refresh,
+            cancellation,
+        ));
+        Ok(Self {
+            settings: Arc::new(settings),
+            keys,
+            early_refresh,
+        })
+    }
+
+    fn cached_key(&self, key_id: &str) -> Option<jsonwebtoken::jwk::Jwk> {
+        self.keys
+            .borrow()
+            .as_ref()
+            .and_then(|keys| keys.find(key_id))
+            .cloned()
+    }
+
+    fn verify(&self, token: &str) -> Result<IdentityPrincipal, IdentityError> {
+        let header = decode_header(token).map_err(|_| IdentityError::Invalid)?;
+        if header.alg != Algorithm::RS256 {
+            return Err(IdentityError::Invalid);
+        }
+        let key_id = header.kid.ok_or(IdentityError::Invalid)?;
+        let Some(key) = self.cached_key(&key_id) else {
+            // Misses are coalesced into one early refresh, and the refresh
+            // task enforces the spacing; the request itself never fetches.
+            self.early_refresh.request();
+            return Err(IdentityError::KeyUnavailable);
+        };
+        if !matches!(key.algorithm, AlgorithmParameters::RSA(_))
+            || key
+                .common
+                .key_algorithm
+                .is_some_and(|algorithm| algorithm != KeyAlgorithm::RS256)
+        {
+            return Err(IdentityError::Invalid);
+        }
+        let decoding = DecodingKey::from_jwk(&key).map_err(|_| IdentityError::Invalid)?;
+        let mut validation = Validation::new(Algorithm::RS256);
+        validation.set_issuer(&[self.settings.verifier.issuer.as_str()]);
+        validation.set_audience(&[self.settings.audience.as_str()]);
+        validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+        validation.validate_nbf = true;
+        validation.leeway = CLOCK_SKEW_SECONDS.unsigned_abs();
+        let claims = decode::<AuthentikClaims>(token, &decoding, &validation)
+            .map_err(|_| IdentityError::Invalid)?
+            .claims;
+        if claims.sub.is_empty() || claims.act.sub != self.settings.verifier.actor {
+            return Err(IdentityError::Invalid);
+        }
+        Ok(IdentityPrincipal {
+            subject: claims.sub,
+            groups: Vec::new(),
+        })
+    }
+}
+
+/// Keep the Authentik key set current. A failed fetch keeps the previous set
+/// and retries with doubling delays; it never affects the static bearer path.
+async fn refresh_authentik_keys(
+    fetcher: IdentityVerifier,
+    keys: tokio::sync::watch::Sender<Option<Arc<JwkSet>>>,
+    early_refresh: Arc<EarlyRefresh>,
+    refresh: AuthentikRefresh,
+    cancellation: tokio_util::sync::CancellationToken,
+) {
+    let mut retry = refresh.first_retry;
+    loop {
+        let attempted_at = tokio::time::Instant::now();
+        early_refresh
+            .requested
+            .store(false, std::sync::atomic::Ordering::Release);
+        let result = tokio::select! {
+            () = cancellation.cancelled() => return,
+            () = keys.closed() => return,
+            result = fetcher.fetch_keys() => result,
+        };
+        let wait = if let Ok(set) = result {
+            keys.send_replace(Some(Arc::new(set)));
+            retry = refresh.first_retry;
+            refresh.interval
+        } else {
+            tracing::warn!("Authentik key set is unavailable; retrying in the background");
+            let wait = retry;
+            retry = retry.saturating_mul(2).min(refresh.interval);
+            wait
+        };
+        let scheduled = tokio::time::Instant::now() + wait;
+        tokio::select! {
+            () = cancellation.cancelled() => return,
+            () = keys.closed() => return,
+            () = tokio::time::sleep_until(scheduled) => {}
+            () = early_refresh.notify.notified() => {
+                let early = (attempted_at + refresh.early_refresh_spacing).min(scheduled);
+                tokio::select! {
+                    () = cancellation.cancelled() => return,
+                    () = keys.closed() => return,
+                    () = tokio::time::sleep_until(early) => {}
+                }
+            }
+        }
+    }
+}
+
 fn validate_jwks_url(url: &Url) -> Result<(), AuthConfigError> {
     if url.username().is_empty()
         && url.password().is_none()
@@ -357,6 +576,7 @@ pub struct IngressAuth {
     verifier: IdentityVerifier,
     allowed_hosts: Arc<[String]>,
     allowed_origins: Arc<[String]>,
+    authentik: Option<AuthentikVerifier>,
 }
 
 impl IngressAuth {
@@ -372,7 +592,15 @@ impl IngressAuth {
             verifier,
             allowed_hosts: allowed_hosts.into(),
             allowed_origins: allowed_origins.into(),
+            authentik: None,
         }
+    }
+
+    /// Also accept Authentik access tokens that do not match a static bearer.
+    #[must_use]
+    pub fn with_authentik(mut self, authentik: Option<AuthentikVerifier>) -> Self {
+        self.authentik = authentik;
+        self
     }
 }
 
@@ -438,7 +666,7 @@ async fn authenticate(
         .and_then(|value| value.strip_prefix("Bearer "))
         .ok_or(IngressFailure::Unauthorized)?;
     if !auth.bearers.accepts(bearer.as_bytes()) {
-        return Err(IngressFailure::Unauthorized);
+        return authenticate_authentik(auth, headers, bearer);
     }
     let identity = headers
         .get(IDENTITY_HEADER)
@@ -450,6 +678,29 @@ async fn authenticate(
         .map_err(|_| IngressFailure::Unauthorized)
 }
 
+/// Accept a bearer that is not a static gateway bearer only when it is a
+/// valid Authentik token and no gateway identity header competes with it.
+fn authenticate_authentik(
+    auth: &IngressAuth,
+    headers: &axum::http::HeaderMap,
+    bearer: &str,
+) -> Result<IdentityPrincipal, IngressFailure> {
+    let authentik = auth
+        .authentik
+        .as_ref()
+        .ok_or(IngressFailure::Unauthorized)?;
+    if headers.contains_key(IDENTITY_HEADER) {
+        return Err(IngressFailure::Unauthorized);
+    }
+    authentik
+        .verify(bearer)
+        .map_err(|_| IngressFailure::Unauthorized)
+}
+
+#[cfg(test)]
+#[path = "../tests/support/test_rsa.rs"]
+mod test_rsa;
+
 #[cfg(test)]
 mod tests {
     use std::{sync::Arc, time::Duration};
@@ -459,6 +710,7 @@ mod tests {
     use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
     use serde::Serialize;
+    use tokio_util::sync::CancellationToken;
     use url::Url;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
@@ -466,9 +718,9 @@ mod tests {
     };
 
     use super::{
-        AuthConfigError, GatewayBearers, IdentityError, IdentityVerifier, IdentityVerifierSettings,
-        IngressAuth, MAXIMUM_IDENTITY_ACTOR_BYTES, MAXIMUM_JWKS_BYTES, authenticate,
-        unix_timestamp,
+        AuthConfigError, AuthentikRefresh, AuthentikSettings, AuthentikVerifier, GatewayBearers,
+        IdentityError, IdentityVerifier, IdentityVerifierSettings, IngressAuth,
+        MAXIMUM_IDENTITY_ACTOR_BYTES, MAXIMUM_JWKS_BYTES, authenticate, unix_timestamp,
     };
 
     const CURRENT_BEARER: &str = "0123456789abcdef0123456789abcdef";
@@ -953,5 +1205,381 @@ mod tests {
             invalid.remove(missing);
             assert!(authenticate(&auth, &invalid).await.is_err());
         }
+    }
+
+    const AUTHENTIK_ISSUER: &str = "https://auth.example.test/application/o/tyk-upstream-komodo/";
+    const AUTHENTIK_AUDIENCE: &str = "http://komodo-mcp:8000/mcp";
+    const AUTHENTIK_ACTOR: &str = "tyk-exchange";
+    const AUTHENTIK_KEY_ID: &str = "authentik-rsa";
+
+    use super::test_rsa::test_rsa_key;
+
+    fn authentik_claims() -> serde_json::Value {
+        let now = unix_timestamp().expect("timestamp");
+        serde_json::json!({
+            "iss": AUTHENTIK_ISSUER,
+            "aud": [AUTHENTIK_AUDIENCE, "another-audience"],
+            "sub": "authentik-subject",
+            "iat": now,
+            "exp": now + 240,
+            "act": {"sub": AUTHENTIK_ACTOR, "act": {"sub": "nested-actor-is-ignored"}}
+        })
+    }
+
+    fn authentik_token(claims: &serde_json::Value) -> String {
+        authentik_token_with_header(claims, Algorithm::RS256, Some(AUTHENTIK_KEY_ID))
+    }
+
+    fn authentik_token_with_header(
+        claims: &serde_json::Value,
+        algorithm: Algorithm,
+        key_id: Option<&str>,
+    ) -> String {
+        if algorithm == Algorithm::RS256 {
+            return test_rsa_key().sign(claims, key_id);
+        }
+        let mut header = Header::new(algorithm);
+        header.kid = key_id.map(str::to_owned);
+        let key = match algorithm {
+            Algorithm::HS256 => EncodingKey::from_secret(test_rsa_key().modulus.as_bytes()),
+            Algorithm::EdDSA => {
+                EncodingKey::from_ed_der(signing_key().to_pkcs8_der().expect("PKCS#8").as_bytes())
+            }
+            other => panic!("unsupported test algorithm {other:?}"),
+        };
+        encode(&header, claims, &key).expect("Authentik token")
+    }
+
+    fn authentik_jwks(key_id: &str) -> serde_json::Value {
+        let rsa = test_rsa_key();
+        serde_json::json!({
+            "keys": [
+                {"kty": "RSA", "use": "sig", "alg": "RS256", "kid": key_id,
+                    "n": rsa.modulus, "e": rsa.exponent},
+                {"kty": "OKP", "crv": "Ed25519", "kid": "okp-key",
+                    "x": URL_SAFE_NO_PAD.encode(signing_key().verifying_key().as_bytes())}
+            ]
+        })
+    }
+
+    fn authentik_settings(server: &MockServer, audience: &str) -> AuthentikSettings {
+        AuthentikSettings {
+            verifier: IdentityVerifierSettings {
+                jwks_url: Url::parse(&format!("{}/jwks/", server.uri())).expect("JWKS URL"),
+                issuer: AUTHENTIK_ISSUER.into(),
+                actor: AUTHENTIK_ACTOR.into(),
+                request_timeout: Duration::from_secs(2),
+                cache_ttl: Duration::from_mins(1),
+            },
+            audience: audience.into(),
+        }
+    }
+
+    fn quick_refresh(interval: Duration) -> AuthentikRefresh {
+        AuthentikRefresh {
+            interval,
+            early_refresh_spacing: Duration::from_millis(300),
+            first_retry: Duration::from_millis(50),
+        }
+    }
+
+    async fn fetch_count(server: &MockServer) -> usize {
+        server.received_requests().await.unwrap_or_default().len()
+    }
+
+    async fn wait_for_fetches(server: &MockServer, count: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fetch_count(server).await < count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("expected key fetches");
+        // Let the refresh task publish what it fetched.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    async fn authentik_verifier() -> (AuthentikVerifier, MockServer) {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/jwks/"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(authentik_jwks(AUTHENTIK_KEY_ID)),
+            )
+            .mount(&server)
+            .await;
+        let verifier = AuthentikVerifier::start_with_refresh(
+            authentik_settings(&server, AUTHENTIK_AUDIENCE),
+            quick_refresh(Duration::from_hours(1)),
+            CancellationToken::new(),
+        )
+        .expect("Authentik verifier");
+        wait_for_fetches(&server, 1).await;
+        (verifier, server)
+    }
+
+    #[tokio::test]
+    async fn authentik_audience_must_be_exact_text() {
+        let server = MockServer::start().await;
+        for audience in [
+            "",
+            " http://komodo-mcp:8000/mcp",
+            "http://komodo-mcp:8000/mcp\n",
+        ] {
+            assert!(matches!(
+                AuthentikVerifier::start(
+                    authentik_settings(&server, audience),
+                    CancellationToken::new()
+                ),
+                Err(AuthConfigError::InvalidAuthentikAudience)
+            ));
+        }
+        assert_eq!(fetch_count(&server).await, 0);
+    }
+
+    #[tokio::test]
+    async fn authentik_keys_load_in_the_background_and_retry_after_failure() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(2)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(authentik_jwks(AUTHENTIK_KEY_ID)),
+            )
+            .mount(&server)
+            .await;
+        let cancellation = CancellationToken::new();
+        let verifier = AuthentikVerifier::start_with_refresh(
+            authentik_settings(&server, AUTHENTIK_AUDIENCE),
+            quick_refresh(Duration::from_hours(1)),
+            cancellation.clone(),
+        )
+        .expect("Authentik verifier");
+        assert!(matches!(
+            verifier.verify(&authentik_token(&authentik_claims())),
+            Err(IdentityError::KeyUnavailable)
+        ));
+        wait_for_fetches(&server, 3).await;
+        assert!(
+            verifier
+                .verify(&authentik_token(&authentik_claims()))
+                .is_ok()
+        );
+        assert_eq!(fetch_count(&server).await, 3);
+
+        // After cancellation the task stops: an unknown key no longer refreshes.
+        cancellation.cancel();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let unknown =
+            authentik_token_with_header(&authentik_claims(), Algorithm::RS256, Some("unknown"));
+        assert!(verifier.verify(&unknown).is_err());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(fetch_count(&server).await, 3);
+    }
+
+    #[tokio::test]
+    async fn requests_never_fetch_keys_and_unknown_keys_trigger_one_spaced_refresh() {
+        let (verifier, server) = authentik_verifier().await;
+        let rotated =
+            authentik_token_with_header(&authentik_claims(), Algorithm::RS256, Some("rotated"));
+        server.reset().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(authentik_jwks("rotated")))
+            .mount(&server)
+            .await;
+        for _ in 0..5 {
+            assert!(matches!(
+                verifier.verify(&rotated),
+                Err(IdentityError::KeyUnavailable)
+            ));
+        }
+        // The early refresh waits out the spacing after the startup fetch.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fetch_count(&server).await, 0);
+        wait_for_fetches(&server, 1).await;
+        assert!(verifier.verify(&rotated).is_ok());
+
+        let unknown = authentik_token_with_header(
+            &authentik_claims(),
+            Algorithm::RS256,
+            Some("still-unknown"),
+        );
+        for _ in 0..5 {
+            assert!(verifier.verify(&unknown).is_err());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fetch_count(&server).await, 1);
+        wait_for_fetches(&server, 2).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(fetch_count(&server).await, 2);
+    }
+
+    #[tokio::test]
+    async fn authentik_keys_refresh_on_the_fixed_interval() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(authentik_jwks(AUTHENTIK_KEY_ID)),
+            )
+            .mount(&server)
+            .await;
+        let _verifier = AuthentikVerifier::start_with_refresh(
+            authentik_settings(&server, AUTHENTIK_AUDIENCE),
+            quick_refresh(Duration::from_millis(200)),
+            CancellationToken::new(),
+        )
+        .expect("Authentik verifier");
+        wait_for_fetches(&server, 3).await;
+    }
+
+    #[tokio::test]
+    async fn authentik_token_is_verified_against_pinned_claims_and_cached_keys() {
+        let (verifier, server) = authentik_verifier().await;
+        for _ in 0..3 {
+            let principal = verifier
+                .verify(&authentik_token(&authentik_claims()))
+                .expect("valid Authentik token");
+            assert_eq!(principal.subject, "authentik-subject");
+            assert!(principal.groups.is_empty());
+        }
+        let mut single_audience = authentik_claims();
+        single_audience["aud"] = AUTHENTIK_AUDIENCE.into();
+        assert!(verifier.verify(&authentik_token(&single_audience)).is_ok());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+        let now = unix_timestamp().expect("timestamp");
+        let mut invalid = Vec::new();
+        for (claim, value) in [
+            (
+                "iss",
+                serde_json::json!("https://auth.example.test/application/o/other/"),
+            ),
+            (
+                "iss",
+                serde_json::json!(AUTHENTIK_ISSUER.trim_end_matches('/')),
+            ),
+            ("aud", serde_json::json!("http://other-mcp:8000/mcp")),
+            ("aud", serde_json::json!(["komodo"])),
+            ("exp", serde_json::json!(now - 31)),
+            ("nbf", serde_json::json!(now + 31)),
+            ("sub", serde_json::json!("")),
+            ("act", serde_json::json!({"sub": "tyk"})),
+            (
+                "act",
+                serde_json::json!({"sub": "other", "act": {"sub": AUTHENTIK_ACTOR}}),
+            ),
+            ("act", serde_json::json!("tyk-exchange")),
+        ] {
+            let mut claims = authentik_claims();
+            claims[claim] = value;
+            invalid.push(authentik_token(&claims));
+        }
+        for missing in ["iss", "aud", "exp", "sub", "act"] {
+            let mut claims = authentik_claims();
+            claims.as_object_mut().expect("claims").remove(missing);
+            invalid.push(authentik_token(&claims));
+        }
+        invalid.push(authentik_token_with_header(
+            &authentik_claims(),
+            Algorithm::HS256,
+            Some(AUTHENTIK_KEY_ID),
+        ));
+        invalid.push(authentik_token_with_header(
+            &authentik_claims(),
+            Algorithm::EdDSA,
+            Some("okp-key"),
+        ));
+        invalid.push(authentik_token_with_header(
+            &authentik_claims(),
+            Algorithm::RS256,
+            None,
+        ));
+        invalid.push(authentik_token_with_header(
+            &authentik_claims(),
+            Algorithm::RS256,
+            Some("okp-key"),
+        ));
+        for token in invalid {
+            assert!(
+                matches!(verifier.verify(&token), Err(IdentityError::Invalid)),
+                "token should be refused"
+            );
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ingress_accepts_either_static_path_or_authentik_token_but_not_both() {
+        let (gateway_verifier, signing, _gateway_server) = verifier().await;
+        let (authentik, _authentik_server) = authentik_verifier().await;
+        let bearers = Arc::new(GatewayBearers::new(CURRENT_BEARER.into(), None).expect("bearers"));
+        let hosts = vec!["komodo-mcp:8000".into()];
+        let without_authentik = IngressAuth::new(
+            Arc::clone(&bearers),
+            gateway_verifier.clone(),
+            hosts.clone(),
+            Vec::new(),
+        );
+        let with_authentik = IngressAuth::new(bearers, gateway_verifier, hosts, Vec::new())
+            .with_authentik(Some(authentik));
+
+        let mut static_path = HeaderMap::new();
+        static_path.insert(header::HOST, HeaderValue::from_static("komodo-mcp:8000"));
+        static_path.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {CURRENT_BEARER}")).expect("authorization"),
+        );
+        static_path.insert(
+            "x-mcp-identity",
+            HeaderValue::from_str(&token(&signing, &valid_claims())).expect("identity"),
+        );
+        for auth in [&without_authentik, &with_authentik] {
+            let principal = authenticate(auth, &static_path).await.expect("static path");
+            assert_eq!(principal.subject, "user:codex");
+            assert_eq!(principal.groups, ["komodo-admin"]);
+            let mut missing_identity = static_path.clone();
+            missing_identity.remove("x-mcp-identity");
+            assert!(authenticate(auth, &missing_identity).await.is_err());
+        }
+
+        let mut exchanged = HeaderMap::new();
+        exchanged.insert(header::HOST, HeaderValue::from_static("komodo-mcp:8000"));
+        exchanged.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", authentik_token(&authentik_claims())))
+                .expect("authorization"),
+        );
+        let principal = authenticate(&with_authentik, &exchanged)
+            .await
+            .expect("Authentik path");
+        assert_eq!(principal.subject, "authentik-subject");
+        assert!(principal.groups.is_empty());
+        assert!(authenticate(&without_authentik, &exchanged).await.is_err());
+
+        let mut both = exchanged.clone();
+        both.insert(
+            "x-mcp-identity",
+            HeaderValue::from_str(&token(&signing, &valid_claims())).expect("identity"),
+        );
+        assert!(authenticate(&with_authentik, &both).await.is_err());
+
+        let mut wrong_host = exchanged.clone();
+        wrong_host.insert(header::HOST, HeaderValue::from_static("other:8000"));
+        assert!(authenticate(&with_authentik, &wrong_host).await.is_err());
+
+        let mut unknown_bearer = exchanged;
+        unknown_bearer.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer fedcba9876543210fedcba9876543210"),
+        );
+        assert!(
+            authenticate(&with_authentik, &unknown_bearer)
+                .await
+                .is_err()
+        );
     }
 }

@@ -19,7 +19,7 @@ use tower_http::trace::TraceLayer;
 use komodo_mcp::KomodoMcp;
 
 use crate::{
-    auth::{IdentityVerifier, IngressAuth, require_gateway},
+    auth::{AuthentikVerifier, IdentityVerifier, IngressAuth, require_gateway},
     config::Settings,
     diagnostics,
     lifecycle::{RequestLimits, ScopedMcp, admit},
@@ -42,12 +42,18 @@ pub fn build_router(
     cancellation: &CancellationToken,
 ) -> Result<Router, crate::auth::AuthConfigError> {
     let verifier = IdentityVerifier::new(settings.identity.clone())?;
+    let authentik = settings
+        .authentik
+        .clone()
+        .map(|settings| AuthentikVerifier::start(settings, cancellation.child_token()))
+        .transpose()?;
     let auth = IngressAuth::new(
         Arc::clone(&settings.bearers),
         verifier,
         settings.allowed_hosts.clone(),
         settings.allowed_origins.clone(),
-    );
+    )
+    .with_authentik(authentik);
     let allowed_hosts = settings.allowed_hosts.clone();
     let allowed_origins = settings.allowed_origins.clone();
     let files = Arc::new(crate::files::TransferFiles::default());
@@ -304,6 +310,7 @@ mod tests {
                 request_timeout: Duration::from_secs(1),
                 cache_ttl: Duration::from_mins(1),
             },
+            authentik: None,
         }
     }
 

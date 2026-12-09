@@ -6,7 +6,7 @@ use zeroize::Zeroizing;
 
 use komodo_api::Credentials;
 
-use crate::auth::{AuthConfigError, GatewayBearers, IdentityVerifierSettings};
+use crate::auth::{AuthConfigError, AuthentikSettings, GatewayBearers, IdentityVerifierSettings};
 
 const MAXIMUM_SECRET_BYTES: usize = 16 * 1024;
 type EnvironmentLookup<'a> = dyn Fn(&'static str) -> Result<String, env::VarError> + 'a;
@@ -65,6 +65,9 @@ pub struct Settings {
     pub max_body_bytes: usize,
     pub bearers: Arc<GatewayBearers>,
     pub identity: IdentityVerifierSettings,
+    /// Optional acceptance of Authentik tokens exchanged by Tyk; `None` keeps
+    /// only the static bearer and gateway identity path.
+    pub authentik: Option<AuthentikSettings>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,6 +178,7 @@ impl Settings {
                 request_timeout: Duration::from_secs(3),
                 cache_ttl: Duration::from_mins(5),
             },
+            authentik: authentik_settings(environment)?,
         })
     }
 
@@ -194,6 +198,47 @@ impl Settings {
             host: value_or(environment, "KOMODO_MCP_HOST", "0.0.0.0"),
             port: parse_number(environment, "KOMODO_MCP_PORT", 8000_u16, 1, u16::MAX)?,
         })
+    }
+}
+
+const AUTHENTIK_VARIABLES: [&str; 4] = [
+    "KOMODO_MCP_AUTHENTIK_ISSUER",
+    "KOMODO_MCP_AUTHENTIK_JWKS_URL",
+    "KOMODO_MCP_AUTHENTIK_AUDIENCE",
+    "KOMODO_MCP_AUTHENTIK_ACTOR",
+];
+
+/// Read the Authentik token settings, which must be all set or all unset so a
+/// half-configured deployment refuses to start instead of silently ignoring them.
+fn authentik_settings(
+    environment: &EnvironmentLookup<'_>,
+) -> Result<Option<AuthentikSettings>, SettingsError> {
+    let [issuer, jwks_url, audience, actor] =
+        AUTHENTIK_VARIABLES.map(|variable| optional(environment, variable));
+    match (issuer, jwks_url, audience, actor) {
+        (None, None, None, None) => Ok(None),
+        (Some(issuer), Some(jwks_url), Some(audience), Some(actor)) => {
+            Ok(Some(AuthentikSettings {
+                verifier: IdentityVerifierSettings {
+                    jwks_url: parse_url(AUTHENTIK_VARIABLES[1], &jwks_url)?,
+                    issuer,
+                    actor,
+                    request_timeout: Duration::from_secs(3),
+                    cache_ttl: Duration::from_mins(5),
+                },
+                audience,
+            }))
+        }
+        _ => {
+            let missing = AUTHENTIK_VARIABLES
+                .into_iter()
+                .find(|variable| optional(environment, variable).is_none())
+                .unwrap_or(AUTHENTIK_VARIABLES[0]);
+            Err(SettingsError::Invalid {
+                variable: missing,
+                message: "set all four KOMODO_MCP_AUTHENTIK_* settings or none of them".into(),
+            })
+        }
     }
 }
 
@@ -387,6 +432,80 @@ mod tests {
         let settings =
             Settings::from_environment_with_admin(&optional_admin_environment, true).unwrap();
         assert!(settings.admin_credentials.is_none());
+    }
+
+    fn base_environment(variable: &'static str) -> Result<String, std::env::VarError> {
+        let value = match variable {
+            "KOMODO_MCP_READ_API_KEY" => "synthetic-read-key",
+            "KOMODO_MCP_READ_API_SECRET" => "synthetic-read-secret",
+            "KOMODO_MCP_GATEWAY_BEARER_CURRENT" => "0123456789abcdef0123456789abcdef",
+            "KOMODO_MCP_IDENTITY_JWKS_URL" => "http://127.0.0.1:65533/jwks",
+            "KOMODO_MCP_IDENTITY_ISSUER" => "https://gateway.test",
+            "KOMODO_MCP_IDENTITY_ACTOR" => "gateway.test",
+            "KOMODO_MCP_AUTHENTIK_ISSUER" => {
+                "https://auth.example.test/application/o/tyk-upstream-komodo/"
+            }
+            "KOMODO_MCP_AUTHENTIK_JWKS_URL" => {
+                "https://auth.example.test/application/o/tyk-upstream-komodo/jwks/"
+            }
+            "KOMODO_MCP_AUTHENTIK_AUDIENCE" => "http://komodo-mcp:8000/mcp",
+            "KOMODO_MCP_AUTHENTIK_ACTOR" => "tyk-exchange",
+            _ => return Err(std::env::VarError::NotPresent),
+        };
+        Ok(value.to_owned())
+    }
+
+    #[tokio::test]
+    async fn authentik_settings_are_all_or_nothing() {
+        let complete = Settings::from_environment_with_admin(&base_environment, false)
+            .expect("complete Authentik settings");
+        let authentik = complete.authentik.expect("Authentik enabled");
+        assert_eq!(authentik.audience, "http://komodo-mcp:8000/mcp");
+        assert_eq!(authentik.verifier.actor, "tyk-exchange");
+        assert_eq!(
+            authentik.verifier.issuer,
+            "https://auth.example.test/application/o/tyk-upstream-komodo/"
+        );
+        assert!(
+            crate::auth::AuthentikVerifier::start(
+                authentik,
+                tokio_util::sync::CancellationToken::new()
+            )
+            .is_ok()
+        );
+
+        let none = |variable: &'static str| {
+            if variable.starts_with("KOMODO_MCP_AUTHENTIK_") {
+                Err(std::env::VarError::NotPresent)
+            } else {
+                base_environment(variable)
+            }
+        };
+        assert!(
+            Settings::from_environment_with_admin(&none, false)
+                .expect("Authentik disabled")
+                .authentik
+                .is_none()
+        );
+
+        for missing in [
+            "KOMODO_MCP_AUTHENTIK_ISSUER",
+            "KOMODO_MCP_AUTHENTIK_JWKS_URL",
+            "KOMODO_MCP_AUTHENTIK_AUDIENCE",
+            "KOMODO_MCP_AUTHENTIK_ACTOR",
+        ] {
+            let partial = |variable: &'static str| {
+                if variable == missing {
+                    Ok("   ".to_owned())
+                } else {
+                    base_environment(variable)
+                }
+            };
+            assert!(matches!(
+                Settings::from_environment_with_admin(&partial, false),
+                Err(SettingsError::Invalid { variable, .. }) if variable == missing
+            ));
+        }
     }
 
     #[test]
