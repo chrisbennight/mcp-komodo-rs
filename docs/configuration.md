@@ -105,14 +105,21 @@ containing the configured value, an unexpired `exp` (with thirty seconds of
 clock allowance; `nbf` is checked when present), a nonempty `sub`, and the
 configured outermost `act.sub`. A request that also sends `X-MCP-Identity` is
 refused. The verified `sub` becomes the caller, as the identity JWT's `sub`
-does on the existing path.
+does on the existing path, so the same subject owns the same native files on
+either path. Enable these settings only when Authentik's `sub` for a user is the
+same value the gateway identity JWT carries for that user, as it is when both
+come from one Authentik with the same subject mode.
 
 Requests never fetch Authentik keys. When the four settings are present, a
 background task loads the Authentik JWKS at startup and refreshes it every five
 minutes, using the same three-second timeout and 64 KiB limit as the identity
 JWKS. If a fetch fails, the server keeps running with the last key set it has
 (none before the first success), retries with delays doubling from one second
-up to five minutes, and the static bearer path is unaffected. A token that
+up to five minutes, and the static bearer path is unaffected. A key set that
+has not been refreshed for fifteen minutes is no longer trusted, so Authentik
+tokens are refused until a refresh succeeds. While fetches fail, unknown keys
+do not shorten the backoff. The server logs when the key set is first loaded
+and each time a fetch fails. A token that
 names an unknown key is refused and asks for one early refresh; early refreshes
 start at least thirty seconds after the previous fetch attempt.
 
