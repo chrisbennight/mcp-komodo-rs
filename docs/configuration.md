@@ -95,8 +95,8 @@ bearer and identity JWT path. A partial set stops the server at startup.
 | --- | --- | --- |
 | `KOMODO_MCP_AUTHENTIK_ISSUER` | Absent | Exact `iss`, including any trailing slash |
 | `KOMODO_MCP_AUTHENTIK_JWKS_URL` | Absent | Authentik provider JWKS URL, same URL rules as the identity JWKS URL |
-| `KOMODO_MCP_AUTHENTIK_AUDIENCE` | Absent | Value the token's `aud` must contain, normally this server's canonical MCP URL |
-| `KOMODO_MCP_AUTHENTIK_ACTOR` | Absent | Exact outermost `act.sub`, same rules as the identity actor |
+| `KOMODO_MCP_AUTHENTIK_AUDIENCE` | Absent | Value the token's `aud` must contain: the Authentik provider's client ID, which the intended setup sets to this server's canonical MCP URL; never trimmed |
+| `KOMODO_MCP_AUTHENTIK_ACTOR` | Absent | Exact outermost `act.sub`, same rules as the identity actor; never trimmed |
 
 A bearer that exactly matches a configured gateway bearer always takes the
 existing path. Any other bearer is accepted only when it is an RS256 token

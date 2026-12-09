@@ -217,16 +217,18 @@ fn authentik_settings(
         AUTHENTIK_VARIABLES.map(|variable| optional(environment, variable));
     match (issuer, jwks_url, audience, actor) {
         (None, None, None, None) => Ok(None),
-        (Some(issuer), Some(jwks_url), Some(audience), Some(actor)) => {
+        (Some(issuer), Some(jwks_url), Some(_), Some(_)) => {
+            // The audience and actor are exact trust values: keep them as
+            // supplied so a padded value is refused rather than normalized.
             Ok(Some(AuthentikSettings {
                 verifier: IdentityVerifierSettings {
                     jwks_url: parse_url(AUTHENTIK_VARIABLES[1], &jwks_url)?,
                     issuer,
-                    actor,
+                    actor: required_unmodified(environment, AUTHENTIK_VARIABLES[3])?,
                     request_timeout: Duration::from_secs(3),
                     cache_ttl: Duration::from_mins(5),
                 },
-                audience,
+                audience: required_unmodified(environment, AUTHENTIK_VARIABLES[2])?,
             }))
         }
         _ => {
@@ -505,6 +507,37 @@ mod tests {
                 Settings::from_environment_with_admin(&partial, false),
                 Err(SettingsError::Invalid { variable, .. }) if variable == missing
             ));
+        }
+
+        for (padded_variable, expected) in [
+            (
+                "KOMODO_MCP_AUTHENTIK_ACTOR",
+                AuthConfigError::InvalidIdentitySettings,
+            ),
+            (
+                "KOMODO_MCP_AUTHENTIK_AUDIENCE",
+                AuthConfigError::InvalidAuthentikAudience,
+            ),
+        ] {
+            let padded = |variable: &'static str| {
+                if variable == padded_variable {
+                    base_environment(variable).map(|value| format!(" {value} "))
+                } else {
+                    base_environment(variable)
+                }
+            };
+            let authentik = Settings::from_environment_with_admin(&padded, false)
+                .expect("padded value is loaded unchanged")
+                .authentik
+                .expect("Authentik enabled");
+            assert_eq!(
+                crate::auth::AuthentikVerifier::start(
+                    authentik,
+                    tokio_util::sync::CancellationToken::new()
+                )
+                .err(),
+                Some(expected)
+            );
         }
     }
 
