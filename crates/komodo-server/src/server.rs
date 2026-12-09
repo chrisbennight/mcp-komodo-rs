@@ -395,6 +395,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_router_accepts_an_authentik_token_only_when_configured() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let rsa = crate::auth::test_rsa::test_rsa_key();
+        let jwks = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "keys": [{"kty": "RSA", "alg": "RS256", "kid": "authentik-rsa",
+                    "n": rsa.modulus, "e": rsa.exponent}]
+            })))
+            .mount(&jwks)
+            .await;
+        let now = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_secs(),
+        )
+        .expect("timestamp");
+        let token = rsa.sign(
+            &serde_json::json!({
+                "iss": "https://auth.test/application/o/tyk-upstream-komodo/",
+                "aud": "http://komodo-mcp:8000/mcp",
+                "sub": "authentik-subject",
+                "exp": now + 240,
+                "act": {"sub": "tyk-exchange"}
+            }),
+            Some("authentik-rsa"),
+        );
+        let mut configured = settings();
+        configured.authentik = Some(crate::auth::AuthentikSettings {
+            verifier: IdentityVerifierSettings {
+                jwks_url: Url::parse(&jwks.uri()).expect("JWKS URL"),
+                issuer: "https://auth.test/application/o/tyk-upstream-komodo/".into(),
+                actor: "tyk-exchange".into(),
+                request_timeout: Duration::from_secs(1),
+                cache_ttl: Duration::from_mins(1),
+            },
+            audience: "http://komodo-mcp:8000/mcp".into(),
+        });
+        let cancellation = CancellationToken::new();
+        let router_for = |config: &Settings| {
+            build_router(
+                config,
+                KomodoMcp::read_only(Arc::new(UnavailableApi)),
+                &cancellation,
+            )
+            .unwrap()
+        };
+        let status = |router: &Router| {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::HOST, "localhost")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "application/json, text/event-stream")
+                .body(Body::from("{}"))
+                .unwrap();
+            let router = router.clone();
+            async move { router.oneshot(request).await.unwrap().status() }
+        };
+        assert_eq!(
+            status(&router_for(&settings())).await,
+            StatusCode::UNAUTHORIZED
+        );
+        let router = router_for(&configured);
+        let accepted = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let code = status(&router).await;
+                if code != StatusCode::UNAUTHORIZED {
+                    return code;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Authentik token passes HTTP authentication once keys load");
+        assert_ne!(accepted, StatusCode::FORBIDDEN);
+        cancellation.cancel();
+    }
+
+    #[tokio::test]
     async fn body_limit_rejects_oversized_requests_before_the_handler() {
         let router = Router::new()
             .route("/", post(|| async { StatusCode::NO_CONTENT }))

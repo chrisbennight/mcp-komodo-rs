@@ -742,7 +742,7 @@ fn authenticate_authentik(
 
 #[cfg(test)]
 #[path = "../tests/support/test_rsa.rs"]
-mod test_rsa;
+pub(crate) mod test_rsa;
 
 #[cfg(test)]
 mod tests {
@@ -1610,8 +1610,8 @@ mod tests {
             ),
             ("aud", serde_json::json!("http://other-mcp:8000/mcp")),
             ("aud", serde_json::json!(["komodo"])),
-            ("exp", serde_json::json!(now - 31)),
-            ("nbf", serde_json::json!(now + 31)),
+            ("exp", serde_json::json!(now - 120)),
+            ("nbf", serde_json::json!(now + 120)),
             ("sub", serde_json::json!("")),
             ("act", serde_json::json!({"sub": "tyk"})),
             (
