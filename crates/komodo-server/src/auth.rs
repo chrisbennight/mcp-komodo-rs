@@ -1327,16 +1327,26 @@ mod tests {
         }
     }
 
-    /// Wait until `token` verifies, which happens once the refresh task has
-    /// published a key set containing its key.
+    /// Wait until the refresh task publishes a key set holding `token`'s key,
+    /// without calling `verify`, which could itself request a refresh.
     async fn wait_until_verified(verifier: &AuthentikVerifier, token: &str) {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while verifier.verify(token).is_err() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("token verifies once keys are published");
+        let key_id = jsonwebtoken::decode_header(token)
+            .expect("token header")
+            .kid
+            .expect("token key id");
+        let mut keys = verifier.keys.clone();
+        {
+            let published = keys.wait_for(|fetched| {
+                fetched
+                    .as_ref()
+                    .is_some_and(|fetched| fetched.keys.find(&key_id).is_some())
+            });
+            tokio::time::timeout(Duration::from_secs(5), published)
+                .await
+                .expect("key set published")
+                .expect("refresh task running");
+        }
+        assert!(verifier.verify(token).is_ok());
     }
 
     async fn fetch_count(server: &MockServer) -> usize {

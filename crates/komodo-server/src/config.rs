@@ -213,6 +213,16 @@ const AUTHENTIK_VARIABLES: [&str; 4] = [
 fn authentik_settings(
     environment: &EnvironmentLookup<'_>,
 ) -> Result<Option<AuthentikSettings>, SettingsError> {
+    // A value that is not valid UTF-8 is an error, not an absent setting, so
+    // it cannot silently disable the other three.
+    for variable in AUTHENTIK_VARIABLES {
+        if let Err(env::VarError::NotUnicode(_)) = environment(variable) {
+            return Err(SettingsError::Invalid {
+                variable,
+                message: "value is not valid UTF-8".into(),
+            });
+        }
+    }
     let [issuer, jwks_url, audience, actor] =
         AUTHENTIK_VARIABLES.map(|variable| optional(environment, variable));
     match (issuer, jwks_url, audience, actor) {
@@ -508,6 +518,25 @@ mod tests {
                 Err(SettingsError::Invalid { variable, .. }) if variable == missing
             ));
         }
+
+        let not_unicode = |variable: &'static str| {
+            if variable == "KOMODO_MCP_AUTHENTIK_ISSUER" {
+                Err(std::env::VarError::NotUnicode(std::ffi::OsString::from(
+                    "x",
+                )))
+            } else if variable.starts_with("KOMODO_MCP_AUTHENTIK_") {
+                Err(std::env::VarError::NotPresent)
+            } else {
+                base_environment(variable)
+            }
+        };
+        assert!(matches!(
+            Settings::from_environment_with_admin(&not_unicode, false),
+            Err(SettingsError::Invalid {
+                variable: "KOMODO_MCP_AUTHENTIK_ISSUER",
+                ..
+            })
+        ));
 
         for (padded_variable, expected) in [
             (
