@@ -41,7 +41,8 @@ Other profiles load an optional admin credential pair: without it, every read
 remains available and all mutations are excluded. Supplying only one member of
 the pair is a configuration error. Stdio supports the same profile selection.
 HTTP always requires both the rotating gateway bearer and a verified identity
-JWT. A visible tool or an MCP annotation does not itself grant permission.
+JWT, or, when [Authentik tokens](#authentik-tokens-optional) are enabled, a
+verified Authentik access token in place of both. A visible tool or an MCP annotation does not itself grant permission.
 For a configuration task, select the intended [write consequence](tool-surface.md#choose-the-intended-configuration-effect)
 before changing values or deciding to deploy.
 
@@ -82,6 +83,45 @@ on the next permitted refresh. Identity-token timing and claim requirements are 
 valid until removed from configuration and the process restarted. Generate
 bearers with a trusted secret manager or platform cryptographic random generator.
 The example placeholders are not credentials to deploy.
+
+## Authentik tokens (optional)
+
+A gateway such as Tyk can exchange the caller's token at Authentik and send the
+resulting access token as the bearer, with no `X-MCP-Identity` header. Set all
+four variables to accept such tokens, or none of them to keep only the gateway
+bearer and identity JWT path. A partial set stops the server at startup.
+
+| Variable | Default | Contract |
+| --- | --- | --- |
+| `KOMODO_MCP_AUTHENTIK_ISSUER` | Absent | Exact `iss`, including any trailing slash |
+| `KOMODO_MCP_AUTHENTIK_JWKS_URL` | Absent | Authentik provider JWKS URL, same URL rules as the identity JWKS URL |
+| `KOMODO_MCP_AUTHENTIK_AUDIENCE` | Absent | Value the token's `aud` must contain: the Authentik provider's client ID, which the intended setup sets to this server's canonical MCP URL; never trimmed |
+| `KOMODO_MCP_AUTHENTIK_ACTOR` | Absent | Exact outermost `act.sub`, same rules as the identity actor; never trimmed |
+
+A bearer that exactly matches a configured gateway bearer always takes the
+existing path. Any other bearer is accepted only when it is an RS256 token
+signed by an RSA key from the Authentik JWKS, has the exact issuer, an audience
+containing the configured value, an unexpired `exp` (with thirty seconds of
+clock allowance; `nbf` is checked when present), a nonempty `sub`, and the
+configured outermost `act.sub`. A request that also sends `X-MCP-Identity` is
+refused. The verified `sub` becomes the caller, as the identity JWT's `sub`
+does on the existing path, so the same subject owns the same native files on
+either path. Enable these settings only when Authentik's `sub` for a user is the
+same value the gateway identity JWT carries for that user, as it is when both
+come from one Authentik with the same subject mode.
+
+Requests never fetch Authentik keys. When the four settings are present, a
+background task loads the Authentik JWKS at startup and refreshes it every five
+minutes, using the same three-second timeout and 64 KiB limit as the identity
+JWKS. If a fetch fails, the server keeps running with the last key set it has
+(none before the first success), retries with delays doubling from one second
+up to five minutes, and the static bearer path is unaffected. A key set that
+has not been refreshed for fifteen minutes is no longer trusted, so Authentik
+tokens are refused until a refresh succeeds. While fetches fail, unknown keys
+do not shorten the backoff. The server logs when the key set is first loaded
+and each time a fetch fails. A token that
+names an unknown key is refused and asks for one early refresh; early refreshes
+start at least thirty seconds after the previous fetch attempt.
 
 ## Listener and request limits
 
