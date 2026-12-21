@@ -112,7 +112,20 @@ pub(super) struct Inventory<T> {
     /// Core's Docker cache can be stale or missing, even when the server is reachable.
     source: &'static str,
 }
-pub(super) type Containers = Inventory<ContainerListItem>;
+#[derive(Serialize, JsonSchema)]
+pub(super) struct Containers {
+    #[serde(flatten)]
+    page: Inventory<ContainerListItem>,
+    /// Project membership could not be established. Inspect each identity directly for diagnostics.
+    unresolved: Vec<Unresolved>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Unresolved {
+    name: String,
+    id: Option<String>,
+    reason: String,
+}
 pub(super) type Volumes = Inventory<VolumeListItem>;
 
 #[derive(Serialize, JsonSchema)]
@@ -135,20 +148,20 @@ struct Credentials {
     unavailable: Option<&'static str>,
 }
 
-fn inventory<T: Serialize>(
+fn inventory<T>(
     server: Server,
     items: Vec<T>,
     window: CollectionWindow,
     observed_before_filter: usize,
-) -> Result<CallToolResult, McpError> {
+) -> Inventory<T> {
     let (items, items_page) = collection_page(Some(items), window);
-    structured(Inventory {
+    Inventory {
         server,
         items,
         items_page,
         observed_before_filter,
         source: "Core cache (may be stale or unavailable)",
-    })
+    }
 }
 
 impl KomodoMcp {
@@ -188,12 +201,6 @@ impl KomodoMcp {
         let observed = items.len();
         items.retain(|item| {
             (input.include_stopped.unwrap_or(true) || item.state == "running")
-                && input.compose_project.as_ref().is_none_or(|p| {
-                    item.labels
-                        .as_ref()
-                        .and_then(|l| l.get("com.docker.compose.project"))
-                        == Some(p)
-                })
                 && query.as_ref().is_none_or(|q| {
                     item.name.to_ascii_lowercase().contains(q)
                         || item
@@ -203,7 +210,68 @@ impl KomodoMcp {
                 })
         });
         items.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-        inventory(server, items, input.window, observed)
+        let mut window = input.window;
+        if input.compose_project.is_some() {
+            // Core omits list labels. Bound the extra direct reads without losing continuation.
+            window.limit = window.limit.min(8);
+        }
+        let mut page = inventory(server, items, window, observed);
+        let mut unresolved = Vec::new();
+        if let Some(project) = input.compose_project {
+            for mut item in std::mem::take(&mut page.items) {
+                if item.labels.is_none()
+                    && let Err(reason) = self.inspect_labels(&page.server.id, &mut item).await
+                {
+                    unresolved.push(Unresolved {
+                        name: item.name,
+                        id: item.id,
+                        reason,
+                    });
+                    continue;
+                }
+                if item
+                    .labels
+                    .as_ref()
+                    .and_then(|labels| labels.get("com.docker.compose.project"))
+                    == Some(&project)
+                {
+                    page.items.push(item);
+                }
+            }
+            page.items_page.returned = page.items.len();
+        }
+        structured(Containers { page, unresolved })
+    }
+
+    async fn inspect_labels(
+        &self,
+        server: &str,
+        item: &mut ContainerListItem,
+    ) -> Result<(), String> {
+        let id = item.id.as_deref().filter(|id| !id.is_empty());
+        let selector = id.unwrap_or(&item.name);
+        validate_selector(selector).map_err(|_| "Invalid inspection selector".to_owned())?;
+        let container = self
+            .read
+            .container(server, selector)
+            .await
+            .map_err(|err| err.to_string())?;
+        let matches = match id {
+            Some(id) => container.id.as_deref() == Some(id),
+            None => container
+                .name
+                .as_deref()
+                .is_some_and(|name| name.strip_prefix('/').unwrap_or(name) == item.name),
+        };
+        if !matches {
+            return Err("Inspection returned a different identity".into());
+        }
+        item.id = container.id;
+        item.labels = container.config.and_then(|c| c.labels);
+        if item.labels.is_none() {
+            return Err("Core did not report labels".into());
+        }
+        Ok(())
     }
 
     pub(super) async fn search_volumes(
@@ -224,7 +292,7 @@ impl KomodoMcp {
             items.retain(|item| item.name.to_ascii_lowercase().contains(&q));
         }
         items.sort_by(|a, b| a.name.cmp(&b.name));
-        inventory(server, items, input.window, observed)
+        structured(inventory(server, items, input.window, observed))
     }
 
     pub(super) async fn inspect_container(
@@ -248,16 +316,17 @@ impl KomodoMcp {
             project_service_credentials(env, &mut literals);
         }
         if let Some(host) = &mut container.host_config {
-            if let Some(opts) = host
-                .facts
-                .get_mut("LogConfig")
-                .and_then(|v| v.get_mut("Config"))
-            {
+            if let Some(opts) = host.log_config.as_mut().and_then(|log| log.config.as_mut()) {
                 project_options(opts, "LogConfig", &mut literals);
             }
-            if let Some(mounts) = host.facts.get_mut("Mounts").and_then(Value::as_array_mut) {
+            if let Some(mounts) = &mut host.mounts {
                 for (i, mount) in mounts.iter_mut().enumerate() {
-                    if let Some(opts) = mount.pointer_mut("/VolumeOptions/DriverConfig/Options") {
+                    if let Some(opts) = mount
+                        .volume_options
+                        .as_mut()
+                        .and_then(|o| o.driver_config.as_mut())
+                        .and_then(|d| d.options.as_mut())
+                    {
                         project_options(opts, &format!("Mounts/{i}"), &mut literals);
                     }
                 }
@@ -270,12 +339,7 @@ impl KomodoMcp {
         {
             for (name, network) in networks {
                 if let Some(opts) = &mut network.driver_opts {
-                    for (key, value) in opts {
-                        if let Some(original) = project_option(key, value) {
-                            literals
-                                .insert(format!("Networks/{name}/{key}"), Value::String(original));
-                        }
-                    }
+                    project_options(opts, &format!("Networks/{name}"), &mut literals);
                 }
             }
         }
@@ -300,11 +364,7 @@ impl KomodoMcp {
             .map_err(|e| self.api_error(e))?;
         let mut literals = serde_json::Map::new();
         if let Some(options) = &mut volume.options {
-            for (key, v) in options {
-                if let Some(original) = project_option(key, v) {
-                    literals.insert(format!("Options/{key}"), Value::String(original));
-                }
-            }
+            project_options(options, "Options", &mut literals);
         }
         structured(VolumeOutput {
             server,
@@ -340,14 +400,14 @@ impl KomodoMcp {
     }
 }
 
-fn project_options(options: &mut Value, path: &str, literals: &mut serde_json::Map<String, Value>) {
-    if let Some(options) = options.as_object_mut() {
-        for (key, value) in options {
-            if let Value::String(v) = value
-                && let Some(original) = project_option(key, v)
-            {
-                literals.insert(format!("{path}/{key}"), Value::String(original));
-            }
+fn project_options(
+    options: &mut std::collections::BTreeMap<String, String>,
+    path: &str,
+    literals: &mut serde_json::Map<String, Value>,
+) {
+    for (key, value) in options {
+        if let Some(original) = project_option(key, value) {
+            literals.insert(format!("{path}/{key}"), Value::String(original));
         }
     }
 }
@@ -389,8 +449,12 @@ fn credential_option(key: &str) -> bool {
             | "password2"
             | "pass2"
             | "token"
-            | "api_key"
+            | "apikey"
             | "api-key"
+            | "api_key"
+            | "apisecret"
+            | "api-secret"
+            | "api_secret"
             | "splunk-token"
     )
 }
@@ -405,20 +469,26 @@ fn project_option(key: &str, value: &mut String) -> Option<String> {
     if !key.eq_ignore_ascii_case("o") {
         return None;
     }
-    let mut parts: Vec<_> = value.split(',').collect();
+    let mut projection = String::with_capacity(value.len());
     let mut changed = false;
-    for part in &mut parts {
+    for (index, part) in value.split(',').enumerate() {
+        if index > 0 {
+            projection.push(',');
+        }
         if let Some((name, v)) = part.split_once('=')
             && !v.is_empty()
             && credential_option(name)
         {
-            *part = MARKER;
+            projection.push_str(name);
+            projection.push('=');
+            projection.push_str(MARKER);
             changed = true;
+        } else {
+            projection.push_str(part);
         }
     }
     if !changed {
         return None;
     }
-    let projection = parts.join(",");
     Some(std::mem::replace(value, projection))
 }

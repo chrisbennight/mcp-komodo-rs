@@ -663,14 +663,20 @@ async fn mock_docker_reads(fixture: &Fixture) {
             json!({"type":"ListContainers","params":{"server":"s"}}),
             200,
             json!([
-                {"name":"app","state":"running","labels":{"com.docker.compose.project":"demo"}},
-                {"name":"db","state":"exited","labels":{"com.docker.compose.project":"demo"}}
+                {"name":"app","id":"a".repeat(64),"state":"running"},
+                {"name":"db","state":"exited"},
+                {"name":"gone","state":"exited"}
             ]),
         ),
         (
             json!({"type":"ListContainers","params":{"server":"t"}}),
             200,
             json!([]),
+        ),
+        (
+            json!({"type":"InspectContainer","params":{"server":"s","container":"a".repeat(64)}}),
+            200,
+            json!({"Id":"a".repeat(64),"Config":{"Labels":{"com.docker.compose.project":"demo"}}}),
         ),
         (
             json!({"type":"InspectContainer","params":{"server":"s","container":"gone"}}),
@@ -681,7 +687,8 @@ async fn mock_docker_reads(fixture: &Fixture) {
             json!({"type":"InspectContainer","params":{"server":"s","container":"db"}}),
             200,
             json!({
-                "Config":{"Labels":{"owner":"team"},"Env":["KOMODO_MCP_GATEWAY_BEARER_CURRENT=synthetic-bearer"]},
+                "Name":"/db","Id":"b".repeat(64),
+                "Config":{"Labels":{"owner":"team","com.docker.compose.project":"demo"},"Env":["KOMODO_MCP_GATEWAY_BEARER_CURRENT=synthetic-bearer"]},
                 "NetworkSettings":{"Networks":{"app":{"IPAddress":"10.0.0.1","DriverOpts":{"api-key":"synthetic-key"}}}}
             }),
         ),
@@ -706,9 +713,10 @@ async fn docker_cache_evidence_and_inspection_survive_the_http_boundary() {
     let fixture = Fixture::with_administrative_credentials(Duration::from_secs(3), false).await;
     mock_docker_reads(&fixture).await;
     for (server, project, offset, count, state, next) in [
-        ("source", "demo", 0, 2, json!("running"), json!(1)),
-        ("source", "demo", 1, 2, json!("exited"), Value::Null),
-        ("source", "absent", 0, 2, Value::Null, Value::Null),
+        ("source", "demo", 0, 3, json!("running"), json!(1)),
+        ("source", "demo", 1, 3, json!("exited"), json!(2)),
+        ("source", "absent", 0, 3, Value::Null, json!(1)),
+        ("source", "demo", 2, 3, Value::Null, Value::Null),
         ("other", "demo", 0, 0, Value::Null, Value::Null),
     ] {
         let page = fixture
@@ -720,7 +728,16 @@ async fn docker_cache_evidence_and_inspection_survive_the_http_boundary() {
             ))
             .await;
         let out = &page["result"]["structuredContent"];
+        assert!(!page.to_string().contains("synthetic-"));
         assert_eq!(out["observedBeforeFilter"], count);
+        if offset == 1 {
+            assert_eq!(out["items"][0]["id"], "b".repeat(64));
+        }
+        if offset == 2 {
+            assert_eq!(out["unresolved"][0]["name"], "gone");
+        } else {
+            assert_eq!(out["unresolved"], json!([]));
+        }
         assert_eq!(out["items"][0]["state"], state);
         assert_eq!(out["itemsPage"]["nextOffset"], next);
     }

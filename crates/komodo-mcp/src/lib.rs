@@ -247,7 +247,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
     read_spec(
         ToolKind::ServersContainersSearch,
         "servers_containers_search",
-        "Search cached Docker containers on one server, including stopped containers. An empty cache cannot prove absence.",
+        "Search cached Docker containers including stopped containers. Project filtering inspects missing labels for up to eight candidates per page. Follow itemsPage.nextOffset over candidates even on empty pages and check unresolved identities. An empty cache cannot prove absence.",
     ),
     read_spec(
         ToolKind::ServersContainersInspect,
@@ -3720,8 +3720,8 @@ mod tests {
                 self.before_read()?;
                 assert_eq!(server, "server-1");
                 Ok(serde_json::from_value(json!([
-                    {"id":"c2","name":"db","state":"exited","labels":{"com.docker.compose.project":"demo"}},
-                    {"id":"c1","name":"app","state":"running","labels":{"com.docker.compose.project":"demo"}},
+                    {"name":"db","state":"exited"},
+                    {"id":"a".repeat(64),"name":"app","state":"running"},
                     {"id":"c3","name":"db2","state":"running","labels":{"com.docker.compose.project":"demo2"}}
                 ])).unwrap())
             })
@@ -3737,6 +3737,11 @@ mod tests {
                 if container == "gone" {
                     return Err(ApiError::NotFound);
                 }
+                if container == "a".repeat(64) {
+                    return Ok(serde_json::from_value(json!({
+                        "Name":"/app","Id":"a".repeat(64),"Config":{"Labels":{"com.docker.compose.project":"demo"}}
+                    })).unwrap());
+                }
                 assert!(container == "db" || container == "c".repeat(64));
                 Ok(serde_json::from_value(json!({
                     "Id":"c".repeat(64), "Name":"/db", "State":{"Status":"exited"},
@@ -3748,7 +3753,7 @@ mod tests {
                         }}}]
                     },
                     "Mounts":[{"Name":"pg","RW":true}],
-                    "Config":{"Env":["TZ=UTC","KOMODO_MCP_READ_API_KEY=synthetic-key=","KOMODO_MCP_READ_API_KEY=","KOMODO_MCP_READ_API_KEY=synthetic-repeat","MY_PASSWORD=ordinary-text"]},
+                    "Config":{"Labels":{"com.docker.compose.project":"demo"},"Env":["TZ=UTC","KOMODO_MCP_READ_API_KEY=synthetic-key=","KOMODO_MCP_READ_API_KEY=","KOMODO_MCP_READ_API_KEY=synthetic-repeat","MY_PASSWORD=ordinary-text"]},
                     "NetworkSettings":{"Networks":{"app":{"DriverOpts":{"token":"synthetic-net"}}}}
                 })).unwrap())
             })
@@ -3776,7 +3781,7 @@ mod tests {
                 assert_eq!(server, "server-1");
                 if volume == "share" {
                     return Ok(serde_json::from_value(json!({
-                        "Name":"share","Options":{"type":"cifs","o":"user=x,pass=synthetic-pass,rw","password":"synthetic-pass"}
+                        "Name":"share","Options":{"type":"cifs","o":"user=x,pass=synthetic-pass,api_secret=synthetic-secret,rw","password":"synthetic-pass","apiKey":"synthetic-key"}
                     })).unwrap());
                 }
                 assert_eq!(volume, "pg");
@@ -4884,31 +4889,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn docker_search_filters_before_paging_and_retains_stopped_containers() {
+    async fn docker_search_checks_project_membership_on_each_candidate_page() {
         let tool = "servers_containers_search";
         for (offset, name, state, next) in [
             (0, "app", "running", json!(1)),
-            (1, "db", "exited", Value::Null),
+            (1, "db", "exited", json!(2)),
         ] {
             let (out, _) = dispatch_read(
                 tool, json!({"server":"mini","compose_project":"demo","window":{"offset":offset,"limit":1}})
             ).await;
             assert_eq!(out["server"]["id"], "server-1");
-            assert_eq!(out["itemsPage"]["totalObserved"], 2);
+            assert_eq!(out["itemsPage"]["totalObserved"], 3);
             assert_eq!(out["itemsPage"]["nextOffset"], next);
             assert_eq!(out["items"][0]["name"], name);
             assert_eq!(out["items"][0]["state"], state);
+            assert!(
+                out["items"][0]["id"]
+                    .as_str()
+                    .is_some_and(|id| id.len() == 64)
+            );
+            assert!(out["items"][0].get("Config").is_none());
             assert_eq!(
                 out["items"][0]["labels"]["com.docker.compose.project"],
                 "demo"
             );
         }
         for (query, include, expected) in [
-            (" C2 ", true, 1),
-            (" C2 ", false, 0),
+            (" AAA ", true, 1),
+            (" db ", false, 1),
+            ("db", true, 2),
             ("app", false, 1),
-            ("dB", false, 1),
-            ("DB", true, 2),
+            ("", false, 2),
             ("missing", true, 0),
         ] {
             let (out, _) = dispatch_read(
@@ -4941,10 +4952,10 @@ mod tests {
             json!({"server":"mini","volume":"share"}),
         )
         .await;
-        assert!(!share.to_string().contains("synthetic-pass"));
+        assert!(!share.to_string().contains("synthetic-"));
         assert_eq!(
             share["volume"]["Options"]["o"],
-            "user=x,[credential in native file],rw"
+            "user=x,pass=[credential in native file],api_secret=[credential in native file],rw"
         );
         assert_eq!(
             share["credentials"]["file"]["name"],

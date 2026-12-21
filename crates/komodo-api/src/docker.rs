@@ -100,6 +100,40 @@ pub struct State {
 #[serde(rename_all = "PascalCase")]
 pub struct HostConfig {
     pub restart_policy: Option<RestartPolicy>,
+    pub log_config: Option<LogConfig>,
+    pub mounts: Option<Vec<MountConfig>>,
+    #[serde(flatten)]
+    pub facts: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "PascalCase")]
+pub struct DriverConfig {
+    pub options: Option<BTreeMap<String, String>>,
+    #[serde(flatten)]
+    pub facts: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "PascalCase")]
+pub struct VolumeOptions {
+    pub driver_config: Option<DriverConfig>,
+    #[serde(flatten)]
+    pub facts: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "PascalCase")]
+pub struct MountConfig {
+    pub volume_options: Option<VolumeOptions>,
+    #[serde(flatten)]
+    pub facts: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "PascalCase")]
+pub struct LogConfig {
+    pub config: Option<BTreeMap<String, String>>,
     #[serde(flatten)]
     pub facts: BTreeMap<String, Value>,
 }
