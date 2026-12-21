@@ -36,6 +36,7 @@ Additional read-only tools for stack configuration and content:
 
 Administrative tools:
 
+- `servers_containers_destroy` for one container on an exact server
 - `stacks_deploy`, `stacks_start`, `stacks_restart`, `stacks_stop`, and `stacks_destroy`;
 - `deployments_deploy` and `deployments_restart`;
 - `builds_run` and `builds_cancel`;
@@ -342,6 +343,28 @@ access or enforce approval.
 Mutation calls are never retried automatically. A transport failure does not
 prove that Komodo rejected the request.
 
+`servers_containers_destroy` takes an exact `server` name or ID and a `container`.
+Prefer a full 64-character lowercase Docker ID recorded before a migration.
+The read account needs container inspection permission on the specified
+server. Docker looks for an exact ID first, then an exact name, then an ID
+prefix. The tool checks every selector against a direct inspection before
+submitting the full ID. A selector of 64 lowercase hexadecimal characters must
+match the inspected ID. For a container with a name in that form, use its
+actual full ID. Other selectors must match the current name exactly.
+
+Inspection and removal are separate operations. If the container disappears
+after inspection, Docker can still select another container named with the
+original ID. Avoid concurrent replacements while retiring a deployment.
+
+Core 2.3.3 [stops then removes the container](https://github.com/moghtech/komodo/blob/780ac68b992094a9fccd5fffb760e0c84fd3c3d1/bin/periphery/src/api/container/mod.rs).
+This can stop a running service. Docker retains volumes. Optional `signal`
+accepts `SIGHUP`, `SIGINT`, `SIGQUIT` or `SIGTERM`. Periphery falls back to the
+default if Docker reports that it lacks signal support. Optional `time` gives
+Docker 0 to 2147483647 seconds to stop the container before killing it.
+Omit both for Docker defaults. The receipt identifies the server.
+See [write reconciliation](reconciliation.md) before deciding what to do after
+a timeout.
+
 `stacks_stop` stops all services of an existing stack selected by exact name or
 id, preserving its containers. It uses Komodo's default termination timeout
 and returns an operation receipt. Stopping services interrupts availability;
@@ -437,6 +460,7 @@ specific operation:
 | stack start | no | yes | no |
 | stack destroy | yes | no | no |
 | stack stop | yes | yes | no |
+| individual container removal | yes | no | no |
 | build run | no | no | yes |
 | build cancel | yes | yes | no |
 | stack config/content/file/webhook writes | yes | no | no |

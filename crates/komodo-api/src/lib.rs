@@ -1,5 +1,15 @@
 //! Bounded, typed access to the Komodo Core API.
 
+/// Stop signals accepted by Core's `DestroyContainer` request.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum TerminationSignal {
+    SigHup,
+    SigInt,
+    SigQuit,
+    SigTerm,
+}
+
 pub mod docker;
 pub mod errors;
 pub mod inventory;
@@ -744,6 +754,13 @@ pub trait KomodoApi: Send + Sync {
         file_path: &'a str,
         contents: &'a str,
     ) -> ApiFuture<'a, MutationReceipt>;
+    fn destroy_container<'a>(
+        &'a self,
+        server: &'a str,
+        container: &'a str,
+        signal: Option<TerminationSignal>,
+        time: Option<u32>,
+    ) -> ApiFuture<'a, MutationReceipt>;
     fn execute<'a>(&'a self, action: Action, selector: &'a str) -> ApiFuture<'a, MutationReceipt>;
 }
 
@@ -1184,6 +1201,24 @@ impl KomodoApi for Client {
         })
     }
 
+    fn destroy_container<'a>(
+        &'a self,
+        server: &'a str,
+        container: &'a str,
+        signal: Option<TerminationSignal>,
+        time: Option<u32>,
+    ) -> ApiFuture<'a, MutationReceipt> {
+        Box::pin(async move {
+            self.post(
+                "execute",
+                "DestroyContainer",
+                json!({"server":server, "container":container, "signal":signal, "time":time}),
+                false,
+            )
+            .await
+        })
+    }
+
     fn execute<'a>(&'a self, action: Action, selector: &'a str) -> ApiFuture<'a, MutationReceipt> {
         Box::pin(async move {
             let mut params = serde_json::Map::new();
@@ -1458,6 +1493,37 @@ mod tests {
             .expect("mutation receipt");
         assert_eq!(receipt.operation_id, "operation-1");
         assert!(!format!("{receipt:?}").contains("SENTINEL"));
+    }
+
+    #[tokio::test]
+    async fn container_destroy_uses_exact_wire_values_and_never_retries_timeout() {
+        let server = MockServer::start().await;
+        let id = "e".repeat(64);
+        Mock::given(method("POST")).and(path("/execute")).and(body_json(json!({
+            "type":"DestroyContainer", "params":{"server":"source","container":id,"signal":"SIGTERM","time":20}
+        }))).respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "_id":"remove-op","operation":"DestroyContainer","status":"InProgress","success":false,"start_ts":1
+        }))).expect(1).mount(&server).await;
+        let receipt = client(&server)
+            .destroy_container(
+                "source",
+                &id,
+                Some(super::TerminationSignal::SigTerm),
+                Some(20),
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipt.operation_id, "remove-op");
+        Mock::given(method("POST")).and(path("/execute")).and(body_json(json!({
+            "type":"DestroyContainer", "params":{"server":"source","container":id,"signal":null,"time":null}
+        }))).respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5))).expect(1).mount(&server).await;
+        assert_eq!(
+            client(&server)
+                .destroy_container("source", &id, None, None)
+                .await
+                .unwrap_err(),
+            ApiError::Unavailable
+        );
     }
 
     #[tokio::test]

@@ -22,7 +22,7 @@ not change stdio limits.
 | Ordinary status and search | Available | Available when admitted by the gateway | Restrict the read service user to the intended resources. |
 | Diagnostics, logs, configuration, Compose, environment, and commands | Available with read credentials | Available with read credentials | The operator chooses disclosure and authorization policy outside this library. |
 | Literal credential values | Require a native file-transfer adapter | Native file-transfer capability | Passwords and tokens stay outside model context; source/presence metadata remains ordinary data. |
-| Deploy, restart, stack start, stack stop, stack destroy, build, cancel, and repository pull | Available in a mutating profile with an admin credential pair | Named mutation tools when admin credentials are supplied | Administrative upstream identity and operator authorization and approval policy. |
+| Deploy, restart, stack start, stack stop, stack destroy, container removal, build, cancel, and repository pull | Available in a mutating profile with an admin credential pair | Named mutation tools when admin credentials are supplied | Administrative upstream identity and operator authorization and approval policy. |
 | Configuration, content, file, and webhook writes | Available in the full profile with admin credentials; credential writes also require file transfer | Typed partial intents when admin credentials are supplied | Administrative upstream identity and operator authorization and approval policy. |
 
 Both transports default to the full capability profile. Select a smaller process-wide catalog with
@@ -32,7 +32,7 @@ Both transports default to the full capability profile. Select a smaller process
 | --- | --- |
 | `status` | Compatibility alias for the complete read-only profile. |
 | `read-only` | All reads, including server container and volume inspection, logs, configuration, and credential file-transfer operations. |
-| `operations` | All reads plus deploy, restart, stack start, stack stop, stack destroy, build, cancel, and repository pull. |
+| `operations` | All reads plus deploy, restart, stack start, stack stop, stack destroy, container removal, build, cancel, and repository pull. |
 | `full` | Every typed read, action, and configuration write. |
 
 Stack destroy removes containers and their writable layers. See the
