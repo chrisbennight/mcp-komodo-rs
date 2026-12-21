@@ -5370,6 +5370,7 @@ mod tests {
         for input in [
             json!({"server":"mini","container":"db","volumes":true}),
             json!({"server":"mini","container":"db","signal":"SIGKILL"}),
+            json!({"server":"mini","container":"db","signal":{"SIGTERM":null}}),
             json!({"server":"mini","container":"db","time":-1}),
             json!({"server":"mini","container":"db","time":2_147_483_648_u32}),
             json!({"server":"","container":"db"}),

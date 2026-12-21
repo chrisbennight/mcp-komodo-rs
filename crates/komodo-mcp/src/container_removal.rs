@@ -2,7 +2,7 @@
 use komodo_api::{TerminationSignal, inventory::InventoryRequest};
 use rmcp::model::{CallToolRequestParams, CallToolResult};
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::IntoDeserializer};
 
 use super::{KomodoMcp, McpError, normalize_receipt, parse, select, structured, validate_selector};
 
@@ -19,10 +19,22 @@ pub(super) struct Input {
     #[schemars(length(min = 1, max = 128), pattern(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$"))]
     container: String,
     /// Override the container's stop signal.
+    #[serde(default, deserialize_with = "optional_signal")]
+    #[schemars(with = "Option<TerminationSignal>")]
     signal: Option<TerminationSignal>,
     /// Seconds to allow for shutdown. Omit for Docker's default.
     #[schemars(range(max = 2_147_483_647))]
     time: Option<u32>,
+}
+
+// JSON enum deserialization also accepts a single-key object. The wire
+// contract allows only signal strings or null.
+fn optional_signal<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<TerminationSignal>, D::Error> {
+    Option::<String>::deserialize(deserializer)?
+        .map(|signal| TerminationSignal::deserialize(signal.into_deserializer()))
+        .transpose()
 }
 
 fn full_id(value: &str) -> bool {

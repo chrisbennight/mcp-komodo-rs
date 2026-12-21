@@ -347,8 +347,11 @@ prove that Komodo rejected the request.
 Prefer a full 64-character lowercase Docker ID recorded before a migration.
 An exact name selects the container currently using it. The read account must
 be able to inspect that container so the service can check the name and submit
-its full ID. An abbreviated ID is never expanded by prefix. Full IDs go
-directly to the mutation after server resolution.
+its full ID. A selector of 64 lowercase hexadecimal
+characters goes directly to Docker after server resolution. Docker looks for
+an exact ID first, then an exact name, then an ID prefix. For a container
+whose name looks like an ID, supply its actual full ID. If the original ID is
+gone, Docker can still match another container named with that ID.
 
 Core 2.3.3 [stops then removes the container](https://github.com/moghtech/komodo/blob/780ac68b992094a9fccd5fffb760e0c84fd3c3d1/bin/periphery/src/api/container/mod.rs).
 This can stop a running service. Docker retains volumes. Optional `signal`
