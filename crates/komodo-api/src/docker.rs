@@ -44,8 +44,44 @@ pub struct Container {
     pub state: Option<State>,
     pub host_config: Option<HostConfig>,
     pub mounts: Option<Vec<Mount>>,
-    pub config: Option<BTreeMap<String, Value>>,
-    pub network_settings: Option<BTreeMap<String, Value>>,
+    pub config: Option<ContainerConfig>,
+    pub network_settings: Option<NetworkSettings>,
+    #[serde(flatten)]
+    pub facts: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "PascalCase")]
+pub struct ContainerConfig {
+    pub env: Option<Vec<String>>,
+    pub labels: Option<BTreeMap<String, String>>,
+    #[serde(flatten)]
+    pub facts: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "PascalCase")]
+pub struct NetworkSettings {
+    pub networks: Option<BTreeMap<String, NetworkEndpoint>>,
+    #[serde(flatten)]
+    pub facts: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "PascalCase")]
+pub struct NetworkEndpoint {
+    #[serde(rename = "NetworkID")]
+    pub network_id: Option<String>,
+    #[serde(rename = "EndpointID")]
+    pub endpoint_id: Option<String>,
+    #[serde(rename = "IPAddress")]
+    pub ip_address: Option<String>,
+    #[serde(rename = "GlobalIPv6Address")]
+    pub global_ipv6_address: Option<String>,
+    pub aliases: Option<Vec<String>>,
+    pub gateway: Option<String>,
+    pub mac_address: Option<String>,
+    pub driver_opts: Option<BTreeMap<String, String>>,
     #[serde(flatten)]
     pub facts: BTreeMap<String, Value>,
 }

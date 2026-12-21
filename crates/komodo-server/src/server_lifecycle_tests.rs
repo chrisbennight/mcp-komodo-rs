@@ -648,3 +648,115 @@ async fn shutdown_cancels_work_and_readiness_without_disabling_liveness() {
     tokio::time::sleep(Duration::from_millis(1100)).await;
     assert_eq!(fixture.requests().await.len(), 2);
 }
+
+async fn mock_docker_reads(fixture: &Fixture) {
+    for (request, status, response) in [
+        (
+            json!({"type":"ListServers"}),
+            200,
+            json!([
+                {"id":"s","name":"source","type":"Server","info":{"state":"Ok"}},
+                {"id":"t","name":"other","type":"Server","info":{"state":"Disabled"}}
+            ]),
+        ),
+        (
+            json!({"type":"ListContainers","params":{"server":"s"}}),
+            200,
+            json!([
+                {"name":"app","state":"running","labels":{"com.docker.compose.project":"demo"}},
+                {"name":"db","state":"exited","labels":{"com.docker.compose.project":"demo"}}
+            ]),
+        ),
+        (
+            json!({"type":"ListContainers","params":{"server":"t"}}),
+            200,
+            json!([]),
+        ),
+        (
+            json!({"type":"InspectContainer","params":{"server":"s","container":"gone"}}),
+            404,
+            json!({"error":"No such container: gone"}),
+        ),
+        (
+            json!({"type":"InspectContainer","params":{"server":"s","container":"db"}}),
+            200,
+            json!({
+                "Config":{"Labels":{"owner":"team"},"Env":["KOMODO_MCP_GATEWAY_BEARER_CURRENT=synthetic-bearer"]},
+                "NetworkSettings":{"Networks":{"app":{"IPAddress":"10.0.0.1","DriverOpts":{"api-key":"synthetic-key"}}}}
+            }),
+        ),
+        (
+            json!({"type":"InspectVolume","params":{"server":"s","volume":"pg"}}),
+            200,
+            json!({
+                "Name":"pg","Options":{"type":"nfs","o":"rw,token=synthetic-token,api_key=synthetic-key"}
+            }),
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(body_partial_json(request))
+            .respond_with(ResponseTemplate::new(status).set_body_json(response))
+            .mount(&fixture.upstream)
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn docker_cache_evidence_and_inspection_survive_the_http_boundary() {
+    let fixture = Fixture::with_administrative_credentials(Duration::from_secs(3), false).await;
+    mock_docker_reads(&fixture).await;
+    for (server, project, offset, count, state, next) in [
+        ("source", "demo", 0, 2, json!("running"), json!(1)),
+        ("source", "demo", 1, 2, json!("exited"), Value::Null),
+        ("source", "absent", 0, 2, Value::Null, Value::Null),
+        ("other", "demo", 0, 0, Value::Null, Value::Null),
+    ] {
+        let page = fixture
+            .json_response(fixture.request(
+                "servers_containers_search",
+                &json!({
+                    "server":server,"compose_project":project,"window":{"limit":1,"offset":offset}
+                }),
+            ))
+            .await;
+        let out = &page["result"]["structuredContent"];
+        assert_eq!(out["observedBeforeFilter"], count);
+        assert_eq!(out["items"][0]["state"], state);
+        assert_eq!(out["itemsPage"]["nextOffset"], next);
+    }
+    let missing = fixture
+        .json_response(fixture.request(
+            "servers_containers_inspect",
+            &json!({"server":"source","container":"gone"}),
+        ))
+        .await;
+    assert!(missing.to_string().contains("No such container: gone"));
+    for (tool, args) in [
+        (
+            "servers_containers_inspect",
+            json!({"server":"source","container":"db"}),
+        ),
+        (
+            "servers_volumes_read",
+            json!({"server":"source","volume":"pg"}),
+        ),
+    ] {
+        let response = fixture.json_response(fixture.request(tool, &args)).await;
+        assert!(!response.to_string().contains("synthetic-"));
+        let out = &response["result"]["structuredContent"];
+        if tool == "servers_containers_inspect" {
+            assert_eq!(out["container"]["Config"]["Labels"]["owner"], "team");
+            assert_eq!(
+                out["container"]["NetworkSettings"]["Networks"]["app"]["IPAddress"],
+                "10.0.0.1"
+            );
+        } else {
+            assert_eq!(out["volume"]["Options"]["type"], "nfs");
+        }
+        let uri = &out["credentials"]["file"]["uri"];
+        let authorized = fixture
+            .json_response(fixture.file_request("files/authorizeDownload", json!({"uri":uri})))
+            .await;
+        assert_eq!(authorized["result"]["sensitivity"], "secret");
+    }
+}

@@ -120,7 +120,8 @@ case. Containers include stopped instances by default. Set `include_stopped` to
 false for running containers only. Set `compose_project` for an exact match on
 the Docker label `com.docker.compose.project`. Volumes include unused volumes.
 Both searches sort by name before applying the collection `window`. Follow
-`itemsPage.nextOffset` until null. The server state and inventory source accompany
+`itemsPage.nextOffset` until null. `observedBeforeFilter` counts all records from Core before applying filters.
+The server state and inventory source accompany
 each response. Core's cache may be stale or unavailable. An empty list cannot
 establish that a container was removed.
 
@@ -136,9 +137,12 @@ Use `servers_volumes_read` with `server` and `volume` to inspect the named volum
 Inspection retains Docker field names, including `Driver`, `Options` and
 `Mountpoint`. The same volume name can represent different storage across hosts.
 Compare the actual driver, storage endpoint, export path and write access.
-Explicit driver password and token options move to the native JSON file in
-`credentials.file`. If transfer is unavailable, `credentials.unavailable` explains
-why. Labels, environment text and ordinary driver settings remain inline.
+The native JSON file includes original driver credential options and exact entries
+for this service's read and admin API key and secret and current and previous
+gateway bearer. Entries use their original environment positions. Other
+environment text remains inline. This is not a general environment scrubber.
+Find the file in `credentials.file`. If transfer is unavailable,
+`credentials.unavailable` explains why. Labels and ordinary driver settings remain inline.
 
 `servers_networks_search` selects one server by name or id and returns its typed
 Docker network inventory. An optional `query` matches network names or ids,

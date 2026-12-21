@@ -3748,7 +3748,7 @@ mod tests {
                         }}}]
                     },
                     "Mounts":[{"Name":"pg","RW":true}],
-                    "Config":{"Env":["TZ=UTC"]},
+                    "Config":{"Env":["TZ=UTC","KOMODO_MCP_READ_API_KEY=synthetic-key=","KOMODO_MCP_READ_API_KEY=","KOMODO_MCP_READ_API_KEY=synthetic-repeat","MY_PASSWORD=ordinary-text"]},
                     "NetworkSettings":{"Networks":{"app":{"DriverOpts":{"token":"synthetic-net"}}}}
                 })).unwrap())
             })
@@ -4946,7 +4946,10 @@ mod tests {
             share["volume"]["Options"]["o"],
             "user=x,[credential in native file],rw"
         );
-        assert_eq!(share["credentials"]["file"]["name"], "driver-options.json");
+        assert_eq!(
+            share["credentials"]["file"]["name"],
+            "inspection-credentials.json"
+        );
     }
 
     #[tokio::test]
@@ -4969,7 +4972,16 @@ mod tests {
         let container = &output["container"];
         assert_eq!(container["HostConfig"]["RestartPolicy"]["Name"], "always");
         assert_eq!(container["Mounts"][0]["RW"], true);
-        assert_eq!(container["Config"]["Env"][0], "TZ=UTC");
+        assert_eq!(
+            container["Config"]["Env"],
+            json!([
+                "TZ=UTC",
+                "KOMODO_MCP_READ_API_KEY=[credential in native file]",
+                "KOMODO_MCP_READ_API_KEY=",
+                "KOMODO_MCP_READ_API_KEY=[credential in native file]",
+                "MY_PASSWORD=ordinary-text"
+            ])
+        );
         assert_eq!(
             container["HostConfig"]["LogConfig"]["Config"]["tag"],
             "production"
@@ -4983,7 +4995,9 @@ mod tests {
             json!({
                 "LogConfig/splunk-token":"synthetic-token",
                 "Mounts/0/o":"user=reader,password=synthetic-pass,ro",
-                "Networks/app/token":"synthetic-net"
+                "Networks/app/token":"synthetic-net",
+                "Config/Env/1":"KOMODO_MCP_READ_API_KEY=synthetic-key=",
+                "Config/Env/3":"KOMODO_MCP_READ_API_KEY=synthetic-repeat"
             })
         );
         let without_files = KomodoMcp::read_only(Arc::new(FakeApi::default()))

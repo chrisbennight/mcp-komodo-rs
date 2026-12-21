@@ -107,6 +107,8 @@ pub(super) struct Inventory<T> {
     server: Server,
     items: Vec<T>,
     items_page: CollectionPage,
+    /// Number of records supplied by Core before filtering and paging.
+    observed_before_filter: usize,
     /// Core's Docker cache can be stale or missing, even when the server is reachable.
     source: &'static str,
 }
@@ -128,7 +130,7 @@ pub(super) struct VolumeOutput {
 
 #[derive(Serialize, JsonSchema)]
 struct Credentials {
-    /// Driver options containing literal credentials, provided by native file when available.
+    /// Original driver options and service credential entries, available through native files.
     file: Option<FileValue>,
     unavailable: Option<&'static str>,
 }
@@ -137,12 +139,14 @@ fn inventory<T: Serialize>(
     server: Server,
     items: Vec<T>,
     window: CollectionWindow,
+    observed_before_filter: usize,
 ) -> Result<CallToolResult, McpError> {
     let (items, items_page) = collection_page(Some(items), window);
     structured(Inventory {
         server,
         items,
         items_page,
+        observed_before_filter,
         source: "Core cache (may be stale or unavailable)",
     })
 }
@@ -181,6 +185,7 @@ impl KomodoMcp {
             .containers(&server.id)
             .await
             .map_err(|e| self.api_error(e))?;
+        let observed = items.len();
         items.retain(|item| {
             (input.include_stopped.unwrap_or(true) || item.state == "running")
                 && input.compose_project.as_ref().is_none_or(|p| {
@@ -198,7 +203,7 @@ impl KomodoMcp {
                 })
         });
         items.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-        inventory(server, items, input.window)
+        inventory(server, items, input.window, observed)
     }
 
     pub(super) async fn search_volumes(
@@ -214,11 +219,12 @@ impl KomodoMcp {
             .volumes(&server.id)
             .await
             .map_err(|e| self.api_error(e))?;
+        let observed = items.len();
         if let Some(q) = query {
             items.retain(|item| item.name.to_ascii_lowercase().contains(&q));
         }
         items.sort_by(|a, b| a.name.cmp(&b.name));
-        inventory(server, items, input.window)
+        inventory(server, items, input.window, observed)
     }
 
     pub(super) async fn inspect_container(
@@ -234,6 +240,13 @@ impl KomodoMcp {
             .await
             .map_err(|e| self.api_error(e))?;
         let mut literals = serde_json::Map::new();
+        if let Some(env) = container
+            .config
+            .as_mut()
+            .and_then(|config| config.env.as_mut())
+        {
+            project_service_credentials(env, &mut literals);
+        }
         if let Some(host) = &mut container.host_config {
             if let Some(opts) = host
                 .facts
@@ -253,19 +266,23 @@ impl KomodoMcp {
         if let Some(networks) = container
             .network_settings
             .as_mut()
-            .and_then(|settings| settings.get_mut("Networks"))
-            .and_then(Value::as_object_mut)
+            .and_then(|settings| settings.networks.as_mut())
         {
             for (name, network) in networks {
-                if let Some(opts) = network.get_mut("DriverOpts") {
-                    project_options(opts, &format!("Networks/{name}"), &mut literals);
+                if let Some(opts) = &mut network.driver_opts {
+                    for (key, value) in opts {
+                        if let Some(original) = project_option(key, value) {
+                            literals
+                                .insert(format!("Networks/{name}/{key}"), Value::String(original));
+                        }
+                    }
                 }
             }
         }
         structured(ContainerOutput {
             server,
             container,
-            credentials: self.driver_credentials(&literals)?,
+            credentials: self.inspection_credentials(&literals)?,
         })
     }
 
@@ -292,11 +309,11 @@ impl KomodoMcp {
         structured(VolumeOutput {
             server,
             volume,
-            credentials: self.driver_credentials(&literals)?,
+            credentials: self.inspection_credentials(&literals)?,
         })
     }
 
-    fn driver_credentials(
+    fn inspection_credentials(
         &self,
         literals: &serde_json::Map<String, Value>,
     ) -> Result<Option<Credentials>, McpError> {
@@ -305,11 +322,11 @@ impl KomodoMcp {
         }
         let (file, unavailable) = if let Some((owner, files)) = &self.credential_files {
             let bytes = serde_json::to_vec(literals).map_err(|_| {
-                McpError::internal_error("could not serialize driver options", None)
+                McpError::internal_error("could not serialize inspection credentials", None)
             })?;
             match files.publish(
                 owner,
-                "driver-options.json",
+                "inspection-credentials.json",
                 "application/json",
                 Zeroizing::new(bytes),
             ) {
@@ -335,37 +352,73 @@ fn project_options(options: &mut Value, path: &str, literals: &mut serde_json::M
     }
 }
 
-// Only driver options have this syntax. Labels, commands and environment text are ordinary facts.
+const MARKER: &str = "[credential in native file]";
+
+// Docker inspection can return this service's own startup credentials.
+// Preserve each original entry by position, including repeated names.
+fn project_service_credentials(env: &mut [String], literals: &mut serde_json::Map<String, Value>) {
+    for (index, entry) in env.iter_mut().enumerate() {
+        let Some((name, value)) = entry.split_once('=') else {
+            continue;
+        };
+        if !value.is_empty()
+            && matches!(
+                name,
+                "KOMODO_MCP_GATEWAY_BEARER_CURRENT"
+                    | "KOMODO_MCP_GATEWAY_BEARER_PREVIOUS"
+                    | "KOMODO_MCP_READ_API_KEY"
+                    | "KOMODO_MCP_READ_API_SECRET"
+                    | "KOMODO_MCP_ADMIN_API_KEY"
+                    | "KOMODO_MCP_ADMIN_API_SECRET"
+            )
+        {
+            let projected = format!("{name}={MARKER}");
+            literals.insert(
+                format!("Config/Env/{index}"),
+                Value::String(std::mem::replace(entry, projected)),
+            );
+        }
+    }
+}
+
+fn credential_option(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "password"
+            | "pass"
+            | "password2"
+            | "pass2"
+            | "token"
+            | "api_key"
+            | "api-key"
+            | "splunk-token"
+    )
+}
+
 fn project_option(key: &str, value: &mut String) -> Option<String> {
-    const MARKER: &str = "[credential in native file]";
     if value.is_empty() {
         return None;
     }
-    match key.to_ascii_lowercase().as_str() {
-        "password" | "pass" | "password2" | "pass2" | "token" | "api_key" | "splunk-token" => {
-            Some(std::mem::replace(value, MARKER.into()))
-        }
-        "o" => {
-            let mut parts: Vec<_> = value.split(',').collect();
-            let mut changed = false;
-            for part in &mut parts {
-                if let Some((name, v)) = part.split_once('=')
-                    && !v.is_empty()
-                    && matches!(
-                        name.trim().to_ascii_lowercase().as_str(),
-                        "password" | "pass" | "password2" | "pass2"
-                    )
-                {
-                    *part = MARKER;
-                    changed = true;
-                }
-            }
-            if !changed {
-                return None;
-            }
-            let projection = parts.join(",");
-            Some(std::mem::replace(value, projection))
-        }
-        _ => None,
+    if credential_option(key) {
+        return Some(std::mem::replace(value, MARKER.into()));
     }
+    if !key.eq_ignore_ascii_case("o") {
+        return None;
+    }
+    let mut parts: Vec<_> = value.split(',').collect();
+    let mut changed = false;
+    for part in &mut parts {
+        if let Some((name, v)) = part.split_once('=')
+            && !v.is_empty()
+            && credential_option(name)
+        {
+            *part = MARKER;
+            changed = true;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    let projection = parts.join(",");
+    Some(std::mem::replace(value, projection))
 }
