@@ -34,6 +34,9 @@ required authorization, call `stacks_deploy`, then use the operation receipt to
 check progress. An interrupted write may already have reached Komodo;
 [reconcile its outcome](docs/reconciliation.md) before trying again.
 
+**Move a Compose stack between servers.** Follow the [migration and recovery
+guide](docs/migration.md) to retire the old containers and check the destination.
+
 **Inspect configuration or logs when needed.** Typed reads expose Compose,
 environment, configuration, diagnostics, and logs with read credentials. The
 operator chooses access, disclosure, and approval policy.
