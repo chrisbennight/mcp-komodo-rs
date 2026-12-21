@@ -66,6 +66,12 @@ completion. Consumers that assumed a boolean for pending operations must use
 the explicit outcome. An unrecognized state does not establish success. A target
 correlates a resource rather than a caller. See [write reconciliation](reconciliation.md).
 
+Stack start and destroy use the Core 2.3.3
+[`StartStack` and `DestroyStack` requests](https://github.com/moghtech/komodo/blob/780ac68b992094a9fccd5fffb760e0c84fd3c3d1/client/core/rs/src/api/execute/stack.rs).
+Both pass the resolved `stack` id and `services` list. Destroy also sends
+`remove_orphans` and nullable `stop_time`. The optional `expected_server`
+check runs locally against the placement reported in the stack list.
+
 Stack stop uses the pinned upstream
 [`StopStack` request](https://github.com/moghtech/komodo/blob/20b9d16d4bbab934c6274477c68b032bae4b61b9/client/core/rs/src/api/execute/stack.rs)
 with `stack` set to the resolved resource id, `services: []` to stop all

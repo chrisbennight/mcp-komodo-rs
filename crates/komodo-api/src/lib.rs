@@ -604,11 +604,19 @@ struct UpdateLogsResponse {
 }
 
 /// Allowlisted Komodo execution intents.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     DeployStack,
     RestartStack,
     StopStack,
+    StartStack {
+        services: Vec<String>,
+    },
+    DestroyStack {
+        services: Vec<String>,
+        remove_orphans: bool,
+        stop_time: Option<i32>,
+    },
     DeployDeployment,
     RestartDeployment,
     RunBuild,
@@ -617,11 +625,13 @@ pub enum Action {
 }
 
 impl Action {
-    fn variant(self) -> &'static str {
+    fn variant(&self) -> &'static str {
         match self {
             Self::DeployStack => "DeployStack",
             Self::RestartStack => "RestartStack",
             Self::StopStack => "StopStack",
+            Self::StartStack { .. } => "StartStack",
+            Self::DestroyStack { .. } => "DestroyStack",
             Self::DeployDeployment => "Deploy",
             Self::RestartDeployment => "RestartDeployment",
             Self::RunBuild => "RunBuild",
@@ -630,9 +640,13 @@ impl Action {
         }
     }
 
-    fn parameter(self) -> &'static str {
+    fn parameter(&self) -> &'static str {
         match self {
-            Self::DeployStack | Self::RestartStack | Self::StopStack => "stack",
+            Self::DeployStack
+            | Self::RestartStack
+            | Self::StopStack
+            | Self::StartStack { .. }
+            | Self::DestroyStack { .. } => "stack",
             Self::DeployDeployment | Self::RestartDeployment => "deployment",
             Self::RunBuild | Self::CancelBuild => "build",
             Self::PullRepo => "repo",
@@ -1110,7 +1124,18 @@ impl KomodoApi for Client {
                 action.parameter().to_owned(),
                 Value::String(selector.to_owned()),
             );
-            if matches!(action, Action::DeployStack | Action::StopStack) {
+            if let Action::StartStack { services } = &action {
+                params.insert("services".to_owned(), json!(services));
+            } else if let Action::DestroyStack {
+                services,
+                remove_orphans,
+                stop_time,
+            } = &action
+            {
+                params.insert("services".to_owned(), json!(services));
+                params.insert("remove_orphans".to_owned(), json!(remove_orphans));
+                params.insert("stop_time".to_owned(), json!(stop_time));
+            } else if matches!(action, Action::DeployStack | Action::StopStack) {
                 params.insert("services".to_owned(), Value::Array(Vec::new()));
                 params.insert("stop_time".to_owned(), Value::Null);
             } else if action == Action::DeployDeployment {
@@ -1366,6 +1391,51 @@ mod tests {
             .expect("mutation receipt");
         assert_eq!(receipt.operation_id, "operation-1");
         assert!(!format!("{receipt:?}").contains("SENTINEL"));
+    }
+
+    #[tokio::test]
+    async fn stack_lifecycle_submits_typed_options_once_and_preserves_pending_status() {
+        for (action, kind, params) in [
+            (
+                Action::StartStack {
+                    services: vec!["web".into()],
+                },
+                "StartStack",
+                json!({"stack":"stack-1","services":["web"]}),
+            ),
+            (
+                Action::DestroyStack {
+                    services: vec![],
+                    remove_orphans: false,
+                    stop_time: None,
+                },
+                "DestroyStack",
+                json!({"stack":"stack-1","services":[],"remove_orphans":false,"stop_time":null}),
+            ),
+            (
+                Action::DestroyStack {
+                    services: vec!["web".into()],
+                    remove_orphans: true,
+                    stop_time: Some(30),
+                },
+                "DestroyStack",
+                json!({"stack":"stack-1","services":["web"],"remove_orphans":true,"stop_time":30}),
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/execute"))
+                .and(body_json(json!({"type":kind,"params":params})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    json!({"_id":"pending","start_ts":42,"operation":kind,"status":"Queued","success":false}),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let receipt = client(&server).execute(action, "stack-1").await.unwrap();
+            assert_eq!(receipt.operation_id, "pending");
+            assert_eq!(receipt.status, "Queued");
+        }
     }
 
     #[tokio::test]
