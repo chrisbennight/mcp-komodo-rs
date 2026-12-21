@@ -3579,7 +3579,11 @@ mod tests {
             Box::pin(async move {
                 self.before_read()?;
                 assert_eq!(server, "server-1");
-                Ok(serde_json::from_value(json!([{"id":"c2","name":"db","state":"exited","labels":{"com.docker.compose.project":"demo"}},{"id":"c1","name":"app","state":"running","labels":{"com.docker.compose.project":"demo"}},{"id":"c3","name":"db2","state":"running","labels":{"com.docker.compose.project":"demo2"}}])).unwrap())
+                Ok(serde_json::from_value(json!([
+                    {"id":"c2","name":"db","state":"exited","labels":{"com.docker.compose.project":"demo"}},
+                    {"id":"c1","name":"app","state":"running","labels":{"com.docker.compose.project":"demo"}},
+                    {"id":"c3","name":"db2","state":"running","labels":{"com.docker.compose.project":"demo2"}}
+                ])).unwrap())
             })
         }
         fn container<'a>(
@@ -3594,7 +3598,19 @@ mod tests {
                     return Err(ApiError::NotFound);
                 }
                 assert!(container == "db" || container == "c".repeat(64));
-                Ok(serde_json::from_value(json!({"Id":"c".repeat(64),"Name":"/db","State":{"Status":"exited"},"HostConfig":{"RestartPolicy":{"Name":"always"},"LogConfig":{"Config":{"splunk-token":"synthetic-token","tag":"production"}},"Mounts":[{"VolumeOptions":{"DriverConfig":{"Options":{"o":"user=reader,password=synthetic-pass,ro"}}}}]},"Mounts":[{"Name":"pg","RW":true}],"Config":{"Env":["TZ=UTC"]}})).unwrap())
+                Ok(serde_json::from_value(json!({
+                    "Id":"c".repeat(64), "Name":"/db", "State":{"Status":"exited"},
+                    "HostConfig":{
+                        "RestartPolicy":{"Name":"always"},
+                        "LogConfig":{"Config":{"splunk-token":"synthetic-token","tag":"production"}},
+                        "Mounts":[{"VolumeOptions":{"DriverConfig":{
+                            "Options":{"o":"user=reader,password=synthetic-pass,ro"}
+                        }}}]
+                    },
+                    "Mounts":[{"Name":"pg","RW":true}],
+                    "Config":{"Env":["TZ=UTC"]},
+                    "NetworkSettings":{"Networks":{"app":{"DriverOpts":{"token":"synthetic-net"}}}}
+                })).unwrap())
             })
         }
         fn volumes<'a>(
@@ -3618,6 +3634,11 @@ mod tests {
             Box::pin(async move {
                 self.before_read()?;
                 assert_eq!(server, "server-1");
+                if volume == "share" {
+                    return Ok(serde_json::from_value(json!({
+                        "Name":"share","Options":{"type":"cifs","o":"user=x,pass=synthetic-pass,rw","password":"synthetic-pass"}
+                    })).unwrap());
+                }
                 assert_eq!(volume, "pg");
                 Ok(serde_json::from_value(
                     json!({"Name":"pg","Driver":"local","Options":{"type":"nfs","device":":/db"}}),
@@ -4707,7 +4728,9 @@ mod tests {
             (0, "app", "running", json!(1)),
             (1, "db", "exited", Value::Null),
         ] {
-            let (out,_)=dispatch_read(tool,json!({"server":"mini","compose_project":"demo","window":{"offset":offset,"limit":1}})).await;
+            let (out, _) = dispatch_read(
+                tool, json!({"server":"mini","compose_project":"demo","window":{"offset":offset,"limit":1}})
+            ).await;
             assert_eq!(out["server"]["id"], "server-1");
             assert_eq!(out["itemsPage"]["totalObserved"], 2);
             assert_eq!(out["itemsPage"]["nextOffset"], next);
@@ -4720,6 +4743,8 @@ mod tests {
         }
         for (query, include, expected) in [
             (" C2 ", true, 1),
+            (" C2 ", false, 0),
+            ("app", false, 1),
             ("dB", false, 1),
             ("DB", true, 2),
             ("missing", true, 0),
@@ -4749,6 +4774,17 @@ mod tests {
             json!({"type":"nfs","device":":/db"})
         );
         assert!(detail["credentials"].is_null());
+        let (share, _) = dispatch_read(
+            "servers_volumes_read",
+            json!({"server":"mini","volume":"share"}),
+        )
+        .await;
+        assert!(!share.to_string().contains("synthetic-pass"));
+        assert_eq!(
+            share["volume"]["Options"]["o"],
+            "user=x,[credential in native file],rw"
+        );
+        assert_eq!(share["credentials"]["file"]["name"], "driver-options.json");
     }
 
     #[tokio::test]
@@ -4782,7 +4818,11 @@ mod tests {
         );
         assert_eq!(
             serde_json::from_slice::<Value>(&files.published.lock().unwrap()[0]).unwrap(),
-            json!({"LogConfig/splunk-token":"synthetic-token","Mounts/0/o":"user=reader,password=synthetic-pass,ro"})
+            json!({
+                "LogConfig/splunk-token":"synthetic-token",
+                "Mounts/0/o":"user=reader,password=synthetic-pass,ro",
+                "Networks/app/token":"synthetic-net"
+            })
         );
         let without_files = KomodoMcp::read_only(Arc::new(FakeApi::default()))
             .dispatch(&request("db"))

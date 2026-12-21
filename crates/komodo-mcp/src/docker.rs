@@ -240,6 +240,18 @@ impl KomodoMcp {
                 }
             }
         }
+        if let Some(networks) = container
+            .network_settings
+            .as_mut()
+            .and_then(|settings| settings.get_mut("Networks"))
+            .and_then(Value::as_object_mut)
+        {
+            for (name, network) in networks {
+                if let Some(opts) = network.get_mut("DriverOpts") {
+                    project_options(opts, &format!("Networks/{name}"), &mut literals);
+                }
+            }
+        }
         structured(ContainerOutput {
             server,
             container,
