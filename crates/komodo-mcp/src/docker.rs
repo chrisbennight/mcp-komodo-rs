@@ -121,9 +121,12 @@ pub(super) struct Containers {
 }
 
 #[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 struct Unresolved {
     name: String,
     id: Option<String>,
+    /// The independent result of inspecting by name, never attributed to the cached row.
+    inspected_id: Option<String>,
     reason: String,
 }
 pub(super) type Volumes = Inventory<VolumeListItem>;
@@ -220,12 +223,14 @@ impl KomodoMcp {
         if let Some(project) = input.compose_project {
             for mut item in std::mem::take(&mut page.items) {
                 if item.labels.is_none()
-                    && let Err(reason) = self.inspect_labels(&page.server.id, &mut item).await
+                    && let Err((reason, inspected_id)) =
+                        self.inspect_labels(&page.server.id, &mut item).await
                 {
                     unresolved.push(Unresolved {
                         name: item.name,
                         id: item.id,
                         reason,
+                        inspected_id,
                     });
                     continue;
                 }
@@ -247,29 +252,34 @@ impl KomodoMcp {
         &self,
         server: &str,
         item: &mut ContainerListItem,
-    ) -> Result<(), String> {
+    ) -> Result<(), (String, Option<String>)> {
         let id = item.id.as_deref().filter(|id| !id.is_empty());
         let selector = id.unwrap_or(&item.name);
-        validate_selector(selector).map_err(|_| "Invalid inspection selector".to_owned())?;
+        validate_selector(selector)
+            .map_err(|_| ("Invalid inspection selector".to_owned(), None))?;
         let container = self
             .read
             .container(server, selector)
             .await
-            .map_err(|err| err.to_string())?;
-        let matches = match id {
-            Some(id) => container.id.as_deref() == Some(id),
-            None => container
+            .map_err(|err| (err.to_string(), None))?;
+        let Some(id) = id else {
+            // Reusing a container name does not preserve the cache entry's identity.
+            let inspected_id = container
                 .name
                 .as_deref()
-                .is_some_and(|name| name.strip_prefix('/').unwrap_or(name) == item.name),
+                .filter(|name| name.strip_prefix('/').unwrap_or(name) == item.name)
+                .and(container.id);
+            return Err((
+                "No cached ID to verify the inspected container".into(),
+                inspected_id,
+            ));
         };
-        if !matches {
-            return Err("Inspection returned a different identity".into());
+        if container.id.as_deref() != Some(id) {
+            return Err(("Inspection returned a different identity".into(), None));
         }
-        item.id = container.id;
         item.labels = container.config.and_then(|c| c.labels);
         if item.labels.is_none() {
-            return Err("Core did not report labels".into());
+            return Err(("Core did not report labels".into(), None));
         }
         Ok(())
     }
@@ -449,6 +459,9 @@ fn credential_option(key: &str) -> bool {
             | "password2"
             | "pass2"
             | "token"
+            | "apitoken"
+            | "api-token"
+            | "api_token"
             | "apikey"
             | "api-key"
             | "api_key"

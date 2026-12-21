@@ -3720,9 +3720,10 @@ mod tests {
                 self.before_read()?;
                 assert_eq!(server, "server-1");
                 Ok(serde_json::from_value(json!([
-                    {"name":"db","state":"exited"},
+                    {"name":"db","id":"c".repeat(64),"state":"exited"},
                     {"id":"a".repeat(64),"name":"app","state":"running"},
-                    {"id":"c3","name":"db2","state":"running","labels":{"com.docker.compose.project":"demo2"}}
+                    {"id":"c3","name":"db2","state":"running","labels":{"com.docker.compose.project":"demo2"}},
+                    {"name":"older","state":"exited"}
                 ])).unwrap())
             })
         }
@@ -3736,6 +3737,12 @@ mod tests {
                 assert_eq!(server, "server-1");
                 if container == "gone" {
                     return Err(ApiError::NotFound);
+                }
+                if container == "older" {
+                    return Ok(serde_json::from_value(
+                        json!({"Name":"/older","Id":"d".repeat(64)}),
+                    )
+                    .unwrap());
                 }
                 if container == "a".repeat(64) {
                     return Ok(serde_json::from_value(json!({
@@ -3781,7 +3788,7 @@ mod tests {
                 assert_eq!(server, "server-1");
                 if volume == "share" {
                     return Ok(serde_json::from_value(json!({
-                        "Name":"share","Options":{"type":"cifs","o":"user=x,pass=synthetic-pass,api_secret=synthetic-secret,rw","password":"synthetic-pass","apiKey":"synthetic-key"}
+                        "Name":"share","Options":{"type":"cifs","o":"user=x,pass=synthetic-pass,api_secret=synthetic-secret,rw","password":"synthetic-pass","apiKey":"synthetic-key","api-token":"synthetic-api-token"}
                     })).unwrap());
                 }
                 assert_eq!(volume, "pg");
@@ -4899,7 +4906,7 @@ mod tests {
                 tool, json!({"server":"mini","compose_project":"demo","window":{"offset":offset,"limit":1}})
             ).await;
             assert_eq!(out["server"]["id"], "server-1");
-            assert_eq!(out["itemsPage"]["totalObserved"], 3);
+            assert_eq!(out["itemsPage"]["totalObserved"], 4);
             assert_eq!(out["itemsPage"]["nextOffset"], next);
             assert_eq!(out["items"][0]["name"], name);
             assert_eq!(out["items"][0]["state"], state);
@@ -4914,6 +4921,13 @@ mod tests {
                 "demo"
             );
         }
+        let (old, _) = dispatch_read(
+            tool,
+            json!({"server":"mini","query":"older","compose_project":"demo"}),
+        )
+        .await;
+        assert_eq!(old["items"], json!([]));
+        assert_eq!(old["unresolved"][0]["inspectedId"], "d".repeat(64));
         for (query, include, expected) in [
             (" AAA ", true, 1),
             (" db ", false, 1),

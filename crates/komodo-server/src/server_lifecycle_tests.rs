@@ -664,7 +664,8 @@ async fn mock_docker_reads(fixture: &Fixture) {
             200,
             json!([
                 {"name":"app","id":"a".repeat(64),"state":"running"},
-                {"name":"db","state":"exited"},
+                {"name":"db","id":"b".repeat(64),"state":"exited"},
+                {"name":"old","image":"old-image","state":"exited"},
                 {"name":"gone","state":"exited"}
             ]),
         ),
@@ -677,6 +678,16 @@ async fn mock_docker_reads(fixture: &Fixture) {
             json!({"type":"InspectContainer","params":{"server":"s","container":"a".repeat(64)}}),
             200,
             json!({"Id":"a".repeat(64),"Config":{"Labels":{"com.docker.compose.project":"demo"}}}),
+        ),
+        (
+            json!({"type":"InspectContainer","params":{"server":"s","container":"b".repeat(64)}}),
+            200,
+            json!({"Id":"b".repeat(64),"Config":{"Labels":{"com.docker.compose.project":"demo"}}}),
+        ),
+        (
+            json!({"type":"InspectContainer","params":{"server":"s","container":"old"}}),
+            200,
+            json!({"Name":"/old","Id":"d".repeat(64),"State":{"Status":"running"},"Config":{"Labels":{"com.docker.compose.project":"demo"}}}),
         ),
         (
             json!({"type":"InspectContainer","params":{"server":"s","container":"gone"}}),
@@ -713,10 +724,11 @@ async fn docker_cache_evidence_and_inspection_survive_the_http_boundary() {
     let fixture = Fixture::with_administrative_credentials(Duration::from_secs(3), false).await;
     mock_docker_reads(&fixture).await;
     for (server, project, offset, count, state, next) in [
-        ("source", "demo", 0, 3, json!("running"), json!(1)),
-        ("source", "demo", 1, 3, json!("exited"), json!(2)),
-        ("source", "absent", 0, 3, Value::Null, json!(1)),
-        ("source", "demo", 2, 3, Value::Null, Value::Null),
+        ("source", "demo", 0, 4, json!("running"), json!(1)),
+        ("source", "demo", 1, 4, json!("exited"), json!(2)),
+        ("source", "absent", 0, 4, Value::Null, json!(1)),
+        ("source", "demo", 2, 4, Value::Null, json!(3)),
+        ("source", "demo", 3, 4, Value::Null, Value::Null),
         ("other", "demo", 0, 0, Value::Null, Value::Null),
     ] {
         let page = fixture
@@ -735,6 +747,10 @@ async fn docker_cache_evidence_and_inspection_survive_the_http_boundary() {
         }
         if offset == 2 {
             assert_eq!(out["unresolved"][0]["name"], "gone");
+        } else if offset == 3 {
+            assert_eq!(out["items"], json!([]));
+            assert!(out["unresolved"][0]["id"].is_null());
+            assert_eq!(out["unresolved"][0]["inspectedId"], "d".repeat(64));
         } else {
             assert_eq!(out["unresolved"], json!([]));
         }

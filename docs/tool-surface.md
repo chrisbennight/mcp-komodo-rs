@@ -123,8 +123,9 @@ project searches use direct inspection for up to eight candidates per page.
 The window and `itemsPage.totalObserved` refer to candidates after query and
 state filtering. `itemsPage.returned` counts project matches. Continue even
 when a page has no matches. Check `unresolved` for identities whose inspection
-failed, changed identity or lacked labels. Prefer IDs returned by direct
-inspection when the list reported only a name. Volumes include unused volumes.
+failed, changed identity or lacked labels. A name-only cache entry cannot establish
+identity across lookups. Inspect its separate `inspectedId` directly before drawing
+conclusions about its state or storage. Volumes include unused volumes.
 Both searches sort by name before applying the collection `window`. Follow
 `itemsPage.nextOffset` until null. `observedBeforeFilter` counts all records from Core before applying filters.
 The server state and inventory source accompany
