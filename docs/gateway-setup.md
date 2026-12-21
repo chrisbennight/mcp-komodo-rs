@@ -13,7 +13,8 @@ API credentials for reads and writes. Restrict each user to the resources it
 needs. The read identity needs access to the reads selected by the operator.
 It must have no execution or configuration-write
 permissions. The write identity needs only the resource permissions for enabled
-deploy/start/restart/stop/destroy/build/pull or configuration intents; it must not be a global
+deploy/start/restart/stop/destroy/build/pull, individual container removal or
+configuration intents. It must not be a global
 administrator merely to simplify setup. Resource permissions and API-key scopes
 must both permit the operation.
 

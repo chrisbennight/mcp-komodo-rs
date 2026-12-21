@@ -1,5 +1,6 @@
 //! MCP catalog, normalization, and dispatch for Komodo.
 
+mod container_removal;
 mod docker;
 mod errors;
 pub mod execution;
@@ -101,6 +102,7 @@ impl ToolProfile {
                             | ToolKind::StacksStart
                             | ToolKind::StacksDestroy
                             | ToolKind::StacksStop
+                            | ToolKind::ServersContainersDestroy
                             | ToolKind::DeploymentsDeploy
                             | ToolKind::DeploymentsRestart
                             | ToolKind::BuildsRun
@@ -157,6 +159,7 @@ enum ToolKind {
     StacksStart,
     StacksDestroy,
     StacksStop,
+    ServersContainersDestroy,
     DeploymentsDeploy,
     DeploymentsRestart,
     BuildsRun,
@@ -398,6 +401,12 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         "stacks_stop",
         "Stop all services of one existing stack by exact name or id using Komodo's default termination timeout, preserving its containers. Never retried. For ambiguous outcomes, use operations_search to find the operation id, then operations_status to inspect it before deciding whether to submit again.",
         ToolBehavior::mutation().destructive().idempotent(),
+    ),
+    write_spec(
+        ToolKind::ServersContainersDestroy,
+        "servers_containers_destroy",
+        "Stop and remove one container on one server, preserving volumes. Can stop running containers. Prefer a full Docker ID to avoid name reuse. Receipt target is the server. Reconcile uncertain outcomes with operations_search and operations_status before inspecting the original container ID.",
+        ToolBehavior::mutation().destructive(),
     ),
     write_spec(
         ToolKind::DeploymentsDeploy,
@@ -1629,6 +1638,7 @@ impl KomodoMcp {
             ToolKind::OperationsLogsRead => self.operation_logs_read(params).await,
             ToolKind::StacksDeploy => self.mutate(params, Action::DeployStack).await,
             ToolKind::StacksRestart => self.mutate(params, Action::RestartStack).await,
+            ToolKind::ServersContainersDestroy => self.destroy_container(params).await,
             ToolKind::StacksStart => {
                 let input = parse::<StartInput>(params)?;
                 self.stack_lifecycle(
@@ -2679,6 +2689,9 @@ impl ToolSpec {
             | ToolKind::BuildsRun
             | ToolKind::BuildsCancel
             | ToolKind::ReposPull => tool::<SelectorInput, MutationOutput>(self),
+            ToolKind::ServersContainersDestroy => {
+                tool::<container_removal::Input, MutationOutput>(self)
+            }
             ToolKind::StacksConfigPatch => tool::<ConfigPatchInput, ConfigWriteResult>(self),
             ToolKind::StacksComposeWrite => tool::<ComposeWriteInput, ConfigWriteResult>(self),
             ToolKind::StacksEnvironmentWrite => {
@@ -3749,7 +3762,7 @@ mod tests {
                         "Name":"/app","Id":"a".repeat(64),"Config":{"Labels":{"com.docker.compose.project":"demo"}}
                     })).unwrap());
                 }
-                assert!(container == "db" || container == "c".repeat(64));
+                assert!(matches!(container, "db" | "cccccccccccc") || container == "c".repeat(64));
                 Ok(serde_json::from_value(json!({
                     "Id":"c".repeat(64), "Name":"/db", "State":{"Status":"exited"},
                     "HostConfig":{
@@ -4281,6 +4294,29 @@ mod tests {
             })
         }
 
+        fn destroy_container<'a>(
+            &'a self,
+            server: &'a str,
+            container: &'a str,
+            signal: Option<komodo_api::TerminationSignal>,
+            time: Option<u32>,
+        ) -> ApiFuture<'a, MutationReceipt> {
+            Box::pin(async move {
+                self.attempts
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(error) = &self.failure {
+                    return Err(error.clone());
+                }
+                Ok(MutationReceipt {
+                    operation_id: "container-op".into(),
+                    operation: format!("{}:{server}:{container}:{signal:?}:{time:?}", self.label),
+                    start_ts: 1,
+                    success: false,
+                    status: "InProgress".into(),
+                })
+            })
+        }
+
         fn execute<'a>(
             &'a self,
             action: Action,
@@ -4540,6 +4576,7 @@ mod tests {
         let actions = [
             "stacks_deploy",
             "stacks_restart",
+            "servers_containers_destroy",
             "stacks_start",
             "stacks_destroy",
             "stacks_stop",
@@ -4862,7 +4899,7 @@ mod tests {
             },
         );
         assert_behavior(
-            &["stacks_destroy"],
+            &["stacks_destroy", "servers_containers_destroy"],
             ToolBehavior {
                 read_only: false,
                 destructive: true,
@@ -5286,6 +5323,98 @@ mod tests {
             }
             assert_eq!(output["resource"]["id"], selector);
         }
+    }
+
+    #[tokio::test]
+    async fn container_removal_targets_full_id_and_correlates_to_server() {
+        let id = "c".repeat(64);
+        for (container, reads) in [("db", 2), (id.as_str(), 1)] {
+            let read = Arc::new(FakeApi::default());
+            let handler = KomodoMcp::new(
+                read.clone(),
+                Arc::new(FakeApi {
+                    label: "admin",
+                    ..FakeApi::default()
+                }),
+            );
+            let request =
+                CallToolRequestParams::new("servers_containers_destroy").with_arguments(arguments(
+                    &json!({"server":"mini","container":container,"signal":"SIGINT","time":0}),
+                ));
+            let result = handler
+                .dispatch(&request)
+                .await
+                .unwrap()
+                .structured_content
+                .unwrap();
+            assert_eq!(
+                result["operation"],
+                format!("admin:server-1:{id}:Some(SigInt):Some(0)")
+            );
+            assert_eq!(result["target"], "server-1");
+            assert_eq!(result["operationId"], "container-op");
+            assert_eq!(result["outcome"], "running");
+            assert_eq!(result["success"], Value::Null);
+            assert_eq!(
+                read.read_attempts.load(std::sync::atomic::Ordering::SeqCst),
+                reads
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_removals_never_reach_admin() {
+        let read = Arc::new(FakeApi::default());
+        let admin = Arc::new(FakeApi::default());
+        let handler = KomodoMcp::new(read.clone(), admin.clone());
+        for input in [
+            json!({"server":"mini","container":"db","volumes":true}),
+            json!({"server":"mini","container":"db","signal":"SIGKILL"}),
+            json!({"server":"mini","container":"db","time":-1}),
+            json!({"server":"mini","container":"db","time":2_147_483_648_u32}),
+            json!({"server":"","container":"db"}),
+            json!({"server":"mini","container":""}),
+            json!({"server":"mini","container":"db*"}),
+            json!({"server":"mini","container":"-db"}),
+            json!({"server":"mini","container":"a".repeat(129)}),
+        ] {
+            let req = CallToolRequestParams::new("servers_containers_destroy")
+                .with_arguments(arguments(&input));
+            assert_eq!(
+                handler.dispatch(&req).await.unwrap_err().code,
+                rmcp::model::ErrorCode::INVALID_PARAMS
+            );
+        }
+        assert_eq!(
+            read.read_attempts.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        for input in [
+            json!({"server":"missing","container":"db"}),
+            json!({"server":"mini","container":"cccccccccccc"}),
+        ] {
+            let req = CallToolRequestParams::new("servers_containers_destroy")
+                .with_arguments(arguments(&input));
+            handler.dispatch(&req).await.unwrap_err();
+        }
+        assert_eq!(admin.attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn uncertain_container_removal_identifies_the_server_without_retry() {
+        let admin = Arc::new(FakeApi {
+            failure: Some(ApiError::Unavailable),
+            ..FakeApi::default()
+        });
+        let handler = KomodoMcp::new(Arc::new(FakeApi::default()), admin.clone());
+        let req = CallToolRequestParams::new("servers_containers_destroy").with_arguments(
+            arguments(&json!({"server":"mini","container":"c".repeat(64)})),
+        );
+        let err = handler.dispatch(&req).await.unwrap_err().data.unwrap();
+        assert_eq!(err["target"], "server-1");
+        assert_eq!(err["reconcileWith"], "operations_search");
+        assert_eq!(err["retrySafe"], false);
+        assert_eq!(admin.attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -6080,6 +6209,10 @@ mod tests {
         ];
         let mut cases = vec![
             ("system_status", json!({})),
+            (
+                "servers_containers_destroy",
+                json!({"server":"server-1","container":"db"}),
+            ),
             ("servers_search", search.clone()),
             ("servers_containers_search", json!({"server":"server-1"})),
             (

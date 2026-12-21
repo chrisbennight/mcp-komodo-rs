@@ -293,6 +293,16 @@ mod tests {
             Box::pin(async { Err(ApiError::Unavailable) })
         }
 
+        fn destroy_container<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: Option<komodo_api::TerminationSignal>,
+            _: Option<u32>,
+        ) -> ApiFuture<'a, MutationReceipt> {
+            Box::pin(async { Err(ApiError::Unavailable) })
+        }
+
         fn execute<'a>(
             &'a self,
             _action: Action,

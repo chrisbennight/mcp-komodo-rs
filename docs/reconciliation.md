@@ -25,6 +25,13 @@ available for compatibility and is untrusted upstream data. Read operation logs
 only through the separately authorized sensitive tool when needed. Follow its
 `logsPage.nextOffset` using `window.offset`; later stages may contain a failure.
 
+For `servers_containers_destroy`, record the original full container ID before
+submission. Multiple removals can share the same server target. Verify the
+specific operation and check for a definite missing container on that server
+by inspecting the recorded ID. A failed lookup, an empty cached inventory or
+a healthy destination alone cannot confirm removal. If the evidence is
+ambiguous, leave removal unconfirmed and investigate before another submission.
+
 ## No receipt available
 
 An uncertain upstream mutation error includes `outcome: "unknown"`,
@@ -39,6 +46,7 @@ which stage the request reached.
 
 | Write | Evidence to inspect when no receipt is available |
 | --- | --- |
+| `servers_containers_destroy` | Search for `DestroyContainer` on the original `Server` ID in the submission window. Check the matching operation and inspect the original full container ID on that server. |
 | Stack deploy/start/restart/stop/destroy | `operations_search`, then `operations_status` for a positively identified receipt; `stacks_status` for current resource state |
 | Deployment deploy/restart | Operation search/status and `deployments_status` |
 | Build run/cancel | Operation search/status and `builds_status` |
