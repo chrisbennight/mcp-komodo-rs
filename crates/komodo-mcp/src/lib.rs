@@ -1,5 +1,6 @@
 //! MCP catalog, normalization, and dispatch for Komodo.
 
+mod docker;
 mod errors;
 pub mod execution;
 pub mod files;
@@ -124,6 +125,10 @@ enum ToolKind {
     SystemStatus,
     ServersSearch,
     ServersStatus,
+    ServersContainersSearch,
+    ServersContainersInspect,
+    ServersVolumesSearch,
+    ServersVolumesRead,
     ServersNetworksSearch,
     ServersNetworksRead,
     StacksSearch,
@@ -234,6 +239,26 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         ToolKind::ServersStatus,
         "servers_status",
         "Get one server's normalized health and typed Core list facts, including addresses, public keys, and alert metadata.",
+    ),
+    read_spec(
+        ToolKind::ServersContainersSearch,
+        "servers_containers_search",
+        "Search cached Docker containers on one server, including stopped containers. An empty cache cannot prove absence.",
+    ),
+    read_spec(
+        ToolKind::ServersContainersInspect,
+        "servers_containers_inspect",
+        "Inspect a container directly by name or ID, including restart policy, mounts, labels and networking.",
+    ),
+    read_spec(
+        ToolKind::ServersVolumesSearch,
+        "servers_volumes_search",
+        "Search cached Docker volumes on a server including unused volumes. An empty cache cannot prove absence.",
+    ),
+    read_spec(
+        ToolKind::ServersVolumesRead,
+        "servers_volumes_read",
+        "Inspect one Docker volume, including driver options and storage metadata. Literal driver credentials transfer through native files.",
     ),
     read_spec(
         ToolKind::ServersNetworksSearch,
@@ -1525,6 +1550,10 @@ impl KomodoMcp {
             ToolKind::SystemStatus => self.system_status(params).await,
             ToolKind::ServersSearch => self.search_servers(params).await,
             ToolKind::ServersStatus => self.server_status(params).await,
+            ToolKind::ServersContainersSearch => self.search_containers(params).await,
+            ToolKind::ServersContainersInspect => self.inspect_container(params).await,
+            ToolKind::ServersVolumesSearch => self.search_volumes(params).await,
+            ToolKind::ServersVolumesRead => self.read_volume(params).await,
             ToolKind::ServersNetworksSearch => self.search_networks(params).await,
             ToolKind::ServersNetworksRead => self.read_network(params).await,
             ToolKind::StacksSearch => self.search_stacks(params).await,
@@ -2467,6 +2496,14 @@ impl ToolSpec {
             ToolKind::SystemStatus => tool::<EmptyInput, SystemStatusOutput>(self),
             ToolKind::ServersSearch => tool::<SearchInput, ServerSearchOutput>(self),
             ToolKind::ServersStatus => tool::<StatusInput, ServerStatus>(self),
+            ToolKind::ServersContainersSearch => {
+                tool::<docker::ContainerSearch, docker::Containers>(self)
+            }
+            ToolKind::ServersContainersInspect => {
+                tool::<docker::ContainerInspect, docker::ContainerOutput>(self)
+            }
+            ToolKind::ServersVolumesSearch => tool::<docker::VolumeSearch, docker::Volumes>(self),
+            ToolKind::ServersVolumesRead => tool::<docker::VolumeRead, docker::VolumeOutput>(self),
             ToolKind::ServersNetworksSearch => {
                 tool::<networks::SearchInput, networks::SearchOutput>(self)
             }
@@ -3535,6 +3572,59 @@ mod tests {
             })
         }
 
+        fn containers<'a>(
+            &'a self,
+            server: &'a str,
+        ) -> ApiFuture<'a, Vec<komodo_api::docker::ContainerListItem>> {
+            Box::pin(async move {
+                self.before_read()?;
+                assert_eq!(server, "server-1");
+                Ok(serde_json::from_value(json!([{"id":"c2","name":"db","state":"exited","labels":{"com.docker.compose.project":"demo"}},{"id":"c1","name":"app","state":"running","labels":{"com.docker.compose.project":"demo"}},{"id":"c3","name":"db2","state":"running","labels":{"com.docker.compose.project":"demo2"}}])).unwrap())
+            })
+        }
+        fn container<'a>(
+            &'a self,
+            server: &'a str,
+            container: &'a str,
+        ) -> ApiFuture<'a, komodo_api::docker::Container> {
+            Box::pin(async move {
+                self.before_read()?;
+                assert_eq!(server, "server-1");
+                if container == "gone" {
+                    return Err(ApiError::NotFound);
+                }
+                assert!(container == "db" || container == "c".repeat(64));
+                Ok(serde_json::from_value(json!({"Id":"c".repeat(64),"Name":"/db","State":{"Status":"exited"},"HostConfig":{"RestartPolicy":{"Name":"always"},"LogConfig":{"Config":{"splunk-token":"synthetic-token","tag":"production"}},"Mounts":[{"VolumeOptions":{"DriverConfig":{"Options":{"o":"user=reader,password=synthetic-pass,ro"}}}}]},"Mounts":[{"Name":"pg","RW":true}],"Config":{"Env":["TZ=UTC"]}})).unwrap())
+            })
+        }
+        fn volumes<'a>(
+            &'a self,
+            server: &'a str,
+        ) -> ApiFuture<'a, Vec<komodo_api::docker::VolumeListItem>> {
+            Box::pin(async move {
+                self.before_read()?;
+                assert_eq!(server, "server-1");
+                Ok(serde_json::from_value(
+                    json!([{"name":"pg","in_use":true},{"name":"cache","in_use":false}]),
+                )
+                .unwrap())
+            })
+        }
+        fn volume<'a>(
+            &'a self,
+            server: &'a str,
+            volume: &'a str,
+        ) -> ApiFuture<'a, komodo_api::docker::Volume> {
+            Box::pin(async move {
+                self.before_read()?;
+                assert_eq!(server, "server-1");
+                assert_eq!(volume, "pg");
+                Ok(serde_json::from_value(
+                    json!({"Name":"pg","Driver":"local","Options":{"type":"nfs","device":":/db"}}),
+                )
+                .unwrap())
+            })
+        }
         fn networks<'a>(
             &'a self,
             server: &'a str,
@@ -4244,6 +4334,10 @@ mod tests {
             "system_status",
             "servers_search",
             "servers_status",
+            "servers_containers_search",
+            "servers_containers_inspect",
+            "servers_volumes_search",
+            "servers_volumes_read",
             "servers_networks_search",
             "servers_networks_read",
             "stacks_search",
@@ -4526,6 +4620,10 @@ mod tests {
                 "system_status",
                 "servers_search",
                 "servers_status",
+                "servers_containers_search",
+                "servers_containers_inspect",
+                "servers_volumes_search",
+                "servers_volumes_read",
                 "servers_networks_search",
                 "servers_networks_read",
                 "stacks_search",
@@ -4600,6 +4698,100 @@ mod tests {
             wire["_meta"][TRUST_ANNOTATIONS_KEY],
             json!({"untrusted": true})
         );
+    }
+
+    #[tokio::test]
+    async fn docker_search_filters_before_paging_and_retains_stopped_containers() {
+        let tool = "servers_containers_search";
+        for (offset, name, state, next) in [
+            (0, "app", "running", json!(1)),
+            (1, "db", "exited", Value::Null),
+        ] {
+            let (out,_)=dispatch_read(tool,json!({"server":"mini","compose_project":"demo","window":{"offset":offset,"limit":1}})).await;
+            assert_eq!(out["server"]["id"], "server-1");
+            assert_eq!(out["itemsPage"]["totalObserved"], 2);
+            assert_eq!(out["itemsPage"]["nextOffset"], next);
+            assert_eq!(out["items"][0]["name"], name);
+            assert_eq!(out["items"][0]["state"], state);
+            assert_eq!(
+                out["items"][0]["labels"]["com.docker.compose.project"],
+                "demo"
+            );
+        }
+        for (query, include, expected) in [
+            (" C2 ", true, 1),
+            ("dB", false, 1),
+            ("DB", true, 2),
+            ("missing", true, 0),
+        ] {
+            let (out, _) = dispatch_read(
+                tool,
+                json!({"server":"mini","query":query,"include_stopped":include}),
+            )
+            .await;
+            assert_eq!(out["itemsPage"]["totalObserved"], expected);
+            assert!(out["source"].as_str().unwrap().contains("unavailable"));
+        }
+        let (volumes, _) = dispatch_read(
+            "servers_volumes_search",
+            json!({"server":"mini","query":"ACH"}),
+        )
+        .await;
+        assert_eq!(volumes["itemsPage"]["totalObserved"], 1);
+        assert_eq!(volumes["items"][0]["in_use"], false);
+        let (detail, _) = dispatch_read(
+            "servers_volumes_read",
+            json!({"server":"mini","volume":"pg"}),
+        )
+        .await;
+        assert_eq!(
+            detail["volume"]["Options"],
+            json!({"type":"nfs","device":":/db"})
+        );
+        assert!(detail["credentials"].is_null());
+    }
+
+    #[tokio::test]
+    async fn docker_inspection_exposes_mounts_and_governs_literal_driver_credentials() {
+        let files = Arc::new(TestCredentialFiles::default());
+        let handler = KomodoMcp::read_only(Arc::new(FakeApi::default()))
+            .with_credential_files("fixture-owner".into(), files.clone());
+        let request = |id: &str| {
+            CallToolRequestParams::new("servers_containers_inspect")
+                .with_arguments(arguments(&json!({"server":"mini","container":id})))
+        };
+        assert!(handler.dispatch(&request("gone")).await.is_err());
+        let result = handler.dispatch(&request(&"c".repeat(64))).await.unwrap();
+        assert!(
+            !serde_json::to_string(&result)
+                .unwrap()
+                .contains("synthetic-")
+        );
+        let output = result.structured_content.unwrap();
+        let container = &output["container"];
+        assert_eq!(container["HostConfig"]["RestartPolicy"]["Name"], "always");
+        assert_eq!(container["Mounts"][0]["RW"], true);
+        assert_eq!(container["Config"]["Env"][0], "TZ=UTC");
+        assert_eq!(
+            container["HostConfig"]["LogConfig"]["Config"]["tag"],
+            "production"
+        );
+        assert_eq!(
+            output["credentials"]["file"]["uri"],
+            "mcp-file://fixture/result"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&files.published.lock().unwrap()[0]).unwrap(),
+            json!({"LogConfig/splunk-token":"synthetic-token","Mounts/0/o":"user=reader,password=synthetic-pass,ro"})
+        );
+        let without_files = KomodoMcp::read_only(Arc::new(FakeApi::default()))
+            .dispatch(&request("db"))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert!(!without_files.to_string().contains("synthetic-"));
+        assert!(without_files["credentials"]["unavailable"].is_string());
     }
 
     #[tokio::test]
@@ -4704,10 +4896,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn network_input_validation_finishes_before_any_upstream_read() {
+    async fn docker_input_validation_finishes_before_any_upstream_read() {
         let api = Arc::new(FakeApi::default());
         let handler = KomodoMcp::read_only(api.clone());
         for (name, input) in [
+            (
+                "servers_containers_search",
+                json!({"server":"server-1","compose_project":""}),
+            ),
+            (
+                "servers_containers_search",
+                json!({"server":"server-1","window":{"limit":0}}),
+            ),
+            (
+                "servers_containers_inspect",
+                json!({"server":"server-1","container":""}),
+            ),
+            (
+                "servers_volumes_search",
+                json!({"server":"server-1","query":"\n"}),
+            ),
+            (
+                "servers_volumes_read",
+                json!({"server":"server-1","volume":""}),
+            ),
             ("servers_networks_search", json!({"server":"","query":null})),
             (
                 "servers_networks_search",
@@ -5538,6 +5750,16 @@ mod tests {
         let mut cases = vec![
             ("system_status", json!({})),
             ("servers_search", search.clone()),
+            ("servers_containers_search", json!({"server":"server-1"})),
+            (
+                "servers_containers_inspect",
+                json!({"server":"server-1","container":"db"}),
+            ),
+            ("servers_volumes_search", json!({"server":"server-1"})),
+            (
+                "servers_volumes_read",
+                json!({"server":"server-1","volume":"pg"}),
+            ),
             ("servers_networks_search", json!({"server":"server-1"})),
             (
                 "servers_networks_read",

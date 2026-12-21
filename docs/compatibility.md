@@ -13,6 +13,13 @@ Missing newly supported fields remain null. Command reads and writes preserve
 the upstream `SystemCommand.shell_mode` setting. The dedicated webhook-token
 operation continues to use native file transfer.
 
+Container and volume reads use `ListContainers`, `InspectContainer`, `ListVolumes`
+and `InspectVolume` on Core 2.3 or later. Older versions use `ListDockerContainers`,
+`InspectDockerContainer`, `ListDockerVolumes` and `InspectDockerVolume`.
+[Core 2.3.3 Docker reads](https://github.com/moghtech/komodo/blob/780ac68b992094a9fccd5fffb760e0c84fd3c3d1/bin/core/src/api/read/docker.rs)
+use cached lists and direct inspections. Container inspection requires inspect
+permission. See [Docker request definitions](https://github.com/moghtech/komodo/blob/780ac68b992094a9fccd5fffb760e0c84fd3c3d1/client/core/rs/src/api/read/docker.rs).
+
 Network reads follow the documented Core 2.3 request rename:
 [`ListNetworks` and `InspectNetwork`](https://github.com/moghtech/komodo/blob/780ac68b992094a9fccd5fffb760e0c84fd3c3d1/client/core/rs/src/api/read/docker.rs).
 Core releases before 2.3 use `ListDockerNetworks` and `InspectDockerNetwork`.

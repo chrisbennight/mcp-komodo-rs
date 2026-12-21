@@ -1,5 +1,6 @@
 //! Bounded, typed access to the Komodo Core API.
 
+pub mod docker;
 pub mod errors;
 pub mod inventory;
 pub mod networks;
@@ -647,6 +648,14 @@ pub type ApiFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, ApiError>> + S
 pub trait KomodoApi: Send + Sync {
     fn version(&self) -> ApiFuture<'_, String>;
     fn servers(&self) -> ApiFuture<'_, Vec<ResourceListItem<ServerInfo>>>;
+    fn containers<'a>(&'a self, server: &'a str) -> ApiFuture<'a, Vec<docker::ContainerListItem>>;
+    fn container<'a>(
+        &'a self,
+        server: &'a str,
+        container: &'a str,
+    ) -> ApiFuture<'a, docker::Container>;
+    fn volumes<'a>(&'a self, server: &'a str) -> ApiFuture<'a, Vec<docker::VolumeListItem>>;
+    fn volume<'a>(&'a self, server: &'a str, volume: &'a str) -> ApiFuture<'a, docker::Volume>;
     fn networks<'a>(&'a self, server: &'a str) -> ApiFuture<'a, Vec<networks::NetworkListItem>>;
     fn network<'a>(&'a self, server: &'a str, network: &'a str)
     -> ApiFuture<'a, networks::Network>;
@@ -910,6 +919,64 @@ impl KomodoApi for Client {
         Box::pin(async move { self.read("ListServers").await })
     }
 
+    fn containers<'a>(&'a self, server: &'a str) -> ApiFuture<'a, Vec<docker::ContainerListItem>> {
+        Box::pin(async move {
+            let variant = if self.core_2_3_or_later().await? {
+                "ListContainers"
+            } else {
+                "ListDockerContainers"
+            };
+            self.post("read", variant, json!({"server":server}), true)
+                .await
+        })
+    }
+    fn container<'a>(
+        &'a self,
+        server: &'a str,
+        container: &'a str,
+    ) -> ApiFuture<'a, docker::Container> {
+        Box::pin(async move {
+            let variant = if self.core_2_3_or_later().await? {
+                "InspectContainer"
+            } else {
+                "InspectDockerContainer"
+            };
+            self.post(
+                "read",
+                variant,
+                json!({"server":server,"container":container}),
+                true,
+            )
+            .await
+        })
+    }
+    fn volumes<'a>(&'a self, server: &'a str) -> ApiFuture<'a, Vec<docker::VolumeListItem>> {
+        Box::pin(async move {
+            let variant = if self.core_2_3_or_later().await? {
+                "ListVolumes"
+            } else {
+                "ListDockerVolumes"
+            };
+            self.post("read", variant, json!({"server":server}), true)
+                .await
+        })
+    }
+    fn volume<'a>(&'a self, server: &'a str, volume: &'a str) -> ApiFuture<'a, docker::Volume> {
+        Box::pin(async move {
+            let variant = if self.core_2_3_or_later().await? {
+                "InspectVolume"
+            } else {
+                "InspectDockerVolume"
+            };
+            self.post(
+                "read",
+                variant,
+                json!({"server":server,"volume":volume}),
+                true,
+            )
+            .await
+        })
+    }
     fn networks<'a>(&'a self, server: &'a str) -> ApiFuture<'a, Vec<networks::NetworkListItem>> {
         Box::pin(async move {
             let variant = if self.core_2_3_or_later().await? {

@@ -16,6 +16,8 @@ Read-only tools:
 
 - `system_status`;
 - `servers_search` and `servers_status`;
+- `servers_containers_search` and `servers_containers_inspect`
+- `servers_volumes_search` and `servers_volumes_read`
 - `servers_networks_search` and `servers_networks_read`;
 - `stacks_search`, `stacks_status`, and `stacks_diagnostics`;
 - `deployments_search` and `deployments_status`;
@@ -111,6 +113,32 @@ original files. Projection is a caller-selected response size, not disclosure
 policy; it does not change gateway authorization or the upstream body bound.
 Content reads, diagnostics, networks, and mutation receipts keep their existing
 contracts.
+
+`servers_containers_search` and `servers_volumes_search` select one `server` by
+exact name or ID. An optional `query` matches names or container IDs ignoring ASCII
+case. Containers include stopped instances by default. Set `include_stopped` to
+false for running containers only. Set `compose_project` for an exact match on
+the Docker label `com.docker.compose.project`. Volumes include unused volumes.
+Both searches sort by name before applying the collection `window`. Follow
+`itemsPage.nextOffset` until null. The server state and inventory source accompany
+each response. Core's cache may be stale or unavailable. An empty list cannot
+establish that a container was removed.
+
+Use `servers_containers_inspect` with `server` and `container` for a direct lookup.
+Record the full container ID before changing placement. Inspect that ID on the
+original server and check the returned `container.Id`. A name can refer to a
+replacement. Only an explicit Docker report that this container is missing
+supports absence. A timeout, generic error or unavailable server leaves the
+outcome unknown. Look at `HostConfig.RestartPolicy`, `State`, `Mounts` and
+`NetworkSettings` for restart behavior and attachments.
+
+Use `servers_volumes_read` with `server` and `volume` to inspect the named volume.
+Inspection retains Docker field names, including `Driver`, `Options` and
+`Mountpoint`. The same volume name can represent different storage across hosts.
+Compare the actual driver, storage endpoint, export path and write access.
+Explicit driver password and token options move to the native JSON file in
+`credentials.file`. If transfer is unavailable, `credentials.unavailable` explains
+why. Labels, environment text and ordinary driver settings remain inline.
 
 `servers_networks_search` selects one server by name or id and returns its typed
 Docker network inventory. An optional `query` matches network names or ids,
@@ -395,7 +423,7 @@ they do not impose operator policy or replace the gateway's reviewed admission.
 
 ## Current implementation coverage
 
-Beyond the typed network reads, there are no tools for container or Swarm inspection, container or server
+There are no tools for Swarm inspection, container or server
 terminals, unrestricted shell execution, arbitrary actions or procedures,
 providers, credential stores, permissions, onboarding keys, ResourceSync
 apply, raw API forwarding, or generic resource create/update/delete. This is
