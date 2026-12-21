@@ -7,8 +7,8 @@ fn binary_exports_selected_profiles_without_runtime_credentials() {
     for (profile, expected_count) in [
         ("status", 28),
         ("read-only", 28),
-        ("operations", 36),
-        ("full", 43),
+        ("operations", 38),
+        ("full", 45),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_komodo-mcp-rs"))
             .env_clear()

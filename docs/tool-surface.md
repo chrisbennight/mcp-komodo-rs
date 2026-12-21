@@ -36,7 +36,7 @@ Additional read-only tools for stack configuration and content:
 
 Administrative tools:
 
-- `stacks_deploy`, `stacks_restart`, and `stacks_stop`;
+- `stacks_deploy`, `stacks_start`, `stacks_restart`, `stacks_stop`, and `stacks_destroy`;
 - `deployments_deploy` and `deployments_restart`;
 - `builds_run` and `builds_cancel`;
 - `repos_pull`; and
@@ -339,6 +339,28 @@ stops have an idempotent stopping effect, but calls are never retried; reconcile
 an ambiguous outcome through `operations_search` and `operations_status` before
 deciding whether to submit another operation.
 
+`stacks_start` starts existing Compose containers. Use `stacks_restart` to
+restart containers and `stacks_deploy` to create or reconcile the deployment.
+`stacks_destroy` takes the stack down at its current placement. Compose removes
+containers and managed networks while preserving named volumes, bind-mounted
+data and the Komodo definition. Container writable layers are lost. Anonymous
+volumes may need manual reattachment. For Swarm, Core removes the Swarm stack.
+
+Start and destroy take an exact `selector` and optional `services` (empty or
+omitted selects all). Provide at most 50 Compose names of 1 to 128 ASCII
+letters, digits, dots, underscores or hyphens. A leading hyphen could pass
+an option to Compose and is rejected. Destroy accepts `stop_time` in seconds
+(nonnegative, defaults to Core's timeout) and `remove_orphans` (default
+false) to also remove project containers missing from the Compose definition.
+On Swarm, service selection for destroy is unsupported and Compose options
+do not apply.
+
+Before moving a Compose stack, pass `expected_server` to `stacks_destroy`
+to check the exact server name or id. This check cannot lock placement.
+Serialize placement changes until the operation succeeds and removal is
+verified on the original host. Both tools return operation receipts. Use
+`operations_search` and `operations_status` to reconcile uncertain outcomes.
+
 Configuration writes use Komodo's typed partial-update semantics directly.
 `stacks_config_patch` sets structural fields (file mode, run directory, file
 paths, env-file path); `stacks_compose_write`, `stacks_environment_write`, and
@@ -401,6 +423,8 @@ specific operation:
 |---|---:|---:|---:|
 | stack/deployment deploy, repository pull | yes | no | yes |
 | stack/deployment restart | no | no | no |
+| stack start | no | yes | no |
+| stack destroy | yes | no | no |
 | stack stop | yes | yes | no |
 | build run | no | no | yes |
 | build cancel | yes | yes | no |

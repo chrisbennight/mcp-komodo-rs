@@ -31,11 +31,12 @@ versions; the gate still rejects advisories and unknown sources.
 
 ## Container findings
 
-The current Dockerfile uses a digest-pinned `base-nossl-debian12` runtime. The
-image gate identified CVE-2026-84782 in the previous base's unused OpenSSL
-package. The executable uses Rustls and links libc, libm, and the GCC support
+The current Dockerfile uses a digest-pinned `base-nossl-debian13` runtime.
+The Debian 12 runtime scan reported CVE-2026-136270 in libc6. The
+earlier switch to a base without OpenSSL addressed CVE-2026-84782 in
+an unused OpenSSL package. The executable uses Rustls and links libc, libm, and the GCC support
 library. The final image copies only that support library, its package records,
-and GCC copyright notices from the previous pinned official image. It retains
+and GCC copyright notices from the pinned `cc-debian13` image. It retains
 the no-OpenSSL base's CA certificates and non-root user. Source-image smoke
 tests and fresh SBOM scans remain required; no advisory is suppressed.
 
