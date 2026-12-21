@@ -1394,6 +1394,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stack_lifecycle_does_not_retry_timed_out_submissions() {
+        for action in [
+            Action::StartStack { services: vec![] },
+            Action::DestroyStack {
+                services: vec![],
+                remove_orphans: false,
+                stop_time: None,
+            },
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/execute"))
+                .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(4)))
+                .expect(1)
+                .mount(&server)
+                .await;
+            assert_eq!(
+                client(&server)
+                    .execute(action, "stack-1")
+                    .await
+                    .unwrap_err(),
+                ApiError::Unavailable
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn stack_lifecycle_submits_typed_options_once_and_preserves_pending_status() {
         for (action, kind, params) in [
             (

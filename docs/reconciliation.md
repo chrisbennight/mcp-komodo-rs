@@ -39,7 +39,7 @@ which stage the request reached.
 
 | Write | Evidence to inspect when no receipt is available |
 | --- | --- |
-| Stack deploy/restart/stop | `operations_search`, then `operations_status` for a positively identified receipt; `stacks_status` for current resource state |
+| Stack deploy/start/restart/stop/destroy | `operations_search`, then `operations_status` for a positively identified receipt; `stacks_status` for current resource state |
 | Deployment deploy/restart | Operation search/status and `deployments_status` |
 | Build run/cancel | Operation search/status and `builds_status` |
 | Repository pull | Operation search/status and `repos_status` |

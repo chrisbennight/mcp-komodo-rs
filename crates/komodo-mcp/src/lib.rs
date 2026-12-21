@@ -535,7 +535,8 @@ struct SelectorInput {
 #[serde(deny_unknown_fields)]
 struct StartInput {
     /// Exact stack name or id.
-    #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES))]
+    /// Must be 1 to 128 UTF-8 bytes with no control characters.
+    #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     selector: String,
     /// Select up to 50 Compose service names. Empty starts all services.
     #[serde(default)]
@@ -547,7 +548,8 @@ struct StartInput {
 #[serde(deny_unknown_fields)]
 struct DestroyInput {
     /// Exact stack name or id.
-    #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES))]
+    /// Must be 1 to 128 UTF-8 bytes with no control characters.
+    #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     selector: String,
     /// Select up to 50 Compose service names. Empty takes down the entire stack.
     #[serde(default)]
@@ -560,7 +562,8 @@ struct DestroyInput {
     #[schemars(range(min = 0))]
     stop_time: Option<i32>,
     /// Exact server name or id checked before submission. This does not lock placement.
-    #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES))]
+    /// Must be 1 to 128 UTF-8 bytes with no control characters.
+    #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     expected_server: Option<String>,
 }
 
