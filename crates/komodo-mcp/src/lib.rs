@@ -50,8 +50,8 @@ const MAX_WRITE_CONTENT_BYTES: usize = 256 * 1024;
 const MAX_WRITE_PATHS: usize = 50;
 /// Maximum byte length accepted for a single written path field.
 const MAX_WRITE_PATH_BYTES: usize = 512;
-/// Maximum services accepted by a bounded log-tail request.
-const MAX_LOG_SERVICES: usize = 50;
+/// Maximum services per log tail, stack start or stack destroy request.
+const MAX_SELECTED_SERVICES: usize = 50;
 /// Inclusive line bounds for a bounded log-tail request.
 const MIN_LOG_TAIL: u64 = 1;
 const MAX_LOG_TAIL: u64 = 5_000;
@@ -97,6 +97,8 @@ impl ToolProfile {
                         spec.kind,
                         ToolKind::StacksDeploy
                             | ToolKind::StacksRestart
+                            | ToolKind::StacksStart
+                            | ToolKind::StacksDestroy
                             | ToolKind::StacksStop
                             | ToolKind::DeploymentsDeploy
                             | ToolKind::DeploymentsRestart
@@ -147,6 +149,8 @@ enum ToolKind {
     OperationsLogsRead,
     StacksDeploy,
     StacksRestart,
+    StacksStart,
+    StacksDestroy,
     StacksStop,
     DeploymentsDeploy,
     DeploymentsRestart,
@@ -353,6 +357,18 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         ToolBehavior::mutation(),
     ),
     write_spec(
+        ToolKind::StacksStart,
+        "stacks_start",
+        "Start existing stack containers, optionally selecting services. Never retried. Reconcile uncertain submissions through operations_search and operations_status.",
+        ToolBehavior::mutation().idempotent(),
+    ),
+    write_spec(
+        ToolKind::StacksDestroy,
+        "stacks_destroy",
+        "Take down a stack at its current placement. Compose removes containers and managed networks, preserving named volumes and the Komodo definition. On Swarm this removes the stack. Never retried. Reconcile with operations_search and operations_status.",
+        ToolBehavior::mutation().destructive(),
+    ),
+    write_spec(
         ToolKind::StacksStop,
         "stacks_stop",
         "Stop all services of one existing stack by exact name or id using Komodo's default termination timeout, preserving its containers. Never retried. For ambiguous outcomes, use operations_search to find the operation id, then operations_status to inspect it before deciding whether to submit again.",
@@ -515,6 +531,42 @@ struct SelectorInput {
     selector: String,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct StartInput {
+    /// Exact stack name or id.
+    /// Must be 1 to 128 UTF-8 bytes with no control characters.
+    #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    selector: String,
+    /// Select up to 50 Compose service names. Empty starts all services.
+    #[serde(default)]
+    #[schemars(length(max = MAX_SELECTED_SERVICES), inner(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[a-zA-Z0-9._][a-zA-Z0-9._-]*$")))]
+    services: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DestroyInput {
+    /// Exact stack name or id.
+    /// Must be 1 to 128 UTF-8 bytes with no control characters.
+    #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    selector: String,
+    /// Select up to 50 Compose service names. Empty takes down the entire stack.
+    #[serde(default)]
+    #[schemars(length(max = MAX_SELECTED_SERVICES), inner(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[a-zA-Z0-9._][a-zA-Z0-9._-]*$")))]
+    services: Vec<String>,
+    /// Also remove containers for services missing from the current Compose file.
+    #[serde(default)]
+    remove_orphans: bool,
+    /// Termination timeout in seconds. Omit to keep Komodo's default.
+    #[schemars(range(min = 0))]
+    stop_time: Option<i32>,
+    /// Exact server name or id checked before submission. This does not lock placement.
+    /// Must be 1 to 128 UTF-8 bytes with no control characters.
+    #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    expected_server: Option<String>,
+}
+
 /// Which revision of a stack's Compose files to read.
 #[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -605,7 +657,7 @@ struct LogTailInput {
     /// Restrict logs to these services; empty includes all services.
     #[serde(default)]
     /// At most 50 names, each 1 to 128 UTF-8 bytes with no control characters.
-    #[schemars(length(max = MAX_LOG_SERVICES), inner(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$")))]
+    #[schemars(length(max = MAX_SELECTED_SERVICES), inner(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$")))]
     services: Vec<String>,
     /// Number of trailing log lines to return; accepted range is 1 through 5000.
     #[serde(default = "default_log_tail")]
@@ -1548,6 +1600,36 @@ impl KomodoMcp {
             ToolKind::OperationsLogsRead => self.operation_logs_read(params).await,
             ToolKind::StacksDeploy => self.mutate(params, Action::DeployStack).await,
             ToolKind::StacksRestart => self.mutate(params, Action::RestartStack).await,
+            ToolKind::StacksStart => {
+                let input = parse::<StartInput>(params)?;
+                self.stack_lifecycle(
+                    input.selector,
+                    None,
+                    Action::StartStack {
+                        services: input.services,
+                    },
+                )
+                .await
+            }
+            ToolKind::StacksDestroy => {
+                let input = parse::<DestroyInput>(params)?;
+                if input.stop_time.is_some_and(|time| time < 0) {
+                    return Err(McpError::invalid_params(
+                        "stop_time must be nonnegative",
+                        None,
+                    ));
+                }
+                self.stack_lifecycle(
+                    input.selector,
+                    input.expected_server,
+                    Action::DestroyStack {
+                        services: input.services,
+                        remove_orphans: input.remove_orphans,
+                        stop_time: input.stop_time,
+                    },
+                )
+                .await
+            }
             ToolKind::StacksStop => self.mutate(params, Action::StopStack).await,
             ToolKind::DeploymentsDeploy => self.mutate(params, Action::DeployDeployment).await,
             ToolKind::DeploymentsRestart => self.mutate(params, Action::RestartDeployment).await,
@@ -2092,6 +2174,58 @@ impl KomodoMcp {
         structured(normalize_operation_logs(logs, input.window))
     }
 
+    async fn stack_lifecycle(
+        &self,
+        selector: String,
+        expected_server: Option<String>,
+        action: Action,
+    ) -> Result<CallToolResult, McpError> {
+        validate_selector(&selector)?;
+        if let Some(expected) = &expected_server {
+            validate_selector(expected)?;
+        }
+        // Core passes the service list to Compose. A leading dash would select an option.
+        let services = match &action {
+            Action::StartStack { services } | Action::DestroyStack { services, .. } => {
+                services.as_slice()
+            }
+            _ => &[],
+        };
+        if services.len() > MAX_SELECTED_SERVICES
+            || services.iter().any(|name| {
+                name.is_empty()
+                    || name.len() > MAX_SELECTOR_BYTES
+                    || name.starts_with('-')
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            })
+        {
+            return Err(McpError::invalid_params(
+                "expected up to 50 Compose service names of 1 to 128 bytes without leading dashes",
+                None,
+            ));
+        }
+        let stack = select(
+            self.read
+                .stacks_inventory(InventoryRequest::Selector(&selector))
+                .await
+                .map_err(|error| self.api_error(error))?
+                .items,
+            &selector,
+        )?;
+        if let Some(expected) = expected_server
+            && stack.info.server_id.as_ref() != Some(&expected)
+            && stack.info.server_name.as_ref() != Some(&expected)
+        {
+            return Err(McpError::invalid_params(
+                "stack placement does not match expected_server",
+                None,
+            ));
+        }
+        self.execute_action(action, stack.id).await
+    }
+
     async fn mutate(
         &self,
         params: &CallToolRequestParams,
@@ -2100,16 +2234,12 @@ impl KomodoMcp {
         let input = parse::<SelectorInput>(params)?;
         validate_selector(&input.selector)?;
         let target_id = match action {
-            Action::DeployStack | Action::RestartStack | Action::StopStack => {
-                select(
-                    self.read
-                        .stacks_inventory(InventoryRequest::Selector(&input.selector))
-                        .await
-                        .map_err(|error| self.api_error(error))?
-                        .items,
-                    &input.selector,
-                )?
-                .id
+            Action::DeployStack
+            | Action::RestartStack
+            | Action::StopStack
+            | Action::StartStack { .. }
+            | Action::DestroyStack { .. } => {
+                return self.stack_lifecycle(input.selector, None, action).await;
             }
             Action::DeployDeployment | Action::RestartDeployment => {
                 select(
@@ -2145,6 +2275,14 @@ impl KomodoMcp {
                 .id
             }
         };
+        self.execute_action(action, target_id).await
+    }
+
+    async fn execute_action(
+        &self,
+        action: Action,
+        target_id: String,
+    ) -> Result<CallToolResult, McpError> {
         let receipt = self
             .admin()?
             .execute(action, &target_id)
@@ -2494,6 +2632,8 @@ impl ToolSpec {
             }
             ToolKind::OperationsStatus => tool::<OperationStatusInput, OperationStatus>(self),
             ToolKind::OperationsLogsRead => tool::<OperationLogsInput, OperationLogsView>(self),
+            ToolKind::StacksStart => tool::<StartInput, MutationOutput>(self),
+            ToolKind::StacksDestroy => tool::<DestroyInput, MutationOutput>(self),
             ToolKind::StacksDeploy
             | ToolKind::StacksRestart
             | ToolKind::StacksStop
@@ -2827,7 +2967,7 @@ fn validate_log_tail(input: &LogTailInput) -> Result<(), McpError> {
             None,
         ));
     }
-    if input.services.len() > MAX_LOG_SERVICES {
+    if input.services.len() > MAX_SELECTED_SERVICES {
         return Err(McpError::invalid_params(
             "at most 50 services may be selected",
             None,
@@ -4132,6 +4272,8 @@ mod tests {
     #[tokio::test]
     async fn administrative_submission_rechecks_cancellation_after_resolution() {
         for (tool, input) in [
+            ("stacks_start", json!({"selector":"stack-1"})),
+            ("stacks_destroy", json!({"selector":"stack-1"})),
             ("stacks_stop", json!({"selector":"stack-1"})),
             (
                 "stacks_environment_write",
@@ -4271,6 +4413,8 @@ mod tests {
         let actions = [
             "stacks_deploy",
             "stacks_restart",
+            "stacks_start",
+            "stacks_destroy",
             "stacks_stop",
             "deployments_deploy",
             "deployments_restart",
@@ -4578,6 +4722,24 @@ mod tests {
             },
         );
         assert_behavior(
+            &["stacks_start"],
+            ToolBehavior {
+                read_only: false,
+                destructive: false,
+                idempotent: true,
+                open_world: false,
+            },
+        );
+        assert_behavior(
+            &["stacks_destroy"],
+            ToolBehavior {
+                read_only: false,
+                destructive: true,
+                idempotent: false,
+                open_world: false,
+            },
+        );
+        assert_behavior(
             &["builds_cancel", "stacks_stop"],
             ToolBehavior {
                 read_only: false,
@@ -4833,6 +4995,94 @@ mod tests {
             }
             assert_eq!(output["resource"]["id"], selector);
         }
+    }
+
+    #[tokio::test]
+    async fn lifecycle_checks_placement_and_passes_options_to_admin() {
+        for (name, input, expected) in [
+            (
+                "stacks_start",
+                json!({"selector":"stack-1","services":["api"]}),
+                r#"admin:StartStack { services: ["api"] }:stack-1"#,
+            ),
+            (
+                "stacks_destroy",
+                json!({"selector":"stack-1","expected_server":"mini"}),
+                "admin:DestroyStack { services: [], remove_orphans: false, stop_time: None }:stack-1",
+            ),
+            (
+                "stacks_destroy",
+                json!({"selector":"stack-1","expected_server":"server-1","services":["api"],"remove_orphans":true,"stop_time":0}),
+                r#"admin:DestroyStack { services: ["api"], remove_orphans: true, stop_time: Some(0) }:stack-1"#,
+            ),
+        ] {
+            let request = CallToolRequestParams::new(name).with_arguments(arguments(&input));
+            let result = handler()
+                .dispatch(&request)
+                .await
+                .unwrap()
+                .structured_content
+                .unwrap();
+            assert_eq!(result["operation"], expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn lifecycle_accepts_service_count_and_length_boundaries() {
+        let mut services: Vec<_> = (0..50).map(|i| format!("app-web_{i}.v2")).collect();
+        services[0] = "a".repeat(128);
+        let request = CallToolRequestParams::new("stacks_destroy").with_arguments(arguments(
+            &json!({"selector":"stack-1","services":services}),
+        ));
+        handler().dispatch(&request).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lifecycle_invalid_arguments_never_submit() {
+        let admin = Arc::new(FakeApi::default());
+        let handler = KomodoMcp::new(Arc::new(FakeApi::default()), admin.clone());
+        for (name, input) in [
+            (
+                "stacks_start",
+                json!({"selector":"stack-1","services":["--all"]}),
+            ),
+            (
+                "stacks_start",
+                json!({"selector":"stack-1","services":["a b"]}),
+            ),
+            (
+                "stacks_start",
+                json!({"selector":"stack-1","services":[""]}),
+            ),
+            (
+                "stacks_start",
+                json!({"selector":"stack-1","services":["a".repeat(129)]}),
+            ),
+            (
+                "stacks_destroy",
+                json!({"selector":"stack-1","services":vec!["api";51]}),
+            ),
+            (
+                "stacks_destroy",
+                json!({"selector":"stack-1","expected_server":"wrong"}),
+            ),
+            (
+                "stacks_destroy",
+                json!({"selector":"stack-1","expected_server":""}),
+            ),
+            (
+                "stacks_destroy",
+                json!({"selector":"stack-1","stop_time":-1}),
+            ),
+            (
+                "stacks_destroy",
+                json!({"selector":"stack-1","volumes":true}),
+            ),
+        ] {
+            let request = CallToolRequestParams::new(name).with_arguments(arguments(&input));
+            assert!(handler.dispatch(&request).await.is_err(), "{input}");
+        }
+        assert_eq!(admin.attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -5528,6 +5778,8 @@ mod tests {
             ("repos_status", "repo-1"),
             ("stacks_deploy", "stack-1"),
             ("stacks_restart", "stack-1"),
+            ("stacks_start", "stack-1"),
+            ("stacks_destroy", "stack-1"),
             ("stacks_stop", "stack-1"),
             ("deployments_deploy", "deployment-1"),
             ("deployments_restart", "deployment-1"),
@@ -5889,6 +6141,16 @@ mod tests {
     #[tokio::test]
     async fn uncertain_writes_return_specific_safe_reconciliation_without_retry() {
         for (name, input, read) in [
+            (
+                "stacks_start",
+                json!({"selector":"stack-1"}),
+                "operations_search",
+            ),
+            (
+                "stacks_destroy",
+                json!({"selector":"stack-1"}),
+                "operations_search",
+            ),
             (
                 "stacks_stop",
                 json!({"selector":"stack-1"}),
@@ -6920,6 +7182,11 @@ mod tests {
             );
         }
         let services: Vec<String> = (0..51).map(|index| format!("svc-{index}")).collect();
+        dispatch_read(
+            "stacks_logs_tail",
+            json!({"selector":"stack-1", "services":&services[..50]}),
+        )
+        .await;
         let request = CallToolRequestParams::new("stacks_logs_tail").with_arguments(arguments(
             &json!({ "selector": "stack-1", "services": services }),
         ));
