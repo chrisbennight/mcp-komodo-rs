@@ -405,7 +405,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
     write_spec(
         ToolKind::ServersContainersDestroy,
         "servers_containers_destroy",
-        "Stop and remove one container on one server, preserving volumes. Can stop running containers. Prefer a full Docker ID to avoid name reuse. Receipt target is the server. Reconcile uncertain outcomes with operations_search and operations_status before inspecting the original container ID.",
+        "Inspect, stop and remove one container on one server, preserving volumes. Requires read-side inspect permission. Can stop running containers. Prefer a full Docker ID to avoid name reuse. Receipt target is the server. Reconcile uncertain outcomes with operations_search and operations_status before inspecting the original container ID.",
         ToolBehavior::mutation().destructive(),
     ),
     write_spec(
@@ -3751,6 +3751,12 @@ mod tests {
                 if container == "gone" {
                     return Err(ApiError::NotFound);
                 }
+                if container == "e".repeat(64) {
+                    return Ok(serde_json::from_value(json!({
+                        "Name":format!("/{container}"),"Id":"b".repeat(64)
+                    }))
+                    .unwrap());
+                }
                 if container == "older" {
                     return Ok(serde_json::from_value(
                         json!({"Name":"/older","Id":"d".repeat(64)}),
@@ -5328,7 +5334,7 @@ mod tests {
     #[tokio::test]
     async fn container_removal_targets_full_id_and_correlates_to_server() {
         let id = "c".repeat(64);
-        for (container, reads) in [("db", 2), (id.as_str(), 1)] {
+        for container in ["db", id.as_str()] {
             let read = Arc::new(FakeApi::default());
             let handler = KomodoMcp::new(
                 read.clone(),
@@ -5357,7 +5363,7 @@ mod tests {
             assert_eq!(result["success"], Value::Null);
             assert_eq!(
                 read.read_attempts.load(std::sync::atomic::Ordering::SeqCst),
-                reads
+                2
             );
         }
     }
@@ -5393,6 +5399,8 @@ mod tests {
         for input in [
             json!({"server":"missing","container":"db"}),
             json!({"server":"mini","container":"cccccccccccc"}),
+            json!({"server":"mini","container":"e".repeat(64)}),
+            json!({"server":"mini","container":"gone"}),
         ] {
             let req = CallToolRequestParams::new("servers_containers_destroy")
                 .with_arguments(arguments(&input));

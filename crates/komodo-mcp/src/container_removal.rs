@@ -78,31 +78,31 @@ impl KomodoMcp {
             &input.server,
         )?
         .id;
-        // Docker accepts abbreviated IDs. A name must match exactly, and the
-        // subsequent stop and removal must refer to the same container.
-        let id = if full_id(&input.container) {
-            input.container
+        // Docker can resolve a missing full ID to an unrelated container
+        // whose name is that ID. Check the requested identity before removal.
+        let record = self
+            .read
+            .container(&server, &input.container)
+            .await
+            .map_err(|error| self.api_error(error))?;
+        let id = record
+            .id
+            .filter(|value| full_id(value))
+            .ok_or_else(|| self.api_error(komodo_api::ApiError::IncompatibleResponse))?;
+        let matches = if full_id(&input.container) {
+            id == input.container
         } else {
-            let record = self
-                .read
-                .container(&server, &input.container)
-                .await
-                .map_err(|error| self.api_error(error))?;
-            if record
+            record
                 .name
                 .as_deref()
-                .is_none_or(|name| name.strip_prefix('/').unwrap_or(name) != input.container)
-            {
-                return Err(McpError::invalid_params(
-                    "expected an exact container name or full ID",
-                    None,
-                ));
-            }
-            record
-                .id
-                .filter(|value| full_id(value))
-                .ok_or_else(|| self.api_error(komodo_api::ApiError::IncompatibleResponse))?
+                .is_some_and(|name| name.strip_prefix('/').unwrap_or(name) == input.container)
         };
+        if !matches {
+            return Err(McpError::invalid_params(
+                "container inspection did not match the exact name or full ID",
+                None,
+            ));
+        }
         let receipt = self
             .admin()?
             .destroy_container(&server, &id, input.signal, input.time)

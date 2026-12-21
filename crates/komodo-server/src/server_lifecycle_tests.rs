@@ -21,6 +21,9 @@ use wiremock::{
 
 use super::{build_router, tests::settings};
 
+#[path = "migration_tests.rs"]
+mod migration;
+
 struct Fixture {
     upstream: MockServer,
     router: Router,

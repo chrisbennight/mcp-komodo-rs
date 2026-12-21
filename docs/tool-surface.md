@@ -345,13 +345,16 @@ prove that Komodo rejected the request.
 
 `servers_containers_destroy` takes an exact `server` name or ID and a `container`.
 Prefer a full 64-character lowercase Docker ID recorded before a migration.
-An exact name selects the container currently using it. The read account must
-be able to inspect that container so the service can check the name and submit
-its full ID. A selector of 64 lowercase hexadecimal
-characters goes directly to Docker after server resolution. Docker looks for
-an exact ID first, then an exact name, then an ID prefix. For a container
-whose name looks like an ID, supply its actual full ID. If the original ID is
-gone, Docker can still match another container named with that ID.
+The read account needs container inspection permission on the specified
+server. Docker looks for an exact ID first, then an exact name, then an ID
+prefix. The tool checks every selector against a direct inspection before
+submitting the full ID. A selector of 64 lowercase hexadecimal characters must
+match the inspected ID. For a container with a name in that form, use its
+actual full ID. Other selectors must match the current name exactly.
+
+Inspection and removal are separate operations. If the container disappears
+after inspection, Docker can still select another container named with the
+original ID. Avoid concurrent replacements while retiring a deployment.
 
 Core 2.3.3 [stops then removes the container](https://github.com/moghtech/komodo/blob/780ac68b992094a9fccd5fffb760e0c84fd3c3d1/bin/periphery/src/api/container/mod.rs).
 This can stop a running service. Docker retains volumes. Optional `signal`
