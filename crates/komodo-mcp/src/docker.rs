@@ -1,7 +1,8 @@
 //! Server-scoped Docker reads independent of stack placement.
 use super::{
-    CollectionPage, CollectionWindow, KomodoMcp, McpError, collection_page, files::FileValue,
-    parse, select, structured, validate_query, validate_selector,
+    CollectionPage, CollectionWindow, KomodoMcp, MAX_QUERY_BYTES, MAX_SELECTOR_BYTES, McpError,
+    collection_page, files::FileValue, parse, select, structured, validate_query,
+    validate_selector,
 };
 use komodo_api::{
     docker::{Container, ContainerListItem, Volume, VolumeListItem},
@@ -17,21 +18,24 @@ use zeroize::Zeroizing;
 #[serde(deny_unknown_fields)]
 pub(super) struct ContainerSearch {
     /// Exact server name or ID.
+    /// Must be 1 to 128 UTF-8 bytes without controls.
     #[schemars(
-        length(min = 1, max = 128),
+        length(min = 1, max = MAX_SELECTOR_BYTES),
         pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$")
     )]
     server: String,
     /// Exact com.docker.compose.project label. Includes all projects if omitted.
+    /// Must be 1 to 128 UTF-8 bytes without controls.
     #[schemars(
-        length(min = 1, max = 128),
+        length(min = 1, max = MAX_SELECTOR_BYTES),
         pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$")
     )]
     compose_project: Option<String>,
     /// Return only running containers when false. Defaults to true.
     include_stopped: Option<bool>,
     /// ASCII case-insensitive match on name or ID.
-    #[schemars(length(max = 128), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    /// At most 128 UTF-8 bytes before trimming, without controls.
+    #[schemars(length(max = MAX_QUERY_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     query: Option<String>,
     #[serde(default)]
     window: CollectionWindow,
@@ -40,13 +44,15 @@ pub(super) struct ContainerSearch {
 #[serde(deny_unknown_fields)]
 pub(super) struct VolumeSearch {
     /// Exact server name or ID.
+    /// Must be 1 to 128 UTF-8 bytes without controls.
     #[schemars(
-        length(min = 1, max = 128),
+        length(min = 1, max = MAX_SELECTOR_BYTES),
         pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$")
     )]
     server: String,
     /// ASCII case-insensitive match on volume name.
-    #[schemars(length(max = 128), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    /// At most 128 UTF-8 bytes before trimming, without controls.
+    #[schemars(length(max = MAX_QUERY_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     query: Option<String>,
     #[serde(default)]
     window: CollectionWindow,
@@ -55,14 +61,16 @@ pub(super) struct VolumeSearch {
 #[serde(deny_unknown_fields)]
 pub(super) struct ContainerInspect {
     /// Exact server name or ID.
+    /// Must be 1 to 128 UTF-8 bytes without controls.
     #[schemars(
-        length(min = 1, max = 128),
+        length(min = 1, max = MAX_SELECTOR_BYTES),
         pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$")
     )]
     server: String,
     /// Docker name or ID. Prefer the full ID to check a previously observed container.
+    /// Must be 1 to 128 UTF-8 bytes without controls.
     #[schemars(
-        length(min = 1, max = 128),
+        length(min = 1, max = MAX_SELECTOR_BYTES),
         pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$")
     )]
     container: String,
@@ -71,14 +79,16 @@ pub(super) struct ContainerInspect {
 #[serde(deny_unknown_fields)]
 pub(super) struct VolumeRead {
     /// Exact server name or ID.
+    /// Must be 1 to 128 UTF-8 bytes without controls.
     #[schemars(
-        length(min = 1, max = 128),
+        length(min = 1, max = MAX_SELECTOR_BYTES),
         pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$")
     )]
     server: String,
     /// Docker volume name.
+    /// Must be 1 to 128 UTF-8 bytes without controls.
     #[schemars(
-        length(min = 1, max = 128),
+        length(min = 1, max = MAX_SELECTOR_BYTES),
         pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$")
     )]
     volume: String,

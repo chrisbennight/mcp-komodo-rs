@@ -18,6 +18,7 @@ not change stdio limits.
 
 | Capability | Local stdio | HTTP gateway | Access boundary |
 | --- | --- | --- | --- |
+| Server container and volume inventory and inspection | Available with read credentials | Available with read credentials | Core requires inspect permission on the server for container inspection. |
 | Ordinary status and search | Available | Available when admitted by the gateway | Restrict the read service user to the intended resources. |
 | Diagnostics, logs, configuration, Compose, environment, and commands | Available with read credentials | Available with read credentials | The operator chooses disclosure and authorization policy outside this library. |
 | Literal credential values | Require a native file-transfer adapter | Native file-transfer capability | Passwords and tokens stay outside model context; source/presence metadata remains ordinary data. |
@@ -30,7 +31,7 @@ Both transports default to the full capability profile. Select a smaller process
 | Tool profile | Included capabilities |
 | --- | --- |
 | `status` | Compatibility alias for the complete read-only profile. |
-| `read-only` | All reads, including logs, configuration, and credential file-transfer operations. |
+| `read-only` | All reads, including server container and volume inspection, logs, configuration, and credential file-transfer operations. |
 | `operations` | All reads plus deploy, restart, stop, build, cancel, and repository pull. |
 | `full` | Every typed read, action, and configuration write. |
 
