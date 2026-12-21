@@ -193,6 +193,32 @@ mod tests {
             Box::pin(async { Err(ApiError::Unavailable) })
         }
 
+        fn containers<'a>(
+            &'a self,
+            _server: &'a str,
+        ) -> ApiFuture<'a, Vec<komodo_api::docker::ContainerListItem>> {
+            Box::pin(async move { Err(ApiError::Unavailable) })
+        }
+        fn container<'a>(
+            &'a self,
+            _server: &'a str,
+            _container: &'a str,
+        ) -> ApiFuture<'a, komodo_api::docker::Container> {
+            Box::pin(async move { Err(ApiError::Unavailable) })
+        }
+        fn volumes<'a>(
+            &'a self,
+            _server: &'a str,
+        ) -> ApiFuture<'a, Vec<komodo_api::docker::VolumeListItem>> {
+            Box::pin(async move { Err(ApiError::Unavailable) })
+        }
+        fn volume<'a>(
+            &'a self,
+            _server: &'a str,
+            _volume: &'a str,
+        ) -> ApiFuture<'a, komodo_api::docker::Volume> {
+            Box::pin(async move { Err(ApiError::Unavailable) })
+        }
         fn networks<'a>(
             &'a self,
             _server: &'a str,

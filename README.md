@@ -39,6 +39,11 @@ environment, configuration, diagnostics, and logs with read credentials. The
 operator chooses access, disclosure, and approval policy.
 [See the tool reference](docs/tool-surface.md).
 
+**Check a previous deployment.** Use `servers_containers_search` with the original
+server and Compose project. Inspect recorded IDs with `servers_containers_inspect`
+and compare mounted volumes with `servers_volumes_search` and `servers_volumes_read`.
+An empty cached list cannot establish removal.
+
 **Check network addressing.** Use `servers_networks_search` for one server's
 network inventory and `servers_networks_read` for IPAM settings and attached
 endpoint addresses. Network addresses, options, and labels remain ordinary facts;
