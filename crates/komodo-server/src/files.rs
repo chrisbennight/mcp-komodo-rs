@@ -18,7 +18,7 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use http_body::{Frame, SizeHint};
 use komodo_mcp::files::{CredentialFiles, FileValue};
-use rmcp::{ErrorData, model::Meta};
+use rmcp::{ErrorData, model::MetaObject};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -196,7 +196,7 @@ fn descriptor(base: &Url, id: &str, direction: Direction) -> Result<(Grant, Valu
     Ok((grant, descriptor))
 }
 
-pub(crate) fn supports_http(meta: &Meta, direction: &str) -> bool {
+pub(crate) fn supports_http(meta: &MetaObject, direction: &str) -> bool {
     let files = &meta
         .get("io.modelcontextprotocol/clientCapabilities")
         .and_then(|v| v.get("files"));
@@ -569,7 +569,7 @@ mod tests {
     #[test]
     fn native_http_capability_matches_the_returned_transport() {
         let meta = |transports| {
-            Meta(
+            MetaObject(
                 serde_json::from_value(json!({
                     "io.modelcontextprotocol/clientCapabilities":{"files":{
                         "upload":true,"download":true,"transports":transports

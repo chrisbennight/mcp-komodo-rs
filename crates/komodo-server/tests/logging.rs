@@ -3,8 +3,13 @@ use std::{net::TcpListener, process::Stdio, time::Duration};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+use reqwest::header::HeaderMap;
 use serde_json::{Value, json};
-use tokio::{io::AsyncReadExt, process::Command, task::JoinHandle};
+use tokio::{
+    io::AsyncReadExt,
+    process::{Child, Command},
+    task::JoinHandle,
+};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{body_partial_json, method, path},
@@ -89,21 +94,24 @@ async fn fake_upstream() -> (MockServer, String) {
         .respond_with(ResponseTemplate::new(500).set_body_string(UPSTREAM_ERROR))
         .mount(&upstream)
         .await;
+    (upstream, identity("test-key", &json!({})))
+}
+
+/// Sign a valid gateway identity, replacing any claims given in `changes`.
+fn identity(key_id: &str, changes: &Value) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
+    let mut claims = json!({"sub":"synthetic-user", "iss":"https://gateway.test", "aud":"komodo",
+        "iat":now, "exp":now+240, "groups":[], "act":{"sub":"gateway.test"}});
+    for (name, value) in changes.as_object().unwrap() {
+        claims[name] = value.clone();
+    }
     let mut header = Header::new(Algorithm::EdDSA);
-    header.kid = Some("test-key".into());
-    let key = signing.to_pkcs8_der().unwrap();
-    let identity = encode(
-        &header,
-        &json!({"sub":"synthetic-user", "iss":"https://gateway.test", "aud":"komodo",
-            "iat":now, "exp":now+240, "groups":[], "act":{"sub":"gateway.test"}}),
-        &EncodingKey::from_ed_der(key.as_bytes()),
-    )
-    .unwrap();
-    (upstream, identity)
+    header.kid = Some(key_id.into());
+    let key = SigningKey::from_bytes(&[7; 32]).to_pkcs8_der().unwrap();
+    encode(&header, &claims, &EncodingKey::from_ed_der(key.as_bytes())).unwrap()
 }
 
 async fn request(
@@ -146,7 +154,7 @@ async fn exercise_tools(client: &reqwest::Client, url: &str, identity: &str) {
         identity,
         "tools/call",
         json!({
-            "name":"stacks.environment.read", "arguments":{"selector":RESOURCE}
+            "name":"stacks_environment_read", "arguments":{"selector":RESOURCE}
         }),
     )
     .await;
@@ -157,7 +165,7 @@ async fn exercise_tools(client: &reqwest::Client, url: &str, identity: &str) {
         identity,
         "tools/call",
         json!({
-            "name":"stacks.environment.write", "arguments":{"selector":RESOURCE,"environment":WRITE}
+            "name":"stacks_environment_write", "arguments":{"selector":RESOURCE,"environment":WRITE}
         }),
     )
     .await;
@@ -168,7 +176,7 @@ async fn exercise_tools(client: &reqwest::Client, url: &str, identity: &str) {
         identity,
         "tools/call",
         json!({
-            "name":"system.status", "arguments":{}
+            "name":"system_status", "arguments":{}
         }),
     )
     .await;
@@ -217,7 +225,7 @@ async fn exercise_files(client: &reqwest::Client, url: &str, identity: &str) -> 
         identity,
         "tools/call",
         json!({
-            "name":"stacks.webhook.secret.write","arguments":{"selector":RESOURCE,
+            "name":"stacks_webhook_secret_write","arguments":{"selector":RESOURCE,
                 "secret":{"source":"custom","file":upload["result"]["file"]}}
         }),
     )
@@ -230,7 +238,7 @@ async fn exercise_files(client: &reqwest::Client, url: &str, identity: &str) -> 
         identity,
         "tools/call",
         json!({
-            "name":"stacks.webhook.secret.read","arguments":{"selector":RESOURCE}
+            "name":"stacks_webhook_secret_read","arguments":{"selector":RESOURCE}
         }),
     )
     .await;
@@ -272,7 +280,7 @@ async fn exercise_history_files(
         identity,
         "tools/call",
         json!({
-        "name":"operations.status", "arguments":{"operation_id":"history-document"}
+        "name":"operations_status", "arguments":{"operation_id":"history-document"}
         }),
     )
     .await;
@@ -364,7 +372,7 @@ async fn exercise_credential_failure(
         identity,
         "tools/call",
         json!({
-            "name":"stacks.webhook.secret.write", "arguments":{"selector":RESOURCE,
+            "name":"stacks_webhook_secret_write", "arguments":{"selector":RESOURCE,
                 "secret":{"source":"custom","file":failed_upload["result"]["file"]}}
         }),
     )
@@ -378,7 +386,7 @@ async fn exercise_credential_failure(
     let detail = &failure["result"]["structuredContent"]["data"];
     assert_eq!(detail["outcome"], "unknown");
     assert_eq!(detail["retrySafe"], false);
-    assert_eq!(detail["reconcileWith"], "stacks.webhook.secret.read");
+    assert_eq!(detail["reconcileWith"], "stacks_webhook_secret_read");
     assert_eq!(detail["upstream"]["httpStatus"], 503);
     assert_eq!(
         detail["upstream"]["diagnostic"]["trace"][0],
@@ -468,6 +476,58 @@ fn assert_diagnostics(bytes: &[u8], filter: &str, identity: &str) {
     }
 }
 
+fn server_command(upstream: &MockServer, port: u16, filter: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_komodo-mcp-rs"));
+    command
+        .env_clear()
+        .env("KOMODO_MCP_HOST", "127.0.0.1")
+        .env("KOMODO_MCP_PORT", port.to_string())
+        .env("KOMODO_MCP_UPSTREAM_URL", upstream.uri())
+        .env("KOMODO_MCP_READ_API_KEY", "synthetic-read-key")
+        .env("KOMODO_MCP_READ_API_SECRET", "synthetic-read-secret")
+        .env("KOMODO_MCP_ADMIN_API_KEY", "synthetic-admin-key")
+        .env("KOMODO_MCP_ADMIN_API_SECRET", "synthetic-admin-secret")
+        .env("KOMODO_MCP_GATEWAY_BEARER_CURRENT", BEARER)
+        .env(
+            "KOMODO_MCP_IDENTITY_JWKS_URL",
+            format!("{}/jwks", upstream.uri()),
+        )
+        .env("KOMODO_MCP_IDENTITY_ISSUER", "https://gateway.test")
+        .env("KOMODO_MCP_IDENTITY_ACTOR", "gateway.test")
+        .env("KOMODO_MCP_ALLOWED_HOSTS", format!("127.0.0.1:{port}"))
+        .env("KOMODO_MCP_LOG_LEVEL", filter)
+        .env("RUST_LOG", "trace")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    command
+}
+
+async fn start_server(upstream: &MockServer, filter: &str) -> (Child, u16) {
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = reservation.local_addr().unwrap().port();
+    drop(reservation);
+    let mut child = server_command(upstream, port, filter).spawn().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "binary exited during startup"
+            );
+            if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("HTTP listener ready");
+    (child, port)
+}
+
 #[tokio::test]
 async fn actual_http_binary_preserves_tool_content_and_excludes_it_from_every_log_setting() {
     let (upstream, identity) = fake_upstream().await;
@@ -495,52 +555,9 @@ async fn actual_http_binary_preserves_tool_content_and_excludes_it_from_every_lo
             .up_to_n_times(1)
             .mount(&upstream)
             .await;
-        let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = reservation.local_addr().unwrap().port();
-        drop(reservation);
-        let mut child = Command::new(env!("CARGO_BIN_EXE_komodo-mcp-rs"))
-            .env_clear()
-            .env("KOMODO_MCP_HOST", "127.0.0.1")
-            .env("KOMODO_MCP_PORT", port.to_string())
-            .env("KOMODO_MCP_UPSTREAM_URL", upstream.uri())
-            .env("KOMODO_MCP_READ_API_KEY", "synthetic-read-key")
-            .env("KOMODO_MCP_READ_API_SECRET", "synthetic-read-secret")
-            .env("KOMODO_MCP_ADMIN_API_KEY", "synthetic-admin-key")
-            .env("KOMODO_MCP_ADMIN_API_SECRET", "synthetic-admin-secret")
-            .env("KOMODO_MCP_GATEWAY_BEARER_CURRENT", BEARER)
-            .env(
-                "KOMODO_MCP_IDENTITY_JWKS_URL",
-                format!("{}/jwks", upstream.uri()),
-            )
-            .env("KOMODO_MCP_IDENTITY_ISSUER", "https://gateway.test")
-            .env("KOMODO_MCP_IDENTITY_ACTOR", "gateway.test")
-            .env("KOMODO_MCP_ALLOWED_HOSTS", format!("127.0.0.1:{port}"))
-            .env("KOMODO_MCP_LOG_LEVEL", filter)
-            .env("RUST_LOG", "trace")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+        let (mut child, port) = start_server(&upstream, filter).await;
         let stdout = capture(child.stdout.take().unwrap());
         let stderr = capture(child.stderr.take().unwrap());
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                assert!(
-                    child.try_wait().unwrap().is_none(),
-                    "binary exited during startup"
-                );
-                if tokio::net::TcpStream::connect(("127.0.0.1", port))
-                    .await
-                    .is_ok()
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("HTTP listener ready");
         exercise_tools(
             &client,
             &format!("http://127.0.0.1:{port}/mcp?audit={URI_MARKER}"),
@@ -564,4 +581,100 @@ async fn actual_http_binary_preserves_tool_content_and_excludes_it_from_every_lo
         }
         assert_diagnostics(&diagnostics, filter, &identity);
     }
+}
+
+#[tokio::test]
+async fn each_rejected_login_logs_one_fixed_reason_and_keeps_its_response() {
+    let (upstream, valid) = fake_upstream().await;
+    let (mut child, port) = start_server(&upstream, "info").await;
+    let stderr = capture(child.stderr.take().unwrap());
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let identity_header = "x-mcp-identity";
+    let expired = identity("test-key", &json!({"iat":1, "exp":2}));
+    let issuer = identity("test-key", &json!({"iss":"https://synthetic.test"}));
+    let audience = identity("test-key", &json!({"aud":"synthetic-audience"}));
+    let actor = identity("test-key", &json!({"act":{"sub":"synthetic-actor"}}));
+    let unknown_key = identity("synthetic-key", &json!({}));
+    let mut expected = vec![json!({"message":"Komodo MCP listening"})];
+    // An empty value sends the request without that header.
+    for (name, value, reason) in [
+        ("host", "synthetic-host", "host is not allowed"),
+        ("origin", "https://synthetic.test", "origin is not allowed"),
+        ("authorization", "", "gateway bearer is missing or wrong"),
+        (identity_header, "", "identity token is missing"),
+        (identity_header, &expired, "identity token has expired"),
+        (
+            identity_header,
+            &issuer,
+            "identity token has the wrong issuer",
+        ),
+        (
+            identity_header,
+            &audience,
+            "identity token has the wrong audience",
+        ),
+        (
+            identity_header,
+            &actor,
+            "identity token has the wrong actor",
+        ),
+        (
+            identity_header,
+            &unknown_key,
+            "identity signing key is unavailable",
+        ),
+        (
+            identity_header,
+            "synthetic-token",
+            "identity token is invalid",
+        ),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {BEARER}").parse().unwrap());
+        headers.insert(identity_header, valid.parse().unwrap());
+        if value.is_empty() {
+            headers.remove(name);
+        } else {
+            headers.insert(name, value.parse().unwrap());
+        }
+        let response = client
+            .post(format!("http://127.0.0.1:{port}/mcp"))
+            .headers(headers)
+            .send()
+            .await
+            .unwrap();
+        let (status, error) = if name == "origin" {
+            (403, "gateway origin is not allowed")
+        } else {
+            (401, "gateway authentication required")
+        };
+        assert_eq!(response.status(), status, "{reason}");
+        assert_eq!(
+            response.json::<Value>().await.unwrap(),
+            json!({"error":error})
+        );
+        expected.push(json!({"message":format!("gateway login rejected: {reason}")}));
+    }
+    child.kill().await.unwrap();
+    let output = String::from_utf8(stderr.await.unwrap()).unwrap();
+    let events: Vec<Value> = output
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].take())
+        .collect();
+    assert_eq!(events, expected);
+    // Every value sent above is marked "synthetic" or is a token, which starts with "eyJ".
+    assert!(!output.contains("synthetic") && !output.contains("eyJ"));
+}
+
+#[tokio::test]
+async fn invalid_log_setting_is_named_without_its_value() {
+    let (upstream, _) = fake_upstream().await;
+    let output = server_command(&upstream, 1, "info,synthetic-target=synthetic-level")
+        .output()
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("KOMODO_MCP_LOG_LEVEL"), "{stderr}");
+    assert!(!stderr.contains("synthetic"));
 }

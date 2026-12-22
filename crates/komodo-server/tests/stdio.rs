@@ -100,13 +100,14 @@ async fn stdio_reads_with_log_filter(filter: &str, profile: &str) {
     );
     input.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n").await.unwrap();
     let catalog = reply(&mut output).await;
+    assert!(catalog["result"].get("resultType").is_none(), "{catalog}");
     let tools = catalog["result"]["tools"].as_array().expect("tools");
-    assert!(tools.iter().any(|tool| tool["name"] == "system.status"));
+    assert!(tools.iter().any(|tool| tool["name"] == "system_status"));
     for name in [
-        "stacks.config.read",
-        "stacks.compose.read",
-        "stacks.environment.read",
-        "stacks.logs.tail",
+        "stacks_config_read",
+        "stacks_compose_read",
+        "stacks_environment_read",
+        "stacks_logs_tail",
     ] {
         assert!(tools.iter().any(|tool| tool["name"] == name));
     }
@@ -114,9 +115,9 @@ async fn stdio_reads_with_log_filter(filter: &str, profile: &str) {
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
     }
     for (id, name) in [
-        (3, "system.status"),
-        (4, "stacks.stop"),
-        (5, "stacks.environment.read"),
+        (3, "system_status"),
+        (4, "stacks_stop"),
+        (5, "stacks_environment_read"),
     ] {
         let args = if id == 5 {
             json!({"selector":"stack"})
@@ -130,6 +131,7 @@ async fn stdio_reads_with_log_filter(filter: &str, profile: &str) {
             .await
             .unwrap();
         let response = reply(&mut output).await;
+        assert!(response["result"].get("resultType").is_none(), "{response}");
         if id == 3 {
             assert_eq!(response["result"]["structuredContent"]["reachable"], true);
             assert_eq!(response["result"]["structuredContent"]["version"], "2.1.2");
@@ -158,6 +160,81 @@ async fn stdio_reads_with_log_filter(filter: &str, profile: &str) {
         .await
         .unwrap();
     assert!(diagnostics.is_empty());
+}
+
+#[tokio::test]
+async fn mcp_2026_07_28_requests_are_served_without_initialize() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/read"))
+        .and(body_partial_json(json!({"type":"GetVersion"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"version":"2.1.2"})))
+        .expect(2)
+        .mount(&upstream)
+        .await;
+    let meta = |version: &str| {
+        json!({
+            "io.modelcontextprotocol/protocolVersion":version,
+            "io.modelcontextprotocol/clientCapabilities":{}
+        })
+    };
+    let list = json!({"method":"tools/list","params":{"_meta":meta("2026-07-28")}});
+    let call = json!({"method":"tools/call","params":{
+        "name":"system_status","arguments":{},"_meta":meta("2026-07-28")}});
+    let unknown = json!({"method":"tools/list","params":{"_meta":meta("2099-01-01")}});
+    // Each order runs in a fresh process: one starts with a supported request,
+    // the other with an unknown version that is refused before the session
+    // continues.
+    for requests in [
+        [(1, list.clone()), (2, call.clone()), (3, unknown.clone())],
+        [(3, unknown), (1, list), (2, call)],
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_komodo-mcp-rs"))
+            .arg("--stdio")
+            .env_clear()
+            .env("KOMODO_MCP_READ_API_KEY", "synthetic-read-key")
+            .env("KOMODO_MCP_READ_API_SECRET", "synthetic-read-secret")
+            .env("KOMODO_MCP_UPSTREAM_URL", upstream.uri())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        for (id, mut request) in requests {
+            request["jsonrpc"] = json!("2.0");
+            request["id"] = json!(id);
+            input
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+            let response = reply(&mut output).await;
+            assert_eq!(response["id"], id, "{response}");
+            match id {
+                1 => {
+                    assert_eq!(response["result"]["resultType"], "complete", "{response}");
+                    let tools = response["result"]["tools"].as_array().expect("tools");
+                    assert!(tools.iter().any(|tool| tool["name"] == "system_status"));
+                }
+                2 => {
+                    assert_eq!(response["result"]["resultType"], "complete", "{response}");
+                    assert_eq!(
+                        response["result"]["structuredContent"],
+                        json!({"version":"2.1.2","reachable":true})
+                    );
+                }
+                _ => assert_eq!(response["error"]["code"], -32022, "{response}"),
+            }
+        }
+        drop(input);
+        let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(status.success());
+    }
 }
 
 #[tokio::test]

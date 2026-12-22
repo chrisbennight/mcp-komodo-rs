@@ -1,5 +1,16 @@
 //! Bounded, typed access to the Komodo Core API.
 
+/// Stop signals accepted by Core's `DestroyContainer` request.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum TerminationSignal {
+    SigHup,
+    SigInt,
+    SigQuit,
+    SigTerm,
+}
+
+pub mod docker;
 pub mod errors;
 pub mod inventory;
 pub mod networks;
@@ -87,10 +98,10 @@ pub enum ApiError {
     Forbidden,
     #[error("the requested Komodo resource was not found")]
     NotFound,
-    #[error("Komodo is temporarily unavailable")]
-    Unavailable,
-    #[error("Komodo returned an incompatible response")]
-    IncompatibleResponse,
+    #[error("the Komodo request failed: {0}")]
+    Unavailable(String),
+    #[error("Komodo returned an incompatible response to {0}")]
+    IncompatibleResponse(String),
     #[error("Komodo response exceeded the configured bound")]
     ResponseTooLarge,
     #[error("inventory pagination requires Komodo Core 2.3 or later; use page zero on older Core")]
@@ -107,7 +118,7 @@ impl ApiError {
     pub fn mutation_outcome_unknown(&self) -> bool {
         matches!(
             self,
-            Self::Unavailable | Self::IncompatibleResponse | Self::ResponseTooLarge
+            Self::Unavailable(_) | Self::IncompatibleResponse(_) | Self::ResponseTooLarge
         ) || matches!(self, Self::Upstream(failure) if !matches!(failure.status, 401 | 403 | 404))
     }
 
@@ -279,6 +290,11 @@ pub struct StackService {
     pub service: String,
     #[serde(default)]
     pub image: String,
+    /// Image named in the stack's latest Compose source; null when it equals
+    /// `image` or Core does not report it. Core compares the text only, and
+    /// `image` can be a local image ID, so a value here does not mean an update
+    /// exists. Use `update_available` for that.
+    pub latest_image: Option<String>,
     #[serde(default)]
     pub update_available: bool,
 }
@@ -568,9 +584,12 @@ pub struct StackComposeInfo {
     pub remote_contents: Option<Vec<ComposeFile>>,
 }
 
-/// Full stack detail from `GetStack`, bounded to config and Compose content.
+/// Stack detail from `GetStack`: description, access, config, and Compose content.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct StackDetail {
+    pub description: Option<String>,
+    pub base_permission: Option<stacks::BasePermission>,
+    pub updated_at: Option<i64>,
     #[serde(default)]
     pub config: StackConfigDetail,
     #[serde(default)]
@@ -604,11 +623,19 @@ struct UpdateLogsResponse {
 }
 
 /// Allowlisted Komodo execution intents.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     DeployStack,
     RestartStack,
     StopStack,
+    StartStack {
+        services: Vec<String>,
+    },
+    DestroyStack {
+        services: Vec<String>,
+        remove_orphans: bool,
+        stop_time: Option<i32>,
+    },
     DeployDeployment,
     RestartDeployment,
     RunBuild,
@@ -617,11 +644,13 @@ pub enum Action {
 }
 
 impl Action {
-    fn variant(self) -> &'static str {
+    fn variant(&self) -> &'static str {
         match self {
             Self::DeployStack => "DeployStack",
             Self::RestartStack => "RestartStack",
             Self::StopStack => "StopStack",
+            Self::StartStack { .. } => "StartStack",
+            Self::DestroyStack { .. } => "DestroyStack",
             Self::DeployDeployment => "Deploy",
             Self::RestartDeployment => "RestartDeployment",
             Self::RunBuild => "RunBuild",
@@ -630,9 +659,13 @@ impl Action {
         }
     }
 
-    fn parameter(self) -> &'static str {
+    fn parameter(&self) -> &'static str {
         match self {
-            Self::DeployStack | Self::RestartStack | Self::StopStack => "stack",
+            Self::DeployStack
+            | Self::RestartStack
+            | Self::StopStack
+            | Self::StartStack { .. }
+            | Self::DestroyStack { .. } => "stack",
             Self::DeployDeployment | Self::RestartDeployment => "deployment",
             Self::RunBuild | Self::CancelBuild => "build",
             Self::PullRepo => "repo",
@@ -647,6 +680,14 @@ pub type ApiFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, ApiError>> + S
 pub trait KomodoApi: Send + Sync {
     fn version(&self) -> ApiFuture<'_, String>;
     fn servers(&self) -> ApiFuture<'_, Vec<ResourceListItem<ServerInfo>>>;
+    fn containers<'a>(&'a self, server: &'a str) -> ApiFuture<'a, Vec<docker::ContainerListItem>>;
+    fn container<'a>(
+        &'a self,
+        server: &'a str,
+        container: &'a str,
+    ) -> ApiFuture<'a, docker::Container>;
+    fn volumes<'a>(&'a self, server: &'a str) -> ApiFuture<'a, Vec<docker::VolumeListItem>>;
+    fn volume<'a>(&'a self, server: &'a str, volume: &'a str) -> ApiFuture<'a, docker::Volume>;
     fn networks<'a>(&'a self, server: &'a str) -> ApiFuture<'a, Vec<networks::NetworkListItem>>;
     fn network<'a>(&'a self, server: &'a str, network: &'a str)
     -> ApiFuture<'a, networks::Network>;
@@ -721,6 +762,13 @@ pub trait KomodoApi: Send + Sync {
         file_path: &'a str,
         contents: &'a str,
     ) -> ApiFuture<'a, MutationReceipt>;
+    fn destroy_container<'a>(
+        &'a self,
+        server: &'a str,
+        container: &'a str,
+        signal: Option<TerminationSignal>,
+        time: Option<u32>,
+    ) -> ApiFuture<'a, MutationReceipt>;
     fn execute<'a>(&'a self, action: Action, selector: &'a str) -> ApiFuture<'a, MutationReceipt>;
 }
 
@@ -788,8 +836,10 @@ impl Client {
         if let Some(version) = cached.as_ref().filter(|v| v.expires_at > Instant::now()) {
             return Ok(version.at_least_2_3);
         }
-        let at_least_2_3 = networks::uses_current_names(&self.version().await?)
-            .ok_or(ApiError::IncompatibleResponse)?;
+        let at_least_2_3 =
+            networks::uses_current_names(&self.version().await?).ok_or_else(|| {
+                ApiError::IncompatibleResponse("GetVersion: unrecognized version number".into())
+            })?;
         *cached = Some(CachedCoreVersion {
             at_least_2_3,
             expires_at: Instant::now() + CORE_VERSION_CACHE_TTL,
@@ -807,7 +857,7 @@ impl Client {
         match self.post_once(family, variant, &params).await {
             Err(error)
                 if retry_read
-                    && (matches!(&error, ApiError::Unavailable)
+                    && (matches!(&error, ApiError::Unavailable(_))
                         || matches!(&error, ApiError::Upstream(failure) if matches!(failure.status, 500..=599))) =>
             {
                 self.post_once(family, variant, &params).await
@@ -834,7 +884,7 @@ impl Client {
             .json(&json!({ "type": variant, "params": params }))
             .send()
             .await
-            .map_err(|_| ApiError::Unavailable)?;
+            .map_err(errors::unavailable)?;
 
         let status = response.status();
         let mut bytes = Vec::new();
@@ -851,7 +901,7 @@ impl Client {
                         ),
                     )));
                 }
-                Err(_) => return Err(ApiError::Unavailable),
+                Err(error) => return Err(errors::unavailable(error)),
             };
             if bytes.len().saturating_add(chunk.len()) > MAXIMUM_RESPONSE_BYTES {
                 if !status.is_success() {
@@ -889,7 +939,14 @@ impl Client {
                 ),
             )));
         }
-        serde_json::from_slice(&bytes).map_err(|_| ApiError::IncompatibleResponse)
+        let mut body = serde_json::Deserializer::from_slice(&bytes);
+        errors::decode(&mut body)
+            .and_then(|value| {
+                body.end()
+                    .map(|()| value)
+                    .map_err(|error| error.to_string())
+            })
+            .map_err(|reason| ApiError::IncompatibleResponse(format!("{variant}: {reason}")))
     }
 }
 
@@ -910,6 +967,64 @@ impl KomodoApi for Client {
         Box::pin(async move { self.read("ListServers").await })
     }
 
+    fn containers<'a>(&'a self, server: &'a str) -> ApiFuture<'a, Vec<docker::ContainerListItem>> {
+        Box::pin(async move {
+            let variant = if self.core_2_3_or_later().await? {
+                "ListContainers"
+            } else {
+                "ListDockerContainers"
+            };
+            self.post("read", variant, json!({"server":server}), true)
+                .await
+        })
+    }
+    fn container<'a>(
+        &'a self,
+        server: &'a str,
+        container: &'a str,
+    ) -> ApiFuture<'a, docker::Container> {
+        Box::pin(async move {
+            let variant = if self.core_2_3_or_later().await? {
+                "InspectContainer"
+            } else {
+                "InspectDockerContainer"
+            };
+            self.post(
+                "read",
+                variant,
+                json!({"server":server,"container":container}),
+                true,
+            )
+            .await
+        })
+    }
+    fn volumes<'a>(&'a self, server: &'a str) -> ApiFuture<'a, Vec<docker::VolumeListItem>> {
+        Box::pin(async move {
+            let variant = if self.core_2_3_or_later().await? {
+                "ListVolumes"
+            } else {
+                "ListDockerVolumes"
+            };
+            self.post("read", variant, json!({"server":server}), true)
+                .await
+        })
+    }
+    fn volume<'a>(&'a self, server: &'a str, volume: &'a str) -> ApiFuture<'a, docker::Volume> {
+        Box::pin(async move {
+            let variant = if self.core_2_3_or_later().await? {
+                "InspectVolume"
+            } else {
+                "InspectDockerVolume"
+            };
+            self.post(
+                "read",
+                variant,
+                json!({"server":server,"volume":volume}),
+                true,
+            )
+            .await
+        })
+    }
     fn networks<'a>(&'a self, server: &'a str) -> ApiFuture<'a, Vec<networks::NetworkListItem>> {
         Box::pin(async move {
             let variant = if self.core_2_3_or_later().await? {
@@ -1103,6 +1218,24 @@ impl KomodoApi for Client {
         })
     }
 
+    fn destroy_container<'a>(
+        &'a self,
+        server: &'a str,
+        container: &'a str,
+        signal: Option<TerminationSignal>,
+        time: Option<u32>,
+    ) -> ApiFuture<'a, MutationReceipt> {
+        Box::pin(async move {
+            self.post(
+                "execute",
+                "DestroyContainer",
+                json!({"server":server, "container":container, "signal":signal, "time":time}),
+                false,
+            )
+            .await
+        })
+    }
+
     fn execute<'a>(&'a self, action: Action, selector: &'a str) -> ApiFuture<'a, MutationReceipt> {
         Box::pin(async move {
             let mut params = serde_json::Map::new();
@@ -1110,7 +1243,18 @@ impl KomodoApi for Client {
                 action.parameter().to_owned(),
                 Value::String(selector.to_owned()),
             );
-            if matches!(action, Action::DeployStack | Action::StopStack) {
+            if let Action::StartStack { services } = &action {
+                params.insert("services".to_owned(), json!(services));
+            } else if let Action::DestroyStack {
+                services,
+                remove_orphans,
+                stop_time,
+            } = &action
+            {
+                params.insert("services".to_owned(), json!(services));
+                params.insert("remove_orphans".to_owned(), json!(remove_orphans));
+                params.insert("stop_time".to_owned(), json!(stop_time));
+            } else if matches!(action, Action::DeployStack | Action::StopStack) {
                 params.insert("services".to_owned(), Value::Array(Vec::new()));
                 params.insert("stop_time".to_owned(), Value::Null);
             } else if action == Action::DeployDeployment {
@@ -1366,6 +1510,105 @@ mod tests {
             .expect("mutation receipt");
         assert_eq!(receipt.operation_id, "operation-1");
         assert!(!format!("{receipt:?}").contains("SENTINEL"));
+    }
+
+    #[tokio::test]
+    async fn container_destroy_uses_exact_wire_values_and_never_retries_timeout() {
+        let server = MockServer::start().await;
+        let id = "e".repeat(64);
+        Mock::given(method("POST")).and(path("/execute")).and(body_json(json!({
+            "type":"DestroyContainer", "params":{"server":"source","container":id,"signal":"SIGTERM","time":20}
+        }))).respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "_id":"remove-op","operation":"DestroyContainer","status":"InProgress","success":false,"start_ts":1
+        }))).expect(1).mount(&server).await;
+        let receipt = client(&server)
+            .destroy_container(
+                "source",
+                &id,
+                Some(super::TerminationSignal::SigTerm),
+                Some(20),
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipt.operation_id, "remove-op");
+        Mock::given(method("POST")).and(path("/execute")).and(body_json(json!({
+            "type":"DestroyContainer", "params":{"server":"source","container":id,"signal":null,"time":null}
+        }))).respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5))).expect(1).mount(&server).await;
+        let error = client(&server)
+            .destroy_container("source", &id, None, None)
+            .await
+            .unwrap_err();
+        assert!(error.mutation_outcome_unknown());
+        assert!(matches!(error, ApiError::Unavailable(cause) if cause.contains("timed out")));
+    }
+
+    #[tokio::test]
+    async fn stack_lifecycle_does_not_retry_timed_out_submissions() {
+        for action in [
+            Action::StartStack { services: vec![] },
+            Action::DestroyStack {
+                services: vec![],
+                remove_orphans: false,
+                stop_time: None,
+            },
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/execute"))
+                .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(4)))
+                .expect(1)
+                .mount(&server)
+                .await;
+            assert!(matches!(
+                client(&server).execute(action, "stack-1").await,
+                Err(ApiError::Unavailable(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn stack_lifecycle_submits_typed_options_once_and_preserves_pending_status() {
+        for (action, kind, params) in [
+            (
+                Action::StartStack {
+                    services: vec!["web".into()],
+                },
+                "StartStack",
+                json!({"stack":"stack-1","services":["web"]}),
+            ),
+            (
+                Action::DestroyStack {
+                    services: vec![],
+                    remove_orphans: false,
+                    stop_time: None,
+                },
+                "DestroyStack",
+                json!({"stack":"stack-1","services":[],"remove_orphans":false,"stop_time":null}),
+            ),
+            (
+                Action::DestroyStack {
+                    services: vec!["web".into()],
+                    remove_orphans: true,
+                    stop_time: Some(30),
+                },
+                "DestroyStack",
+                json!({"stack":"stack-1","services":["web"],"remove_orphans":true,"stop_time":30}),
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/execute"))
+                .and(body_json(json!({"type":kind,"params":params})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    json!({"_id":"pending","start_ts":42,"operation":kind,"status":"Queued","success":false}),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let receipt = client(&server).execute(action, "stack-1").await.unwrap();
+            assert_eq!(receipt.operation_id, "pending");
+            assert_eq!(receipt.status, "Queued");
+        }
     }
 
     #[tokio::test]
@@ -1973,19 +2216,31 @@ mod tests {
             assert!(failure.take_credential_document().is_none());
         }
 
-        let invalid_json = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200).set_body_string("not-json"))
-            .expect(1)
-            .mount(&invalid_json)
-            .await;
-        assert_eq!(
-            client(&invalid_json)
-                .version()
-                .await
-                .expect_err("invalid JSON"),
-            ApiError::IncompatibleResponse
-        );
+        for (body, reason) in [
+            ("SENTINEL", "expected value at line 1 column 1 (path `.`)"),
+            ("[] SENTINEL", "trailing characters at line 1 column 4"),
+            (
+                r#"[{"id":"","type":"","name":"","info":{"version":null}}]"#,
+                "missing field `state` at line 1 column 53 (path `[0].info`)",
+            ),
+            (
+                r#"[{"id":"","type":"","name":"","info":{"last_built_at":"SENTINEL"}}]"#,
+                "wrong type or value at line 1 column 64 (path `[0].info.last_built_at`)",
+            ),
+        ] {
+            let unreadable = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .expect(1)
+                .mount(&unreadable)
+                .await;
+            let error = client(&unreadable).builds().await.unwrap_err();
+            assert!(error.mutation_outcome_unknown());
+            assert_eq!(
+                error.to_string(),
+                format!("Komodo returned an incompatible response to ListBuilds: {reason}")
+            );
+        }
 
         let oversized = MockServer::start().await;
         Mock::given(method("POST"))
@@ -2071,6 +2326,58 @@ mod tests {
                 Some("response body interrupted")
             );
             server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_failures_name_their_cause_and_only_reads_retry() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        // One interrupted write, then an interrupted read and its single retry.
+        let server = tokio::spawn(async move {
+            for request in ["RestartStack", "GetVersion", "GetVersion"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut received = Vec::new();
+                while !String::from_utf8_lossy(&received).contains(request) {
+                    assert!(stream.read_buf(&mut received).await.unwrap() > 0);
+                }
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nSENTINEL")
+                    .await
+                    .unwrap();
+            }
+        });
+        let connect = |host: &str| {
+            Client::new(
+                Url::parse(&format!("http://{host}/")).unwrap(),
+                Credentials::new("read-key".into(), "read-secret".into()).unwrap(),
+                Duration::from_secs(2),
+            )
+            .unwrap()
+        };
+        let client = connect(&address.to_string());
+        let write = client.execute(Action::RestartStack, "stack-1").await;
+        let read = client.version().await;
+        let finished = tokio::time::timeout(Duration::from_secs(5), server).await;
+        finished.expect("every expected request").unwrap();
+        let refused = client.version().await;
+        // A label over 63 bytes fails in the local resolver without a DNS query.
+        let host = "a".repeat(64);
+        let lookup = connect(&host).version().await;
+        for (error, cause) in [
+            (write.unwrap_err(), "end of file before message length"),
+            (read.unwrap_err(), "end of file before message length"),
+            (refused.unwrap_err(), "Connection refused"),
+            (lookup.unwrap_err(), "dns error"),
+        ] {
+            assert!(matches!(error, ApiError::Unavailable(_)));
+            assert!(error.mutation_outcome_unknown());
+            let text = error.to_string();
+            assert!(text.contains(cause), "{text}");
+            for absent in ["read-key", "read-secret", "SENTINEL", "http://", &host] {
+                assert!(!text.contains(absent), "{text}");
+            }
         }
     }
 

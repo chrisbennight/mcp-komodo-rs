@@ -77,7 +77,7 @@ impl Fixture {
     async fn active_request(&self) -> TcpStream {
         let mut socket = TcpStream::connect(("127.0.0.1", self.port)).await.unwrap();
         let body = json!({"jsonrpc":"2.0", "id":1,"method":"tools/call",
-            "params":{"name":"stacks.stop", "arguments":{"selector":"stack-1"}}})
+            "params":{"name":"stacks_stop", "arguments":{"selector":"stack-1"}}})
         .to_string();
         let request = format!(
             "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nAuthorization: Bearer {BEARER}\r\nX-Mcp-Identity: {}\r\nMcp-Protocol-Version: 2025-11-25\r\nContent-Length: {}\r\n\r\n{body}",

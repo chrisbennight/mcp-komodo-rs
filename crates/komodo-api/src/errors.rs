@@ -5,7 +5,45 @@ use std::fmt;
 use aho_corasick::{AhoCorasick, MatchKind};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::ReportedError;
+use crate::{ApiError, ReportedError};
+
+/// The top-level message is generic; the reason is in the sources, which omit the URL.
+pub(crate) fn unavailable(error: reqwest::Error) -> ApiError {
+    let error = error.without_url();
+    let chain = std::iter::successors(Some(&error as &dyn std::error::Error), |e| e.source());
+    let causes: Vec<_> = chain.map(ToString::to_string).collect();
+    ApiError::Unavailable(causes.join(": "))
+}
+
+/// Decode a value, or describe which field stopped it without repeating the value.
+///
+/// # Errors
+///
+/// Returns the reason, the path of the field, and the position when the input has one.
+pub fn decode<'de, T, D>(input: D) -> Result<T, String>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de, Error = serde_json::Error>,
+{
+    serde_path_to_error::deserialize(input).map_err(|error| {
+        let (path, inner) = (error.path(), error.inner());
+        let text = inner.to_string();
+        // Syntax errors and these two data errors contain no value; serde quotes
+        // the rejected value in the others.
+        let reason = if !inner.is_data()
+            || text.starts_with("missing field ")
+            || text.starts_with("unknown field ")
+        {
+            text
+        } else if inner.line() == 0 {
+            "wrong type or value".into()
+        } else {
+            let (line, column) = (inner.line(), inner.column());
+            format!("wrong type or value at line {line} column {column}")
+        };
+        format!("{reason} (path `{path}`)")
+    })
+}
 
 /// Text segments remain separate across an explicitly removed credential.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]

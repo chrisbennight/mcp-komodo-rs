@@ -14,35 +14,40 @@ For smaller catalogs, on-demand schemas, and compatible result presentation, see
 
 Read-only tools:
 
-- `system.status`;
-- `servers.search` and `servers.status`;
-- `servers.networks.search` and `servers.networks.read`;
-- `stacks.search`, `stacks.status`, and `stacks.diagnostics`;
-- `deployments.search` and `deployments.status`;
-- `builds.search` and `builds.status`;
-- `repos.search` and `repos.status`; and
-- `operations.search` and `operations.status`.
+- `system_status`;
+- `servers_search` and `servers_status`;
+- `servers_containers_search` and `servers_containers_inspect`
+- `servers_volumes_search` and `servers_volumes_read`
+- `servers_networks_search` and `servers_networks_read`;
+- `stacks_search`, `stacks_status`, and `stacks_diagnostics`;
+- `deployments_search` and `deployments_status`;
+- `builds_search` and `builds_status`;
+- `repos_search` and `repos_status`; and
+- `operations_search` and `operations_status`.
 
 Additional read-only tools for stack configuration and content:
 
-- `stacks.config.read` — complete ordinary configuration and a compatibility summary;
-- `stacks.compose.read` — Compose contents for a configured, latest, or deployed source;
-- `stacks.environment.read` and `stacks.commands.read`;
-- `stacks.webhook.secret.read`;
-- `stacks.logs.tail` and `operations.logs.read`; and
-- `stacks.webhook.status` — enabled, force-deploy, and secret-source metadata only.
+- `stacks_config_read` — complete ordinary configuration and a compatibility summary;
+- `stacks_compose_read` — Compose contents for a configured, latest, or deployed source,
+  plus the resolved deployed configuration when Core reports it, which can contain
+  environment values;
+- `stacks_environment_read` and `stacks_commands_read`;
+- `stacks_webhook_secret_read`;
+- `stacks_logs_tail` and `operations_logs_read`; and
+- `stacks_webhook_status` — enabled, force-deploy, and secret-source metadata only.
 
 Administrative tools:
 
-- `stacks.deploy`, `stacks.restart`, and `stacks.stop`;
-- `deployments.deploy` and `deployments.restart`;
-- `builds.run` and `builds.cancel`;
-- `repos.pull`; and
-- typed configuration/content writes: `stacks.config.patch`,
-  `stacks.compose.write`, `stacks.environment.write`, `stacks.commands.write`,
-  and `stacks.file.write`; and
-- typed webhook writes: `stacks.webhook.update` (enabled and force-deploy flags)
-  and `stacks.webhook.secret.write` (custom secret).
+- `servers_containers_destroy` for one container on an exact server
+- `stacks_deploy`, `stacks_start`, `stacks_restart`, `stacks_stop`, and `stacks_destroy`;
+- `deployments_deploy` and `deployments_restart`;
+- `builds_run` and `builds_cancel`;
+- `repos_pull`; and
+- typed configuration/content writes: `stacks_config_patch`,
+  `stacks_compose_write`, `stacks_environment_write`, `stacks_commands_write`,
+  and `stacks_file_write`; and
+- typed webhook writes: `stacks_webhook_update` (enabled and force-deploy flags)
+  and `stacks_webhook_secret_write` (custom secret).
 
 Search output is locally filtered, sorted, and selected by the caller's positive
 limit, which defaults to 20.
@@ -55,20 +60,20 @@ complete-inventory request on page zero and explicitly rejects nonzero pages.
 Every response retains the two MiB body bound rather than silently truncating.
 Resource pages never advertise an offset beyond 10000. `truncated: true` means
 matching items remain beyond that supported local range; narrow the query.
-`operations.search` accepts the upstream unsigned page index and fetches one
+`operations_search` accepts the upstream unsigned page index and fetches one
 bounded page per request, without imposing a history horizon. Searches return `nextOffset` for
 remaining matches within the same page; follow it before `nextPage`, then reset
 offset to zero when changing pages. Page contents can change as new operations
-arrive, so these cursors are not snapshot guarantees. `operations.status`
+arrive, so these cursors are not snapshot guarantees. `operations_status`
 resolves one operation by its stable id rather than a moving page (its former
-`page` argument is accepted but ignored for one release). `stacks.diagnostics`
+`page` argument is accepted but ignored for one release). `stacks_diagnostics`
 returns bounded operational signals — state, Docker status text, missing Compose
 file paths, and per-service image and update flags, with 250 entries per collection
 by default. Content reads return bounded configuration, Compose, environment,
 commands, and logs as reported by Core. Custom webhook tokens use native
 file transfer outside model context; a stack that inherits
 its webhook secret reports `source: "inherited"` with `valueAvailable: false` and
-never fetches the shared value. `stacks.logs.tail` accepts 1-5000 lines and up to
+never fetches the shared value. `stacks_logs_tail` accepts 1-5000 lines and up to
 50 named services. Upstream response bodies are streamed into a two-mebibyte
 maximum before deserialization. Named typed models represent supported Core
 facts; normalization does not discard addresses, public keys, identity,
@@ -112,7 +117,44 @@ policy; it does not change gateway authorization or the upstream body bound.
 Content reads, diagnostics, networks, and mutation receipts keep their existing
 contracts.
 
-`servers.networks.search` selects one server by name or id and returns its typed
+`servers_containers_search` and `servers_volumes_search` select one `server` by
+exact name or ID. An optional `query` matches names or container IDs ignoring ASCII
+case. Containers include stopped instances by default. Set `include_stopped` to
+false for running containers only. Set `compose_project` for an exact match on
+the Docker label `com.docker.compose.project`. Core 2.3.3 omits list labels, so
+project searches use direct inspection for up to eight candidates per page.
+The window and `itemsPage.totalObserved` refer to candidates after query and
+state filtering. `itemsPage.returned` counts project matches. Continue even
+when a page has no matches. Check `unresolved` for identities whose inspection
+failed, changed identity or lacked labels. A name-only cache entry cannot establish
+identity across lookups. Inspect its separate `inspectedId` directly before drawing
+conclusions about its state or storage. Volumes include unused volumes.
+Both searches sort by name before applying the collection `window`. Follow
+`itemsPage.nextOffset` until null. `observedBeforeFilter` counts all records from Core before applying filters.
+The server state and inventory source accompany
+each response. Core's cache may be stale or unavailable. An empty list cannot
+establish that a container was removed.
+
+Use `servers_containers_inspect` with `server` and `container` for a direct lookup.
+Record the full container ID before changing placement. Inspect that ID on the
+original server and check the returned `container.Id`. A name can refer to a
+replacement. Only an explicit Docker report that this container is missing
+supports absence. A timeout, generic error or unavailable server leaves the
+outcome unknown. Look at `HostConfig.RestartPolicy`, `State`, `Mounts` and
+`NetworkSettings` for restart behavior and attachments.
+
+Use `servers_volumes_read` with `server` and `volume` to inspect the named volume.
+Inspection retains Docker field names, including `Driver`, `Options` and
+`Mountpoint`. The same volume name can represent different storage across hosts.
+Compare the actual driver, storage endpoint, export path and write access.
+The native JSON file includes original driver credential options and exact entries
+for this service's read and admin API key and secret and current and previous
+gateway bearer. Entries use their original environment positions. Other
+environment text remains inline. This is not a general environment scrubber.
+Find the file in `credentials.file`. If transfer is unavailable,
+`credentials.unavailable` explains why. Labels and ordinary driver settings remain inline.
+
+`servers_networks_search` selects one server by name or id and returns its typed
 Docker network inventory. An optional `query` matches network names or ids,
 ignoring ASCII case and surrounding query whitespace. Results are sorted by
 name and id. A `window` defaults to offset zero and 250 records; follow
@@ -121,7 +163,7 @@ fetches a fresh bounded inventory, so continuation is not a snapshot guarantee.
 List facts include driver, scope, IPv6 enablement, IPAM subnet and gateway, and
 attachment flags when Core reports them.
 
-`servers.networks.read` takes a server selector and a network name or id. It
+`servers_networks_read` takes a server selector and a network name or id. It
 returns the server identity and a typed network record, including IPAM address
 ranges and auxiliary addresses, driver options, labels, and attached endpoint
 identifiers and MAC, IPv4, and IPv6 addresses. Network record fields use snake
@@ -157,8 +199,8 @@ but a multibyte value can satisfy `maxLength` and still exceed its byte budget.
 Runtime validation also checks control characters and whether a partial intent
 actually supplies a change. No schema check replaces that validation.
 
-`operations.search` returns a bounded page of Komodo's update list, while
-`operations.status` resolves one operation by its stable id through Komodo
+`operations_search` returns a bounded page of Komodo's update list, while
+`operations_status` resolves one operation by its stable id through Komodo
 `GetUpdate` (its former `page` argument is accepted but ignored for one
 release). Both return id, operation kind, start timestamp, raw status, explicit
 `outcome`, nullable `success`, and a typed resource target when available.
@@ -166,7 +208,7 @@ Accepted/running/unknown operations have `success: null`; only completed
 operations report true or false. A target identifies a resource, not the caller
 that submitted an operation. See [reconciliation](reconciliation.md).
 
-`operations.search` accepts an optional `filter` with an exact `target`
+`operations_search` accepts an optional `filter` with an exact `target`
 (`kind` and stable `id`), exact `operation` kind, normalized `outcome`, and
 `started_after`/`started_before` timestamps in Unix milliseconds. The lower
 timestamp is inclusive and the upper timestamp is exclusive; an explicitly
@@ -177,13 +219,18 @@ are combined upstream before pagination. The existing `query` substring is
 then applied locally within that filtered page. Follow `nextPage` even when
 the current page has no local matches. Raw query operators are not accepted.
 
-`stacks.diagnostics` adds Docker status text, missing
+`stacks_diagnostics` adds Docker status text, missing
 Compose file paths, per-service image and update signals, and deploy-vs-latest
-drift. Operation search and status preserve initiating user identity, version,
+drift. Each service's `latestImage` (`latest_image` in full search and status
+results) is the image named in the stack's latest Compose source, and is null
+when it equals `image` or Core does not report it. Core compares the text only,
+and `image` can be a local image ID, so a value does not mean an update exists.
+Use `updateAvailable` (`update_available`) for that.
+Operation search and status preserve initiating user identity, version,
 commit data, and operation-specific data when Core supplies them. A list record may lack detail-only fields;
-use `operations.status` with its stable id for those facts. Resource target kinds
+use `operations_status` with its stable id for those facts. Resource target kinds
 remain open strings so new Core resource kinds retain their correlation. Command
-logs remain available through `operations.logs.read`. These named projections
+logs remain available through `operations_logs_read`. These named projections
 are semantic contracts, not disclosure policy.
 
 Operation search and status expose `previousConfiguration` and
@@ -196,27 +243,34 @@ the operation's status and other metadata. See
 [history credential fields](file-transfers.md#configuration-history).
 
 Content reads expose typed configuration and content under the bounded upstream
-response limit. `stacks.config.read` retains its summary and adds `configuration`
+response limit. `stacks_config_read` retains its summary, returns the stack's
+`description`, `basePermission`, and `updatedAt`, and adds `configuration`
 with Core's ordinary configuration fields, including placement, repository and
 account references, update settings, file dependencies, command wrappers, inline
 Compose, environment text, and pre/post-deploy commands. The nested object uses
 Core's snake_case field names. Newly supported fields are null when absent upstream;
 reported false, empty text, and empty lists remain distinct from absence. The literal
 `webhook_secret` field is excluded from this object and is reachable through its
-native-file tool. No content scanner classifies configuration text as a credential.
-`stacks.compose.read` returns a page of configured, latest, or deployed files, plus
+native-file tool. `basePermission` is the access every user has: a level such as
+`"Read"`, or an object with `level` and `specific` permissions. `updatedAt` is
+Core's own timestamp, which it sets when a stack is created or renamed, not when
+its configuration changes.
+No content scanner classifies configuration text as a credential.
+`stacks_compose_read` returns a page of configured, latest, or deployed files, plus
 `provenance` containing cached and deployed project, commit, service, resolved
-Compose configuration, missing-file, and remote-error facts. Remote file records
-also retain their service dependencies and required action. `stacks.environment.read`
-and `stacks.commands.read` return environment text and pre/post-deploy commands;
-commands retain Core's shell-mode setting. Command writes accept optional
+Compose configuration, missing-file, and remote-error facts. For every source, the
+resolved configuration can contain substituted environment values, including
+credentials. Remote file records also retain their service dependencies and
+required action. `stacks_environment_read` and `stacks_commands_read` return
+environment text and pre/post-deploy commands; commands retain Core's shell-mode setting. Command writes accept optional
 `shell_mode`; omitting it uses Core's default for the replacement command.
-`stacks.webhook.status` reports whether the webhook is enabled, whether it forces
-deploy, and whether its secret is custom or inherited. `stacks.webhook.secret.read`
+`stacks_webhook_status` reports whether the webhook is enabled, whether it forces
+deploy, and whether its secret is custom or inherited. `stacks_webhook_secret_read`
 returns native file metadata for a custom token; a stack that inherits Komodo Core's shared secret
 instead reports `source: "inherited"` with `valueAvailable: false` and no file,
-and the shared token is never fetched. `stacks.logs.tail` tails container logs
-(1-5000 lines, up to 50 named services) and `operations.logs.read` returns an
+and the shared token is never fetched. `stacks_logs_tail` tails container logs
+(1-5000 lines, up to 50 named services) with the `stage`, `startTs`, and `endTs`
+of the log read, and `operations_logs_read` returns an
 operation's per-stage command logs. Per-file and per-record pages are bounded,
 and results mark Core-provided content as `untrusted` without classifying sensitivity.
 
@@ -226,8 +280,8 @@ contracts; they are not treated as credentials by a speculative scanner.
 
 ### Collection completeness and continuation
 
-`stacks.diagnostics`, `stacks.config.read`, `stacks.compose.read`, and
-`operations.logs.read` accept `window: {"offset":0,"limit":250}`. Both fields
+`stacks_diagnostics`, `stacks_config_read`, `stacks_compose_read`, and
+`operations_logs_read` accept `window: {"offset":0,"limit":250}`. Both fields
 are optional within the optional window: offset defaults to zero and limit to
 250. Limits must be positive and offsets are 0–2097152. Larger limits select
 more of the current bounded response without additional upstream requests.
@@ -250,7 +304,7 @@ fresh bounded responses and do not provide a stable snapshot. Concurrent changes
 can shift offsets; reconcile important results against resource/operation IDs.
 
 Pagination does not shorten an individual file or log stage. Log-stage record
-limits differ from the line count accepted by `stacks.logs.tail`. The upstream
+limits differ from the line count accepted by `stacks_logs_tail`. The upstream
 two-MiB response limit still applies before local pagination; an oversized source
 fails explicitly and is never presented as a complete page.
 
@@ -266,13 +320,13 @@ deciding whether to deploy or submit another write.
 
 | Tool | Replacement and clearing | Read to reconcile |
 | --- | --- | --- |
-| `stacks.config.patch` | Only supplied structural fields change. An empty `file_paths` list clears the list; individual path values must be nonempty. | `stacks.config.read` |
-| `stacks.compose.write` | Replaces the complete inline Compose text; empty clears it. It does not switch away from a repository or host-file source. | `stacks.compose.read` with `source: "configured"` |
-| `stacks.environment.write` | Replaces the entire environment text; it does not merge individual variables. Empty clears the configured text. | `stacks.environment.read` |
-| `stacks.commands.write` | Replaces each supplied command object, leaving omitted pre/post commands unchanged. Empty command text clears that command. Stored commands run later with upstream deployment privileges. | `stacks.commands.read` |
-| `stacks.file.write` | Writes a complete file in repository or files-on-host mode; empty content leaves an empty file. Core enforces the applicable mode and path rules. | `operations.status` using the returned operation ID |
-| `stacks.webhook.update` | Only supplied flags change; their values affect subsequent webhook handling. | `stacks.webhook.status` |
-| `stacks.webhook.secret.write` | Sets a custom token from a completed native credential file, or explicitly restores inheritance. The shared Core token remains unavailable through the stack API. | `stacks.webhook.status`, or `stacks.webhook.secret.read` for an authorized custom-value check |
+| `stacks_config_patch` | Only supplied structural fields change. An empty `file_paths` list clears the list; individual path values must be nonempty. | `stacks_config_read` |
+| `stacks_compose_write` | Replaces the complete inline Compose text; empty clears it. It does not switch away from a repository or host-file source. | `stacks_compose_read` with `source: "configured"` |
+| `stacks_environment_write` | Replaces the entire environment text; it does not merge individual variables. Empty clears the configured text. | `stacks_environment_read` |
+| `stacks_commands_write` | Replaces each supplied command object, leaving omitted pre/post commands unchanged. Empty command text clears that command. Stored commands run later with upstream deployment privileges. | `stacks_commands_read` |
+| `stacks_file_write` | Writes a complete file in repository or files-on-host mode; empty content leaves an empty file. Core enforces the applicable mode and path rules. | `operations_status` using the returned operation ID |
+| `stacks_webhook_update` | Only supplied flags change; their values affect subsequent webhook handling. | `stacks_webhook_status` |
+| `stacks_webhook_secret_write` | Sets a custom token from a completed native credential file, or explicitly restores inheritance. The shared Core token remains unavailable through the stack API. | `stacks_webhook_status`, or `stacks_webhook_secret_read` for an authorized custom-value check |
 
 Inline Compose is stored configuration text. Repository and host-file modes use
 files selected by Core instead. The configured, latest, and deployed Compose
@@ -303,26 +357,70 @@ access or enforce approval.
 Mutation calls are never retried automatically. A transport failure does not
 prove that Komodo rejected the request.
 
-`stacks.stop` stops all services of an existing stack selected by exact name or
+`servers_containers_destroy` takes an exact `server` name or ID and a `container`.
+Prefer a full 64-character lowercase Docker ID recorded before a migration.
+The read account needs container inspection permission on the specified
+server. Docker looks for an exact ID first, then an exact name, then an ID
+prefix. The tool checks every selector against a direct inspection before
+submitting the full ID. A selector of 64 lowercase hexadecimal characters must
+match the inspected ID. For a container with a name in that form, use its
+actual full ID. Other selectors must match the current name exactly.
+
+Inspection and removal are separate operations. If the container disappears
+after inspection, Docker can still select another container named with the
+original ID. Avoid concurrent replacements while retiring a deployment.
+
+Core 2.3.3 [stops then removes the container](https://github.com/moghtech/komodo/blob/780ac68b992094a9fccd5fffb760e0c84fd3c3d1/bin/periphery/src/api/container/mod.rs).
+This can stop a running service. Docker retains volumes. Optional `signal`
+accepts `SIGHUP`, `SIGINT`, `SIGQUIT` or `SIGTERM`. Periphery falls back to the
+default if Docker reports that it lacks signal support. Optional `time` gives
+Docker 0 to 2147483647 seconds to stop the container before killing it.
+Omit both for Docker defaults. The receipt identifies the server.
+See [write reconciliation](reconciliation.md) before deciding what to do after
+a timeout.
+
+`stacks_stop` stops all services of an existing stack selected by exact name or
 id, preserving its containers. It uses Komodo's default termination timeout
 and returns an operation receipt. Stopping services interrupts availability;
 operators decide applicable roles and approvals outside the library. Repeated
 stops have an idempotent stopping effect, but calls are never retried; reconcile
-an ambiguous outcome through `operations.search` and `operations.status` before
+an ambiguous outcome through `operations_search` and `operations_status` before
 deciding whether to submit another operation.
 
+`stacks_start` starts existing Compose containers. Use `stacks_restart` to
+restart containers and `stacks_deploy` to create or reconcile the deployment.
+`stacks_destroy` takes the stack down at its current placement. Compose removes
+containers and managed networks while preserving named volumes, bind-mounted
+data and the Komodo definition. Container writable layers are lost. Anonymous
+volumes may need manual reattachment. For Swarm, Core removes the Swarm stack.
+
+Start and destroy take an exact `selector` and optional `services` (empty or
+omitted selects all). Provide at most 50 Compose names of 1 to 128 ASCII
+letters, digits, dots, underscores or hyphens. A leading hyphen could pass
+an option to Compose and is rejected. Destroy accepts `stop_time` in seconds
+(nonnegative, defaults to Core's timeout) and `remove_orphans` (default
+false) to also remove project containers missing from the Compose definition.
+On Swarm, service selection for destroy is unsupported and Compose options
+do not apply.
+
+Before moving a Compose stack, pass `expected_server` to `stacks_destroy`
+to check the exact server name or id. This check cannot lock placement.
+Serialize placement changes until the operation succeeds and removal is
+verified on the original host. Both tools return operation receipts. Use
+`operations_search` and `operations_status` to reconcile uncertain outcomes.
+
 Configuration writes use Komodo's typed partial-update semantics directly.
-`stacks.config.patch` sets structural fields (file mode, run directory, file
-paths, env-file path); `stacks.compose.write`, `stacks.environment.write`, and
-`stacks.commands.write` replace inline Compose, environment, and pre/post-deploy
-commands through partial `UpdateStack`; `stacks.webhook.update` sets the webhook
-enabled and force-deploy flags and `stacks.webhook.secret.write` sets a custom token from native file transfer
-or explicitly selects inheritance through the same partial update; and `stacks.file.write` writes
+`stacks_config_patch` sets structural fields (file mode, run directory, file
+paths, env-file path); `stacks_compose_write`, `stacks_environment_write`, and
+`stacks_commands_write` replace inline Compose, environment, and pre/post-deploy
+commands through partial `UpdateStack`; `stacks_webhook_update` sets the webhook
+enabled and force-deploy flags and `stacks_webhook_secret_write` sets a custom token from native file transfer
+or explicitly selects inheritance through the same partial update; and `stacks_file_write` writes
 one file through `WriteStackFileContents`. They never perform a full-resource
 read-modify-write cycle, send only the fields they set, validate their complete
 bounded input before the upstream call, and return the target, applied field
 names, and any reconciliation id — never the submitted contents or secret.
-`stacks.file.write` includes the selected path in its receipt. Same-field
+`stacks_file_write` includes the selected path in its receipt. Same-field
 concurrent updates are last-writer-wins when Komodo
 offers no revision precondition. Komodo may retain submitted configuration,
 content, commands, or secret values in its own traces or operation history;
@@ -362,6 +460,15 @@ alongside the diagnostic. Authentication, authorization, and not-found responses
 remain distinct. Reads retry a server-unavailable response at most once; mutations
 are never replayed. A diagnostic is evidence, not permission to retry a write.
 
+When no readable response arrives, the error message carries the reason:
+
+- A failed connection includes the network error, which tells a timeout, a name
+  lookup failure, a refused connection and a certificate problem apart.
+- An unreadable response names the Komodo request and the field or position.
+- Rejected arguments name the field that is wrong, missing or unknown.
+
+These messages omit the server URL, response values and submitted values.
+
 ## Metadata ownership
 
 Standard MCP annotations describe whether an operation reads, destroys,
@@ -373,7 +480,10 @@ specific operation:
 |---|---:|---:|---:|
 | stack/deployment deploy, repository pull | yes | no | yes |
 | stack/deployment restart | no | no | no |
+| stack start | no | yes | no |
+| stack destroy | yes | no | no |
 | stack stop | yes | yes | no |
+| individual container removal | yes | no | no |
 | build run | no | no | yes |
 | build cancel | yes | yes | no |
 | stack config/content/file/webhook writes | yes | no | no |
@@ -395,7 +505,7 @@ they do not impose operator policy or replace the gateway's reviewed admission.
 
 ## Current implementation coverage
 
-Beyond the typed network reads, there are no tools for container or Swarm inspection, container or server
+There are no tools for Swarm inspection, container or server
 terminals, unrestricted shell execution, arbitrary actions or procedures,
 providers, credential stores, permissions, onboarding keys, ResourceSync
 apply, raw API forwarding, or generic resource create/update/delete. This is
