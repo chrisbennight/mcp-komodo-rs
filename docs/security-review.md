@@ -12,7 +12,7 @@ The source dependencies for the supported Linux target declare MIT, Apache-2.0,
 BSD, ISC, Unicode data, Zlib, and MIT-0 licensing, often as alternatives. Cargo
 Deny checks the explicit allowlist and unknown sources. This does not complete
 third-party notice packaging; preserve notices before distributing release
-artifacts publicly. No advisory ignore list has been added.
+artifacts publicly. No dependency advisory ignore list has been added.
 
 ## Dependency gate findings
 
@@ -25,13 +25,40 @@ removing the unused RSA implementation affected by
 [RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071.html).
 AWS-LC was already used by rustls. Identity verification still accepts only
 EdDSA; positive and negative identity tests cover the provider change.
-No vulnerability suppression is used. Multiple dependency versions remain
+No dependency vulnerability is suppressed. Multiple dependency versions remain
 warnings because supported transitive dependencies require different major
 versions; the gate still rejects advisories and unknown sources.
 
+## Accepted image finding
+
+On 2026-12-22 the repository owner accepted
+[CVE-2026-146838](https://security-tracker.debian.org/tracker/CVE-2026-146838)
+in Debian 13's `libc6` for 90 days. It is rated high, and Debian has fixed it only
+in unstable. Debian marks it as a minor issue for Debian 13, with no separate advisory.
+
+The flaw needs a process to use the CP1255 or CP1258 character set and call
+`wcrtomb` or `wcsrtombs`. Only the yi_US locale uses CP1255, and no locale uses
+CP1258. A source search of the locked Linux dependencies found no calls to those
+functions or to the functions that switch locale. It did not cover Rust's standard
+library and does not prove that the code is unreachable.
+
+The image is still affected and its SBOM still lists the finding. Remove the entry
+from `.trivyignore.yaml` when a fixed base image is available. The entry expires
+on 2027-03-22, and the image job fails again from that date.
+
 ## Container findings
 
-These dispositions apply to the reviewed preparation snapshot. They do not
+The current Dockerfile uses a digest-pinned `base-nossl-debian13` runtime.
+The Debian 12 runtime scan reported CVE-2026-136270 in libc6. The
+earlier switch to a base without OpenSSL addressed CVE-2026-84782 in
+an unused OpenSSL package. The executable uses Rustls and links libc, libm, and the GCC support
+library. The final image copies only that support library, its package records,
+and GCC copyright notices from the pinned `cc-debian13` image. It retains
+the no-OpenSSL base's CA certificates and non-root user. Source-image smoke
+tests and fresh SBOM scans remain required. One later finding is suppressed in
+the blocking scan; see [Accepted image finding](#accepted-image-finding).
+
+The dispositions below apply to the reviewed preparation snapshot. They do not
 suppress scanner results. The low/medium findings below must be revisited if
 native interfaces, TLS providers, target architecture, or the image changes.
 Source inspection used the workspace manifests and the bounded API/tool paths;

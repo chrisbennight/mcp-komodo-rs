@@ -1,156 +1,154 @@
 # mcp-komodo-rs
 
-`mcp-komodo-rs` is a Rust Model Context Protocol server for bounded
-Komodo operations. It is designed for the homelab MCP tool-search gateway and
-is not a general Komodo API proxy.
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/branding/assets/wordmark-dark.svg">
+  <source media="(max-width: 600px)" srcset="docs/branding/assets/wordmark-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/branding/assets/header-dark.svg">
+  <img src="docs/branding/assets/header-light.svg" width="960" alt="mcp-komodo-rs — Komodo operations for MCP clients">
+</picture>
 
-The repository is named `mcp-komodo-rs`; the executable remains
-`komodo-mcp-rs` for compatibility. The current runtime requires the gateway
-integration described below. A standalone client setup is not yet provided.
+**Inspect Komodo stacks, deployments, and builds from your MCP client.**
 
-The current surface exposes operational status plus a small set of typed
-deploy, restart, stop, build, cancel, and pull intents. Sensitive operations are not
-categorically excluded: configuration, Compose, environment, logs, and
-secret-handling tools may be added when they have bounded typed schemas,
-accurate MCP annotations, gateway authorization, and audit-safe handling.
+Connect an AI assistant to [Komodo](https://komo.do/) through named tools for
+status, deployment operations, and configuration changes. Start locally with
+read-only access. Add a gateway when you need authorization and approval
+controls for operations that change resources or expose sensitive content.
+MCP (Model Context Protocol) lets a client discover and call these tools.
 
-The server will not expose a raw Komodo proxy, arbitrary JSON or actions,
-Docker inspection, Periphery configuration, terminal or shell access, or
-unbounded upstream data. Those interfaces cannot be governed with the same
-precision as named typed operations.
+**[Get started](#get-started)** · **[Documentation](docs/README.md)** ·
+**[Contribute](CONTRIBUTING.md)** · **[Get help](SUPPORT.md)**
 
-## Authorization model
+Literal webhook tokens use [native file transfer](docs/file-transfers.md) outside
+model context. Token tool calls carry file metadata, and the native runtime
+transports the credential bytes. Ordinary content keeps its read/write contract.
 
-Every `/mcp` request requires both the private rotating gateway bearer and a
-gateway-signed `X-MCP-Identity` JWT. The JWT is verified against bounded JWKS
-data with pinned issuer, `aud = komodo`, and
-the configured gateway actor in `act.sub`.
+## Things to try
 
-The gateway is the policy authority. Standard MCP hints plus the experimental
-action-metadata and result trust-annotation namespaces describe behavior and
-result handling as claims; they do not grant access:
+**Find a stack and check its state.** Use `stacks_search` to find resources, then
+`stacks_status` to inspect one by name or ID. The local profile also includes
+status tools for servers, deployments, builds, repositories, and operations.
+[Connect a local client](docs/quickstart.md).
 
-- authenticated users may invoke low-risk, read-only status tools;
-- every side-effecting tool requires membership in `komodo-admin`; and
-- a Cedar forbid rule prevents other groups, including broad MCP
-  administrators, from bypassing that requirement.
+**Deploy a change and follow the result.** With the gateway profile and the
+required authorization, call `stacks_deploy`, then use the operation receipt to
+check progress. An interrupted write may already have reached Komodo;
+[reconcile its outcome](docs/reconciliation.md) before trying again.
 
-The server also uses two distinct Komodo service-user credentials. Read tools
-can only use the read identity; mutation tools can only use the narrowly
-privileged administrative identity. Infisical injects credentials and gateway
-bearers into the process environment at container creation.
+**Move a Compose stack between servers.** Follow the [migration and recovery
+guide](docs/migration.md) to retire the old containers and check the destination.
 
-## Tool surface
+**Inspect configuration or logs when needed.** Typed reads expose Compose,
+environment, configuration, diagnostics, and logs with read credentials. The
+operator chooses access, disclosure, and approval policy.
+[See the tool reference](docs/tool-surface.md).
 
-Read-only tools:
+**Check a previous deployment.** Use `servers_containers_search` with the original
+server and Compose project. Inspect recorded IDs with `servers_containers_inspect`
+and compare mounted volumes with `servers_volumes_search` and `servers_volumes_read`.
+An empty cached list cannot establish removal.
 
-- `system.status`;
-- `servers.search` and `servers.status`;
-- `stacks.search`, `stacks.status`, and `stacks.diagnostics`;
-- `deployments.search` and `deployments.status`;
-- `builds.search` and `builds.status`;
-- `repos.search` and `repos.status`; and
-- `operations.search` and `operations.status`.
+**Check network addressing.** Use `servers_networks_search` for one server's
+network inventory and `servers_networks_read` for IPAM settings and attached
+endpoint addresses. Network addresses, options, and labels remain ordinary facts;
+the operator owns disclosure policy.
 
-Governed reads over stack configuration and content (content-bearing results
-are labeled sensitive and untrusted; `stacks.webhook.status` returns only
-metadata and is not sensitive):
+## Get started
 
-- `stacks.config.read` — configuration shape and presence flags, no raw payloads;
-- `stacks.compose.read` — Compose contents for a configured, latest, or deployed source;
-- `stacks.environment.read` and `stacks.commands.read`;
-- `stacks.webhook.secret.read`;
-- `stacks.logs.tail` and `operations.logs.read`; and
-- `stacks.webhook.status` — enabled, force-deploy, and secret-source metadata only.
+You need Linux, Git, a C compiler/linker, Rust installed through rustup, and an
+MCP client that can launch a stdio server. To inspect your resources, you also
+need a reachable Komodo Core installation and read-only service-user credentials.
+The base wire contract is Core 2.1.2; resource and operation metadata models
+also cover Core 2.3.3 fields. Other versions need compatibility checks.
+This is an early project with no supported stable release line yet.
 
-Administrative tools:
+```sh
+git clone https://github.com/chrisbennight/mcp-komodo-rs.git
+cd mcp-komodo-rs
+cargo build --release --locked -p komodo-server
+```
 
-- `stacks.deploy`, `stacks.restart`, and `stacks.stop`;
-- `deployments.deploy` and `deployments.restart`;
-- `builds.run` and `builds.cancel`;
-- `repos.pull`; and
-- typed configuration/content writes: `stacks.config.patch`,
-  `stacks.compose.write`, `stacks.environment.write`, `stacks.commands.write`,
-  and `stacks.file.write`; and
-- typed webhook writes: `stacks.webhook.update` (enabled and force-deploy flags)
-  and `stacks.webhook.secret.write` (custom secret).
+The checked-in toolchain selects Rust; the first build downloads public
+dependencies. The executable is `target/release/komodo-mcp-rs` (the binary name
+differs from the repository name).
 
-Search output is locally filtered, sorted, and capped at 50 items.
-`operations.search` page indices are capped at 100, while `operations.status`
-resolves one operation by its stable id rather than a moving page (its former
-`page` argument is accepted but ignored for one release). `stacks.diagnostics`
-returns bounded operational signals — state, Docker status text, missing Compose
-file paths, and per-service image and update flags, each list capped at 250
-entries — and is classified sensitive so its results are labeled accordingly.
-The governed sensitive reads return bounded configuration, Compose, environment,
-command, log, and webhook-secret content labeled sensitive; a stack that inherits
-its webhook secret reports `source: "inherited"` with `valueAvailable: false` and
-never fetches the shared value. `stacks.logs.tail` accepts 1-5000 lines and up to
-50 named services. Upstream response bodies are streamed into a two-mebibyte
-maximum before deserialization. Only allowlisted fields are represented in Rust,
-so unrequested upstream fields are discarded before they can reach MCP output.
+Add a stdio server to your client's configuration, replacing the path:
 
-The typed configuration and content writes send only the fields they set through
-Komodo's partial `UpdateStack` (or `WriteStackFileContents`) — no read-modify-
-write and no arbitrary JSON — validate their complete bounded input before the
-upstream call, and are never retried. They return the target, the applied field
-names, and any reconciliation id, never the submitted contents or secret. Writes
-that accept paths, content, or the webhook secret classify their input sensitive
-and are `critical` (content, command, and secret writes) or `high` (structural
-config patches) in the gateway catalog; `stacks.webhook.update` toggles only
-flags, so its input is operational and its risk `high`. Komodo may retain a
-submitted payload in its own traces; that is disclosed at the approval boundary
-while MCP and gateway storage remain payload-free.
+```json
+{
+  "mcpServers": {
+    "komodo-status": {
+      "command": "/absolute/path/to/mcp-komodo-rs/target/release/komodo-mcp-rs",
+      "args": ["--stdio", "--tool-profile", "read-only"]
+    }
+  }
+}
+```
 
-Generic create/update/delete is absent. Governed configuration changes use
-narrow partial-update tools rather than read-modify-write over full resource
-objects. Sensitive values may be model-visible when a caller explicitly invokes
-an authorized sensitive capability, but they must not be copied into MCP or
-gateway logs, errors, metrics, approval records, or audit payloads. Komodo may
-independently retain values submitted through its API; such tools must disclose
-that upstream behavior. See [the decisions](DECISIONS.md) and
-[tool contract](docs/tool-surface.md).
+Supply these environment variables to the child process through your client's
+secret settings or launcher:
 
-## Configuration
-
-Required runtime variables:
-
-| Variable | Purpose |
+| Variable | Value to supply |
 | --- | --- |
-| `KOMODO_MCP_READ_API_KEY` | Read-only Komodo service-user key |
-| `KOMODO_MCP_READ_API_SECRET` | Read-only Komodo service-user secret |
-| `KOMODO_MCP_ADMIN_API_KEY` | Narrow administrative Komodo key |
-| `KOMODO_MCP_ADMIN_API_SECRET` | Narrow administrative Komodo secret |
-| `KOMODO_MCP_GATEWAY_BEARER_CURRENT` | Current private gateway bearer |
-| `KOMODO_MCP_IDENTITY_JWKS_URL` | Gateway Ed25519 JWKS endpoint |
-| `KOMODO_MCP_IDENTITY_ISSUER` | Exact gateway identity-token issuer |
-| `KOMODO_MCP_IDENTITY_ACTOR` | Exact gateway identity-token actor subject |
+| `KOMODO_MCP_UPSTREAM_URL` | Your Core base URL, such as `https://komodo.example.com/` |
+| `KOMODO_MCP_READ_API_KEY` | A read-only service-user API key |
+| `KOMODO_MCP_READ_API_SECRET` | That key's secret |
 
-Optional variables and safe defaults are documented in
-[`.env.example`](.env.example). The previous gateway bearer may be supplied by
-`KOMODO_MCP_GATEWAY_BEARER_PREVIOUS` during rotation.
+The server does not load `.env` files itself. Keep credentials out of command
+arguments and committed configuration. Client configuration locations and secret
+interfaces vary; see the [full quickstart](docs/quickstart.md).
 
-## Development
+Connect the client and call `system_status` with `{}`. A successful response
+includes `reachable: true` and your Core version. Then call `stacks_search` with
+`{"limit": 10}` to find a resource. Local stdio needs no gateway or administrative
+key. Configuration, diagnostics, and logs are available with read credentials;
+the read-only profile excludes mutations.
 
-Rust 1.96 is pinned. Required local gates are:
-
-```sh
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-cargo test --workspace --all-features --locked
-cargo doc --workspace --no-deps --locked
-python3 scripts/check_docs.py
-python3 -m unittest discover -s scripts/tests
-```
-
-The gateway manifest is generated from the same registry as MCP `tools/list`:
+Without a Komodo installation, you can still check the protocol using the real
+binary and a loopback fake Core:
 
 ```sh
-cargo run --locked -p komodo-server -- --emit-gateway-manifest
+cargo test --locked -p komodo-server --test stdio
 ```
 
-The implementation contract targets Komodo 2.1.2. Compatibility references
-are recorded in [the compatibility document](docs/compatibility.md). Deployment
-configuration and secret-provider references belong in the operator's deployment
-repository, not this source repository. See [builds and releases](docs/releases.md)
-for GitHub checks, image publication, and the remaining release prerequisites.
+This checks initialization, discovery, status and content reads without admin
+credentials, and rejection of unavailable operations. It uses a loopback fake. See
+[troubleshooting](docs/quickstart.md#troubleshooting) if your client cannot connect.
+
+## Choose an access profile
+
+| Profile | What it provides | What it needs |
+| --- | --- | --- |
+| Local stdio | All reads; selected mutations when admin credentials are supplied | A local process launcher and read credentials; optional separate admin credentials |
+| Gateway HTTP | All typed reads and selected mutations; native credential file transfer | Read credentials, optional separate admin credentials, and a gateway implementing identity, authorization, and approval |
+
+The HTTP endpoint requires a rotating gateway bearer and a verified identity JWT
+on every MCP request. A Komodo API key alone cannot authenticate an ordinary
+client to it. The gateway owns per-user policy and approvals; tool annotations
+do not grant access. [Configure the gateway profile](docs/gateway-setup.md).
+
+Both transports can expose a smaller catalog with `--tool-profile status`, `read-only`, or
+`operations`; the default is `full`. See the [capability matrix](docs/configuration.md#select-a-profile)
+before choosing: every read-only profile includes content reads; literal credentials require native file transfer.
+
+The server exposes typed, bounded operations. It does not provide a raw Komodo
+API proxy, arbitrary shell access, or unrestricted container inspection. Authorized sensitive
+reads can return sensitive content to the caller. Komodo may retain submitted
+write content in its own traces; see the [tool contract](docs/tool-surface.md)
+for the disclosure and failure semantics.
+
+## Go further
+
+The [documentation guide](docs/README.md) covers configuration, operation
+recovery, compatibility, and the architecture. The supported container target is
+Linux amd64; [builds and releases](docs/releases.md) explains image availability,
+publication, and evidence. Other platforms and standalone release binaries are
+not currently published.
+
+[Get help or report a bug](SUPPORT.md) · [Contribute](CONTRIBUTING.md) ·
+[Report a vulnerability](SECURITY.md) · [License](LICENSE)
+
+## License
+
+[MIT](LICENSE). The original project artwork uses the same license. The bundled
+Manrope font retains its [SIL Open Font License](docs/branding/fonts/OFL.txt).
+Rust dependency notices are described in [notice provenance](licenses/README.md).
