@@ -222,7 +222,10 @@ the current page has no local matches. Raw query operators are not accepted.
 `stacks_diagnostics` adds Docker status text, missing
 Compose file paths, per-service image and update signals, and deploy-vs-latest
 drift. Each service's `latestImage` (`latest_image` in full search and status
-results) is null when it matches the current image or Core does not report it.
+results) is the image named in the stack's latest Compose source, and is null
+when it equals `image` or Core does not report it. Core compares the text only,
+and `image` can be a local image ID, so a value does not mean an update exists.
+Use `updateAvailable` (`update_available`) for that.
 Operation search and status preserve initiating user identity, version,
 commit data, and operation-specific data when Core supplies them. A list record may lack detail-only fields;
 use `operations_status` with its stable id for those facts. Resource target kinds

@@ -290,8 +290,10 @@ pub struct StackService {
     pub service: String,
     #[serde(default)]
     pub image: String,
-    /// Latest image when it differs from the current one; null when it does not
-    /// or when Core does not report it.
+    /// Image named in the stack's latest Compose source; null when it equals
+    /// `image` or Core does not report it. Core compares the text only, and
+    /// `image` can be a local image ID, so a value here does not mean an update
+    /// exists. Use `update_available` for that.
     pub latest_image: Option<String>,
     #[serde(default)]
     pub update_available: bool,
