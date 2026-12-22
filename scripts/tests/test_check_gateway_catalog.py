@@ -26,7 +26,7 @@ class GatewayCatalogTests(unittest.TestCase):
 
     def setUp(self):
         self.source = {"tools": [{
-            "name": "komodo.stacks.compose.write",
+            "name": "komodo.stacks_compose_write",
             "description": "Replace configured Compose text without deploying.",
             "inputSchema": {"type": "object", "properties": {"contents": {"type": "string"}}},
             "outputSchema": {"type": "object"},
@@ -64,7 +64,7 @@ class GatewayCatalogTests(unittest.TestCase):
 
     def test_missing_unexpected_duplicate_and_unknown_are_refused(self):
         changed = copy.deepcopy(self.live)
-        changed["tools"][0]["name"] = "komodo.stacks.status"
+        changed["tools"][0]["name"] = "komodo.stacks_status"
         self.assertTrue(checker.compare(self.source, changed))
         for bad in ({"tools": []}, {"tools": self.live["tools"] * 2}, {}):
             with self.assertRaises(ValueError):

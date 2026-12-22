@@ -76,8 +76,11 @@ impl KomodoMcp {
         let uncertain = error.mutation_outcome_unknown();
         let mut result = self.api_error(error);
         if uncertain {
-            result.message =
-                "Komodo mutation outcome is unknown; reconcile before any new write".into();
+            result.message = format!(
+                "Komodo mutation outcome is unknown; reconcile before any new write; cause: {}",
+                result.message
+            )
+            .into();
             let data = result.data.get_or_insert_with(|| json!({}));
             for (key, value) in json!({
                 "outcome":"unknown", "target":target, "retrySafe":false,
