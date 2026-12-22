@@ -10,7 +10,9 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::JwkSet};
+use jsonwebtoken::{
+    Algorithm, DecodingKey, Validation, decode, decode_header, errors::ErrorKind, jwk::JwkSet,
+};
 use serde::{Deserialize, Serialize};
 use subtle::{Choice, ConstantTimeEq};
 use thiserror::Error;
@@ -20,6 +22,8 @@ use zeroize::Zeroizing;
 
 use komodo_mcp::MCP_SERVER_NAME;
 
+use crate::diagnostics;
+
 const IDENTITY_HEADER: &str = "x-mcp-identity";
 const MINIMUM_BEARER_BYTES: usize = 32;
 const MAXIMUM_JWKS_BYTES: usize = 64 * 1024;
@@ -27,6 +31,7 @@ const MAXIMUM_IDENTITY_ACTOR_BYTES: usize = 256;
 const CLOCK_SKEW_SECONDS: i64 = 30;
 const MAXIMUM_IDENTITY_TOKEN_AGE_SECONDS: i64 = 240;
 const MAXIMUM_IDENTITY_TOKEN_LIFETIME_SECONDS: i64 = 300;
+const MINIMUM_JWKS_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Current and optional previous gateway service credentials.
 pub struct GatewayBearers {
@@ -124,7 +129,7 @@ pub struct IdentityVerifier {
     settings: Arc<IdentityVerifierSettings>,
     client: reqwest::Client,
     cache: Arc<RwLock<Option<CachedKeys>>>,
-    refresh: Arc<Mutex<()>>,
+    refresh: Arc<Mutex<Option<Instant>>>,
 }
 
 #[derive(Debug)]
@@ -155,13 +160,22 @@ pub struct IdentityPrincipal {
     pub groups: Vec<String>,
 }
 
-#[derive(Debug, Error)]
+/// Messages are logged as rejection reasons, so they must stay fixed text.
+#[derive(Debug, Error, PartialEq, Eq)]
 pub enum IdentityError {
-    #[error("invalid gateway identity")]
+    #[error("identity token is invalid")]
     Invalid,
-    #[error("gateway identity key is unavailable")]
+    #[error("identity token has expired")]
+    Expired,
+    #[error("identity token has the wrong issuer")]
+    WrongIssuer,
+    #[error("identity token has the wrong audience")]
+    WrongAudience,
+    #[error("identity token has the wrong actor")]
+    WrongActor,
+    #[error("identity signing key is unavailable")]
     KeyUnavailable,
-    #[error("gateway identity service is unavailable")]
+    #[error("identity key server is unavailable")]
     Unavailable,
 }
 
@@ -195,7 +209,7 @@ impl IdentityVerifier {
             settings: Arc::new(settings),
             client,
             cache: Arc::new(RwLock::new(None)),
-            refresh: Arc::new(Mutex::new(())),
+            refresh: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -231,8 +245,16 @@ impl IdentityVerifier {
         validation.set_required_spec_claims(&["exp", "iss", "aud", "sub", "iat"]);
         validation.leeway = CLOCK_SKEW_SECONDS.unsigned_abs();
         let claims = decode::<IdentityClaims>(token, &decoding, &validation)
-            .map_err(|_| IdentityError::Invalid)?
+            .map_err(|error| match error.kind() {
+                ErrorKind::ExpiredSignature => IdentityError::Expired,
+                ErrorKind::InvalidIssuer => IdentityError::WrongIssuer,
+                ErrorKind::InvalidAudience => IdentityError::WrongAudience,
+                _ => IdentityError::Invalid,
+            })?
             .claims;
+        if claims.act.sub != self.settings.actor {
+            return Err(IdentityError::WrongActor);
+        }
         let now = match timestamp {
             Some(timestamp) => timestamp,
             None => unix_timestamp().map_err(|_| IdentityError::Invalid)?,
@@ -241,7 +263,6 @@ impl IdentityVerifier {
             (1..=MAXIMUM_IDENTITY_TOKEN_LIFETIME_SECONDS).contains(&lifetime)
         });
         if claims.sub.is_empty()
-            || claims.act.sub != self.settings.actor
             || claims.iat
                 < now.saturating_sub(
                     MAXIMUM_IDENTITY_TOKEN_AGE_SECONDS.saturating_add(CLOCK_SKEW_SECONDS),
@@ -267,20 +288,24 @@ impl IdentityVerifier {
         if let Some(key) = self.cached_key(key_id).await {
             return Ok(key);
         }
-        let _guard = self.refresh.lock().await;
+        let mut refresh_after = self.refresh.lock().await;
         if let Some(key) = self.cached_key(key_id).await {
             return Ok(key);
         }
+        let now = Instant::now();
+        if refresh_after.is_some_and(|after| now < after) {
+            return Err(IdentityError::KeyUnavailable);
+        }
+        // Bound all miss-triggered fetches, including unknown ids and failures,
+        // without retaining attacker-selected key identifiers.
+        *refresh_after = Some(now + MINIMUM_JWKS_REFRESH_INTERVAL.min(self.settings.cache_ttl));
         let keys = self.fetch_keys().await?;
-        let key = keys
-            .find(key_id)
-            .cloned()
-            .ok_or(IdentityError::KeyUnavailable)?;
+        let key = keys.find(key_id).cloned();
         *self.cache.write().await = Some(CachedKeys {
             keys,
             expires_at: Instant::now() + self.settings.cache_ttl,
         });
-        Ok(key)
+        key.ok_or(IdentityError::KeyUnavailable)
     }
 
     async fn cached_key(&self, key_id: &str) -> Option<jsonwebtoken::jwk::Jwk> {
@@ -376,6 +401,21 @@ struct AuthFailure {
     error: &'static str,
 }
 
+/// Messages are logged as rejection reasons, so they must stay fixed text.
+#[derive(Debug, Error, PartialEq, Eq)]
+enum IngressFailure {
+    #[error("host is not allowed")]
+    InvalidHost,
+    #[error("origin is not allowed")]
+    InvalidOrigin,
+    #[error("gateway bearer is missing or wrong")]
+    InvalidBearer,
+    #[error("identity token is missing")]
+    MissingIdentity,
+    #[error(transparent)]
+    Identity(#[from] IdentityError),
+}
+
 pub async fn require_gateway(
     State(auth): State<IngressAuth>,
     mut request: Request,
@@ -386,47 +426,50 @@ pub async fn require_gateway(
             request.extensions_mut().insert(principal);
             next.run(request).await
         }
-        Err(()) => (
-            StatusCode::UNAUTHORIZED,
-            Json(AuthFailure {
-                error: "gateway authentication required",
-            }),
-        )
-            .into_response(),
+        Err(failure) => {
+            tracing::warn!(target: diagnostics::TARGET, "gateway login rejected: {failure}");
+            let (status, error) = match failure {
+                IngressFailure::InvalidOrigin => {
+                    (StatusCode::FORBIDDEN, "gateway origin is not allowed")
+                }
+                _ => (StatusCode::UNAUTHORIZED, "gateway authentication required"),
+            };
+            (status, Json(AuthFailure { error })).into_response()
+        }
     }
 }
 
 async fn authenticate(
     auth: &IngressAuth,
     headers: &axum::http::HeaderMap,
-) -> Result<IdentityPrincipal, ()> {
+) -> Result<IdentityPrincipal, IngressFailure> {
     let host = headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
         .map(str::to_ascii_lowercase)
-        .ok_or(())?;
+        .ok_or(IngressFailure::InvalidHost)?;
     if !auth.allowed_hosts.iter().any(|allowed| allowed == &host) {
-        return Err(());
+        return Err(IngressFailure::InvalidHost);
     }
     if let Some(origin) = headers.get(header::ORIGIN) {
-        let origin = origin.to_str().map_err(|_| ())?;
+        let origin = origin.to_str().map_err(|_| IngressFailure::InvalidOrigin)?;
         if !auth.allowed_origins.iter().any(|allowed| allowed == origin) {
-            return Err(());
+            return Err(IngressFailure::InvalidOrigin);
         }
     }
     let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .ok_or(())?;
+        .ok_or(IngressFailure::InvalidBearer)?;
     if !auth.bearers.accepts(bearer.as_bytes()) {
-        return Err(());
+        return Err(IngressFailure::InvalidBearer);
     }
     let identity = headers
         .get(IDENTITY_HEADER)
         .and_then(|value| value.to_str().ok())
-        .ok_or(())?;
-    auth.verifier.verify(identity).await.map_err(|_| ())
+        .ok_or(IngressFailure::MissingIdentity)?;
+    Ok(auth.verifier.verify(identity).await?)
 }
 
 #[cfg(test)]
@@ -446,13 +489,13 @@ mod tests {
 
     use super::{
         AuthConfigError, GatewayBearers, IdentityError, IdentityVerifier, IdentityVerifierSettings,
-        IngressAuth, MAXIMUM_IDENTITY_ACTOR_BYTES, MAXIMUM_JWKS_BYTES, authenticate,
-        unix_timestamp,
+        IngressAuth, IngressFailure, MAXIMUM_IDENTITY_ACTOR_BYTES, MAXIMUM_JWKS_BYTES,
+        authenticate, unix_timestamp,
     };
 
     const CURRENT_BEARER: &str = "0123456789abcdef0123456789abcdef";
     const PREVIOUS_BEARER: &str = "fedcba9876543210fedcba9876543210";
-    const EXPECTED_ACTOR: &str = "mcp.cacahuate.org";
+    const EXPECTED_ACTOR: &str = "gateway.example.com";
 
     #[derive(Clone, Serialize)]
     struct TestActorClaim {
@@ -490,8 +533,16 @@ mod tests {
     }
 
     fn token(signing: &SigningKey, claims: &TestIdentityClaims) -> String {
+        token_with_key_id(signing, claims, "test-key")
+    }
+
+    fn token_with_key_id(
+        signing: &SigningKey,
+        claims: &TestIdentityClaims,
+        key_id: &str,
+    ) -> String {
         let mut header = Header::new(Algorithm::EdDSA);
-        header.kid = Some("test-key".into());
+        header.kid = Some(key_id.into());
         let document = signing.to_pkcs8_der().expect("PKCS#8 test key");
         encode(
             &header,
@@ -699,9 +750,6 @@ mod tests {
         let mut empty_subject = claims.clone();
         empty_subject.sub.clear();
         invalid_claims.push(empty_subject);
-        let mut wrong_actor = claims.clone();
-        wrong_actor.act.sub = "untrusted-proxy".into();
-        invalid_claims.push(wrong_actor);
         let mut future = claims.clone();
         future.iat = now + 31;
         invalid_claims.push(future);
@@ -725,22 +773,81 @@ mod tests {
         let mut long_group = claims.clone();
         long_group.groups = vec!["x".repeat(257)];
         invalid_claims.push(long_group);
-        let mut wrong_issuer = claims.clone();
-        wrong_issuer.iss = "https://other.test".into();
-        invalid_claims.push(wrong_issuer);
-        let mut wrong_audience = claims.clone();
-        wrong_audience.aud = "other-server".into();
-        invalid_claims.push(wrong_audience);
-        let mut expired = claims;
-        expired.exp = now - 31;
-        invalid_claims.push(expired);
-
         for invalid in invalid_claims {
             assert!(matches!(
                 verifier.verify_at(&token(&signing, &invalid), now).await,
                 Err(IdentityError::Invalid)
             ));
         }
+
+        let mut wrong_actor = claims.clone();
+        wrong_actor.act.sub = "untrusted-proxy".into();
+        let mut wrong_issuer = claims.clone();
+        wrong_issuer.iss = "https://other.test".into();
+        let mut wrong_audience = claims.clone();
+        wrong_audience.aud = "other-server".into();
+        let mut expired = claims;
+        expired.exp = now - 31;
+        for (rejected, reason) in [
+            (wrong_actor, IdentityError::WrongActor),
+            (wrong_issuer, IdentityError::WrongIssuer),
+            (wrong_audience, IdentityError::WrongAudience),
+            (expired, IdentityError::Expired),
+        ] {
+            let result = verifier.verify_at(&token(&signing, &rejected), now).await;
+            assert_eq!(result.expect_err("rejected identity"), reason);
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_keys_share_refresh_and_published_rotation_remains_available() {
+        let (verifier, signing, server) = verifier().await;
+        assert!(verifier.key("unknown-first").await.is_err());
+        let (first, second, third) = tokio::join!(
+            verifier.key("missing-a"),
+            verifier.key("missing-b"),
+            verifier.key("missing-c"),
+        );
+        assert!(first.is_err() && second.is_err() && third.is_err());
+        assert!(
+            verifier
+                .verify(&token(&signing, &valid_claims()))
+                .await
+                .is_ok()
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+        server.reset().await;
+        let rotated = SigningKey::from_bytes(&[9_u8; 32]);
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "keys": [{"kty":"OKP", "crv":"Ed25519", "kid":"rotated", "alg":"EdDSA",
+                    "x":URL_SAFE_NO_PAD.encode(rotated.verifying_key().as_bytes())}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let identity = token_with_key_id(&rotated, &valid_claims(), "rotated");
+        assert!(verifier.verify(&identity).await.is_err());
+        *verifier.refresh.lock().await = Some(std::time::Instant::now());
+        assert!(verifier.verify(&identity).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn failed_refreshes_also_suppress_repeated_fetches() {
+        let (verifier, _, server) = verifier().await;
+        server.reset().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(matches!(
+            verifier.key("missing").await,
+            Err(IdentityError::Unavailable)
+        ));
+        assert!(verifier.key("another-missing").await.is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -854,24 +961,41 @@ mod tests {
         );
         assert!(authenticate(&auth, &previous).await.is_ok());
 
-        for (header_name, value) in [
-            (header::HOST, "other:8000"),
-            (header::ORIGIN, "https://other.test"),
-            (header::AUTHORIZATION, "Bearer wrong"),
-            (header::AUTHORIZATION, CURRENT_BEARER),
+        for (header_name, value, reason) in [
+            (header::HOST, "other:8000", IngressFailure::InvalidHost),
+            (
+                header::ORIGIN,
+                "https://other.test",
+                IngressFailure::InvalidOrigin,
+            ),
+            (
+                header::AUTHORIZATION,
+                "Bearer wrong",
+                IngressFailure::InvalidBearer,
+            ),
+            (
+                header::AUTHORIZATION,
+                CURRENT_BEARER,
+                IngressFailure::InvalidBearer,
+            ),
         ] {
             let mut invalid = valid.clone();
             invalid.insert(header_name, HeaderValue::from_static(value));
-            assert!(authenticate(&auth, &invalid).await.is_err());
+            let result = authenticate(&auth, &invalid).await;
+            assert_eq!(result.expect_err("rejected login"), reason);
         }
-        for missing in [
-            header::HOST,
-            header::AUTHORIZATION,
-            axum::http::HeaderName::from_static("x-mcp-identity"),
+        for (missing, reason) in [
+            (header::HOST, IngressFailure::InvalidHost),
+            (header::AUTHORIZATION, IngressFailure::InvalidBearer),
+            (
+                axum::http::HeaderName::from_static("x-mcp-identity"),
+                IngressFailure::MissingIdentity,
+            ),
         ] {
             let mut invalid = valid.clone();
             invalid.remove(missing);
-            assert!(authenticate(&auth, &invalid).await.is_err());
+            let result = authenticate(&auth, &invalid).await;
+            assert_eq!(result.expect_err("rejected login"), reason);
         }
     }
 }

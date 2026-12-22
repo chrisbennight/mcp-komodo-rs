@@ -6,8 +6,14 @@ names are unchanged; containers still run `/komodo-mcp-rs`.
 ## Validation
 
 GitHub Actions runs the Rust and documentation checks listed in
-[the development instructions](../README.md#development). Pull requests then
-build the source image and check its liveness endpoint without access to Komodo
+[the development instructions](../CONTRIBUTING.md#build-and-check). Checks select
+the changed inputs: Markdown runs documentation checks, test changes run Rust
+checks, dependency changes run the dependency gate, and runtime or packaging
+changes build and check the image. Manual runs and version tags select all checks.
+Missing Git history fails selection. The existing check names remain required;
+a successful job can report that its costly steps were skipped.
+
+Pull requests with image inputs build the source image and check its liveness endpoint without access to Komodo
 or the gateway. The smoke container has no network, published port, or real
 credentials. A healthy result confirms liveness, not upstream connectivity.
 
@@ -23,24 +29,37 @@ require one. Do not put credentials in a mirror URL or Docker build argument.
 
 ## Container publication
 
-In `chrisbennight/mcp-komodo-rs`, pushes to `main` and version tags run the
+In `chrisbennight/mcp-komodo-rs`, pushes to `main` with image inputs and version tags run the
 source checks, build the image, and smoke it before publishing to
 `ghcr.io/chrisbennight/mcp-komodo-rs`. The publication job alone has
-`packages: write`; its registry login receives the job's `GITHUB_TOKEN` through
-stdin. Pull requests, forks, and manual validation runs do not publish.
+`packages: write`, `id-token: write`, and `attestations: write`; its registry login
+receives the job's `GITHUB_TOKEN` through stdin. Pull requests, forks, and manual
+validation runs do not publish.
+
+Jobs that build the image first switch the runner's Docker to its classic image
+store. Publication identifies the tested image by its configuration digest, which
+only the classic store reports as the local image ID; the containerd store would
+also push a multi-manifest index that publication refuses.
 
 | Source | Image tags |
 | --- | --- |
-| `main` push | `sha-<full commit SHA>` and `latest` |
+| Current `main` push | `sha-<full commit SHA>` and `latest` |
+| Older `main` push | `sha-<full commit SHA>` only |
 | `vMAJOR.MINOR.PATCH` tag | `sha-<full commit SHA>` and the exact version tag |
 | Prerelease such as `v0.2.0-rc.1` | `sha-<full commit SHA>` and the exact prerelease tag |
 
 Version tags cannot contain build metadata (`+...`) because Docker tags do not
 accept it. Version-tag builds do not move `latest`. Use a registry digest for
 an immutable deployment reference; a tag alone is not an immutability guarantee.
+The publisher reads current `main` after qualification. Older runs can publish
+their immutable reference but cannot move `latest` backwards. If a documentation
+commit advances `main` during a build, `latest` waits for the next image-relevant
+push to `main`. The tested image remains available by its immutable reference.
 Publishing several tags is not atomic. If a push fails, check the registry and
 workflow before rerunning it rather than assuming nothing was published.
 
+The image revision label identifies the full checked-out Git commit, matching
+the source revision used by the publisher and downstream image verification.
 The current workflow builds `linux/amd64` on a GitHub-hosted Ubuntu runner.
 Other platforms and standalone release binaries are not published yet.
 
@@ -53,7 +72,7 @@ their license files; see [notice provenance](../licenses/README.md).
 
 ## Dependency and image evidence
 
-The `dependencies` job runs Cargo Deny against the supported Linux target,
+When dependencies or their policy change, the `dependencies` job runs Cargo Deny against the supported Linux target,
 including development dependencies. It checks RustSec advisories, licenses,
 and source registries. Vulnerability exceptions must name the advisory and
 record why the project is unaffected or what bounded risk is accepted; there
@@ -75,8 +94,11 @@ stripped Rust binary does not expose all crate metadata to the image scanner;
 the lockfile inventory describes resolved source dependencies, including entries
 that may not be linked into the supported target. Cargo Deny supplies the
 target-aware Rust advisory gate. High and critical container findings fail the
-image job, including findings without an available fix. Review lower-severity
-findings in the full image SBOM; do not silently turn off the gate to publish.
+image job, including findings without an available fix. The only exceptions are
+the entries in `.trivyignore.yaml`, each limited to one finding and package,
+with an expiry date and a [recorded reason](security-review.md#accepted-image-finding).
+The full image SBOM still lists them. Review lower-severity findings there too;
+do not silently turn off the gate to publish.
 
 Actions retains the JSON evidence as `image-evidence-<commit SHA>` for 90 days.
 `build-record.json` records the checkout commit/tree, dirty-state flag, local
@@ -84,12 +106,43 @@ image configuration digest, and report hashes. It is unsigned build evidence,
 not a signed provenance attestation or proof that a local image was built from
 that checkout. On CI the reviewed workflow binds the sequence: build, smoke,
 scan, then publish. The image configuration digest is not the registry manifest
-digest used for pulls. Archive release evidence durably before retention expires.
+digest used for pulls. Publication resolves each pushed tag through Docker Buildx,
+reads the resulting immutable manifest, and checks that its configuration digest
+matches the tested local image. Different tag digests or an unexpected image fail
+verification without repeating a push. A verification failure can follow a
+successful push; inspect the registry before rerunning the workflow.
 
-[GitHub artifact attestations](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations)
-require Enterprise Cloud for private repositories. Signed provenance remains
-pending entitlement verification or an explicitly approved public-release path;
-this workflow does not publish private source metadata to a transparency log.
+The publication job uses the pinned official `actions/attest` action to sign
+provenance for that verified registry digest, plus a separate attestation of the
+image OS inventory. GitHub stores these attestations in its API. This repository
+is public and qualifies under current GitHub plans; signatures use public
+Sigstore infrastructure and expose build identity metadata. Private/internal
+repositories require Enterprise Cloud. See [GitHub's attestation contract](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations).
+
+The action does not push signatures to GHCR or create organization storage
+records. It retains the signed bundles for independent verification. After
+downloading dependency notices from the same workflow's test job, the publication
+job assembles `release-evidence.zip` and its SHA-256 checksum. The bundle contains
+the original scan reports, Rust notices and index, signed provenance/SBOM bundles,
+and a release record binding their hashes to the source repository, commit,
+ref, designated publication workflow, run and attempt, and immutable image
+reference. Packaging rejects mismatched source, scan, notice, or attestation
+subject data. Its subject check is not cryptographic signature verification.
+
+`release-evidence-<source SHA>-<run ID>-<run attempt>` is retained in Actions for 90 days. Attach that
+bundle and checksum to the durable version release before advertising it.
+
+After assembly succeeds, CI also retains the compact `komodo-publication.json`
+as `komodo-publication-<run ID>-<run attempt>`. It shares the unsigned index's
+validated source and workflow context and records the verified revision tag,
+manifest digest and platform. A failed or skipped assembly cannot upload this
+record, and stale output is cleared before validation. Consumers must authenticate
+the designated successful workflow run and its artifact; the unsigned record
+does not independently verify signatures or grant deployment authority. The
+original signed payloads remain intact in the archive.
+
+Provenance signatures describe the build; they do not certify absence of
+vulnerabilities or make the source lockfile inventory a list of linked crates.
 
 ## Repository setup and publication prerequisites
 
@@ -106,9 +159,9 @@ malware heuristics or replace maintainer review.
 The [initial review record](security-review.md) records the preparation
 snapshot's license assessment and individual container-finding dispositions.
 
-Repository visibility and GHCR package visibility are separate settings. Keep
-both private during preparation. Before advertising a public image, deliberately
-publish the package and verify that a user with no registry credentials can
+Repository visibility and GHCR package visibility are separate settings. The
+source repository is public; this does not prove public image access. Before
+advertising a public image, verify that a user with no registry credentials can
 pull the documented digest. Complete the source/dependency review, security
 reporting setup and runnable onboarding instructions before a public release.
 
@@ -121,10 +174,17 @@ the supported Linux container target and available access profiles accurately;
 do not imply untested operating systems or clients are supported.
 
 After the tag workflow succeeds, record the registry manifest digest and exact
-source commit in the release notes. Download both the image-evidence and
-dependency-notices artifacts for that workflow, verify the notice checksum with
-`sha256sum -c dependency-notices.sha256`, and attach the files to the durable
-GitHub release record before advertising it. Actions retention is temporary.
-Retain the full OS report and review base-image distribution obligations in
-addition to the Rust notice archive. The unsigned build record is supporting
-evidence; it is not a signed registry-digest attestation.
+source commit in the release notes. Download `release-evidence-<source SHA>-<run ID>-<run attempt>`,
+verify `sha256sum -c release-evidence.sha256`, and attach its archive and checksum
+to the durable GitHub release record before advertising it. Actions retention is
+temporary. Use the official verifier against the immutable image reference:
+
+```sh
+gh attestation verify oci://ghcr.io/chrisbennight/mcp-komodo-rs@sha256:<manifest-digest> \
+  --repo chrisbennight/mcp-komodo-rs
+```
+
+The retained Sigstore bundles also support [offline verification](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/verify-attestations-offline).
+Review the full OS report and base-image distribution obligations in addition
+to Rust notices. Actual publication and signature verification must succeed for
+the selected release; merging workflow source alone does not establish that.
