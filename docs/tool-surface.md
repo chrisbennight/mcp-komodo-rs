@@ -219,7 +219,9 @@ the current page has no local matches. Raw query operators are not accepted.
 
 `stacks_diagnostics` adds Docker status text, missing
 Compose file paths, per-service image and update signals, and deploy-vs-latest
-drift. Operation search and status preserve initiating user identity, version,
+drift. Each service's `latestImage` (`latest_image` in full search and status
+results) is null when it matches the current image or Core does not report it.
+Operation search and status preserve initiating user identity, version,
 commit data, and operation-specific data when Core supplies them. A list record may lack detail-only fields;
 use `operations_status` with its stable id for those facts. Resource target kinds
 remain open strings so new Core resource kinds retain their correlation. Command
@@ -236,14 +238,19 @@ the operation's status and other metadata. See
 [history credential fields](file-transfers.md#configuration-history).
 
 Content reads expose typed configuration and content under the bounded upstream
-response limit. `stacks_config_read` retains its summary and adds `configuration`
+response limit. `stacks_config_read` retains its summary, returns the stack's
+`description`, `basePermission`, and `updatedAt`, and adds `configuration`
 with Core's ordinary configuration fields, including placement, repository and
 account references, update settings, file dependencies, command wrappers, inline
 Compose, environment text, and pre/post-deploy commands. The nested object uses
 Core's snake_case field names. Newly supported fields are null when absent upstream;
 reported false, empty text, and empty lists remain distinct from absence. The literal
 `webhook_secret` field is excluded from this object and is reachable through its
-native-file tool. No content scanner classifies configuration text as a credential.
+native-file tool. `basePermission` is the access every user has: a level such as
+`"Read"`, or an object with `level` and `specific` permissions. `updatedAt` is
+Core's own timestamp, which it sets when a stack is created or renamed, not when
+its configuration changes.
+No content scanner classifies configuration text as a credential.
 `stacks_compose_read` returns a page of configured, latest, or deployed files, plus
 `provenance` containing cached and deployed project, commit, service, resolved
 Compose configuration, missing-file, and remote-error facts. Remote file records
@@ -256,7 +263,8 @@ deploy, and whether its secret is custom or inherited. `stacks_webhook_secret_re
 returns native file metadata for a custom token; a stack that inherits Komodo Core's shared secret
 instead reports `source: "inherited"` with `valueAvailable: false` and no file,
 and the shared token is never fetched. `stacks_logs_tail` tails container logs
-(1-5000 lines, up to 50 named services) and `operations_logs_read` returns an
+(1-5000 lines, up to 50 named services) with the `stage`, `startTs`, and `endTs`
+of the log read, and `operations_logs_read` returns an
 operation's per-stage command logs. Per-file and per-record pages are bounded,
 and results mark Core-provided content as `untrusted` without classifying sensitivity.
 
