@@ -2330,9 +2330,10 @@ mod tests {
         let server = tokio::spawn(async move {
             for request in ["RestartStack", "GetVersion", "GetVersion"] {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let mut received = [0_u8; 4096];
-                let length = stream.read(&mut received).await.unwrap();
-                assert!(String::from_utf8_lossy(&received[..length]).contains(request));
+                let mut received = Vec::new();
+                while !String::from_utf8_lossy(&received).contains(request) {
+                    assert!(stream.read_buf(&mut received).await.unwrap() > 0);
+                }
                 stream
                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nSENTINEL")
                     .await

@@ -285,7 +285,7 @@ mod tests {
         for _ in 0..2 {
             assert!(matches!(
                 client.core_2_3_or_later().await,
-                Err(crate::ApiError::IncompatibleResponse(_))
+                Err(crate::ApiError::IncompatibleResponse(reason)) if reason.contains("GetVersion")
             ));
         }
     }
