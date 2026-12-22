@@ -8,13 +8,13 @@ not scan arbitrary content for presumed secrets.
 
 ## Webhook tokens
 
-`stacks.webhook.secret.read` reports `source`, `valueAvailable`, and `file`.
+`stacks_webhook_secret_read` reports `source`, `valueAvailable`, and `file`.
 For a custom token, `file` is native MCP metadata containing a URI, name, media
 type, and size, without token bytes or transfer headers. For inheritance,
 `valueAvailable` is false and `file` is null: Core's stack API does not return
 its shared token.
 
-`stacks.webhook.secret.write` accepts an explicit source choice:
+`stacks_webhook_secret_write` accepts an explicit source choice:
 
 ```json
 {
@@ -35,12 +35,12 @@ Inline token arguments are rejected without a fallback.
 To restore inheritance, supply `"secret": {"source": "inherited"}`. This sends
 Core's inheritance representation without fetching its shared token. Neither
 choice deploys the stack. Writes are never replayed; reconcile the source with
-`stacks.webhook.status` and custom values through authorized native download.
+`stacks_webhook_status` and custom values through authorized native download.
 Core may retain submitted tokens in its configuration and operation history.
 
 ## Configuration history
 
-`operations.search`/`operations.status` return previous/current Core history.
+`operations_search`/`operations_status` return previous/current Core history.
 Ordinary TOML stays exact inline. `toml` replaces known credential values;
 `credentialFields` lists their paths; `originalFile` carries the exact original
 outside model context as `operation-before.toml` or `operation-after.toml`
@@ -53,8 +53,10 @@ Compose, and commands remain available. Custom/Ntfy text has no keyword or
 query-name scan.
 
 Both documents of every selected record are parsed before publishing files;
-only the selected page publishes originals. Invalid TOML returns a fixed error
-and numeric location without echoing bytes. Missing native support or capacity
+only the selected page publishes originals. Invalid TOML leaves operation
+metadata available and reports `formatError` with a fixed message and numeric
+location. Its `toml` is empty because no safe inline projection is available;
+the exact unparsed original is file-only. Missing native support or capacity
 sets `originalFileUnavailable`: ordinary facts remain available and credentials
 stay file-only. Core may retain credentials in configuration and history.
 

@@ -13,13 +13,32 @@ Missing newly supported fields remain null. Command reads and writes preserve
 the upstream `SystemCommand.shell_mode` setting. The dedicated webhook-token
 operation continues to use native file transfer.
 
+Container and volume reads use `ListContainers`, `InspectContainer`, `ListVolumes`
+and `InspectVolume` on Core 2.3 or later. Older versions use `ListDockerContainers`,
+`InspectDockerContainer`, `ListDockerVolumes` and `InspectDockerVolume`.
+[Core 2.3.3 Docker reads](https://github.com/moghtech/komodo/blob/780ac68b992094a9fccd5fffb760e0c84fd3c3d1/bin/core/src/api/read/docker.rs)
+use cached lists and direct inspections. Container inspection requires inspect
+permission. See [Docker request definitions](https://github.com/moghtech/komodo/blob/780ac68b992094a9fccd5fffb760e0c84fd3c3d1/client/core/rs/src/api/read/docker.rs).
+
 Network reads follow the documented Core 2.3 request rename:
 [`ListNetworks` and `InspectNetwork`](https://github.com/moghtech/komodo/blob/780ac68b992094a9fccd5fffb760e0c84fd3c3d1/client/core/rs/src/api/read/docker.rs).
 Core releases before 2.3 use `ListDockerNetworks` and `InspectDockerNetwork`.
 The adapter selects the named request after reading Core's version; an
-unparseable version fails explicitly. Loopback tests verify both release forms
+unparseable version fails explicitly. Network request selection and inventory pagination share version
+metadata across client clones for one minute, coordinating concurrent refreshes;
+an upgrade is observed after expiration. `system_status` still makes a fresh
+version request to establish reachability. Loopback tests verify both release forms
 and the fields in the
 [Core 2.3.3 network model](https://github.com/moghtech/komodo/blob/780ac68b992094a9fccd5fffb760e0c84fd3c3d1/client/core/rs/src/entities/docker/network.rs).
+
+Inventory searches use the native positive-limit pagination introduced by
+[Core 2.3](https://github.com/moghtech/komodo/blob/v2.3.3/client/core/rs/src/api/read/stack.rs).
+Older Core uses a bounded complete-inventory request on page zero; later pages
+are explicitly unsupported. Stable ObjectId selectors use the shared exact
+names/ids filter on both release forms. Newer Core name selectors use escaped,
+case-insensitive terms with local exact-match and ambiguity checks; older Core
+retains the legacy bounded name search. The shared transport body cap still
+applies to every response, including a single unusually large resource.
 
 Core uses `mogh_error` 1.0.4 for HTTP failures. Its
 [`Serror` source](https://docs.rs/mogh_error/1.0.4/src/mogh_error/serror.rs.html)
@@ -32,7 +51,9 @@ The client sends the documented envelope form to `/read`, `/write`, and
 Reads and typed writes (`UpdateStack`, `WriteStackFileContents`) go to `/read`
 and `/write`; action executions go to `/execute`. Response structures represent
 named typed contracts. Resource search and status include the supported Core
-list record alongside the normalized summary. Unknown new upstream fields need
+list record alongside the normalized summary by default. Caller-selected summary
+responses retain normalized facts while detail keeps the complete supported record.
+Unknown new upstream fields need
 an explicit compatibility update; presumed sensitivity does not justify excluding
 supported facts. Write responses that echo submitted configuration remain
 acknowledgments; callers use the corresponding typed read to observe state.
@@ -52,6 +73,12 @@ completion. Consumers that assumed a boolean for pending operations must use
 the explicit outcome. An unrecognized state does not establish success. A target
 correlates a resource rather than a caller. See [write reconciliation](reconciliation.md).
 
+Stack start and destroy use the Core 2.3.3
+[`StartStack` and `DestroyStack` requests](https://github.com/moghtech/komodo/blob/780ac68b992094a9fccd5fffb760e0c84fd3c3d1/client/core/rs/src/api/execute/stack.rs).
+Both pass the resolved `stack` id and `services` list. Destroy also sends
+`remove_orphans` and nullable `stop_time`. The optional `expected_server`
+check runs locally against the placement reported in the stack list.
+
 Stack stop uses the pinned upstream
 [`StopStack` request](https://github.com/moghtech/komodo/blob/20b9d16d4bbab934c6274477c68b032bae4b61b9/client/core/rs/src/api/execute/stack.rs)
 with `stack` set to the resolved resource id, `services: []` to stop all
@@ -64,17 +91,23 @@ state fields, update pagination, operation receipt id encoding, and API-key
 headers against the exact target tag. Loopback wire tests should verify retained
 facts and literal credential boundaries using synthetic values.
 
-The MCP protocol version is `2025-11-25`, served through stateless Streamable
-HTTP at `/mcp`, or local stdio with `--stdio`. The stdio integration
-test launches the real executable, negotiates this protocol version, lists tools,
-and checks status and content reads without admin credentials and excluded mutations against a loopback fake Core.
+The server supports MCP `2025-11-25`, negotiated with `initialize`, and MCP
+`2026-07-28`, where each request names its protocol version in `_meta` and
+needs no `initialize`. Both are served through stateless Streamable HTTP at
+`/mcp`, or local stdio with `--stdio`. Requests for a later, unknown revision
+are refused with error `-32022`. On stdio, until `initialize` arrives, every
+request other than `ping` must name its protocol version; any other request
+ends the session without a reply. The stdio
+integration tests launch the real executable, use both protocol versions, list
+tools, and check status and content reads without admin credentials and
+excluded mutations against a loopback fake Core.
 
 | Component | Supported contract | Evidence |
 | --- | --- | --- |
 | Komodo Core | 2.1.2 request/response shapes | Loopback wire tests; no live deployment certification |
 | Resource and operation metadata | 2.1.2 and 2.3.3 list/detail fields | Version-pinned source comparison and loopback metadata regressions |
 | Network reads | Versioned 2.1.2 and 2.3.3 named requests and typed addressing facts | Loopback wire tests and MCP discovery, detail, and pagination regressions |
-| MCP | 2025-11-25 | Pinned rmcp SDK and binary stdio integration test |
+| MCP | 2025-11-25 and 2026-07-28 | Pinned rmcp SDK, HTTP router tests and binary stdio integration tests for both versions |
 | HTTP access | Gateway bearer plus verified identity JWT | Production-router status call with loopback JWKS/Core and rejected bearer/JWT tests |
 | Local access | Selected stdio capability profile, process-owner trust | Binary initialization, discovery, content read and mutation denial tests |
 | Container build target | Linux amd64 | Source-image liveness smoke test |

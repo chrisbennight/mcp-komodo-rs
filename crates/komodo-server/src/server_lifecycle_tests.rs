@@ -21,6 +21,9 @@ use wiremock::{
 
 use super::{build_router, tests::settings};
 
+#[path = "migration_tests.rs"]
+mod migration;
+
 struct Fixture {
     upstream: MockServer,
     router: Router,
@@ -35,6 +38,11 @@ impl Fixture {
 
     async fn with_administrative_credentials(timeout: Duration, include_admin: bool) -> Self {
         let upstream = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"type":"GetVersion"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"version":"2.3.3"})))
+            .mount(&upstream)
+            .await;
         let signing = SigningKey::from_bytes(&[7; 32]);
         Mock::given(method("GET"))
             .and(path("/jwks"))
@@ -157,6 +165,37 @@ impl Fixture {
             .filter(|request| request.method == "POST")
             .map(|request| serde_json::from_slice(&request.body).unwrap())
             .collect()
+    }
+}
+
+#[tokio::test]
+async fn native_file_authorization_accepts_mcp_2026_07_28_requests() {
+    let fixture = Fixture::new(Duration::from_secs(2)).await;
+    for (transports, authorized) in [(json!(["http"]), true), (json!(["https"]), false)] {
+        let mut request = fixture.request("unused", &json!({})).map(|_| {
+            Body::from(
+                json!({"jsonrpc":"2.0","id":1,"method":"files/authorizeUpload","params":{
+                    "size":13,
+                    "_meta":{
+                        "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities":{"files":{
+                            "upload":true,"download":true,"transports":transports
+                        }}
+                    }
+                }})
+                .to_string(),
+            )
+        });
+        let headers = request.headers_mut();
+        headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        headers.insert("mcp-method", "files/authorizeUpload".parse().unwrap());
+        let response = fixture.json_response(request).await;
+        assert_eq!(
+            response["result"]["upload"]["url"].is_string(),
+            authorized,
+            "{response}"
+        );
+        assert_eq!(response.get("error").is_some(), !authorized, "{response}");
     }
 }
 
@@ -366,7 +405,7 @@ async fn literal_tokens_use_authenticated_native_files_in_both_directions() {
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     let arguments = json!({"selector":"stack","secret":{"source":"custom","file":upload["file"]}});
     let written = fixture
-        .json_response(fixture.request("stacks.webhook.secret.write", &arguments))
+        .json_response(fixture.request("stacks_webhook_secret_write", &arguments))
         .await;
     assert_eq!(
         written["result"]["structuredContent"]["applied"],
@@ -374,11 +413,11 @@ async fn literal_tokens_use_authenticated_native_files_in_both_directions() {
     );
     assert!(!written.to_string().contains("fixture-write-token"));
     let replay = fixture
-        .json_response(fixture.request("stacks.webhook.secret.write", &arguments))
+        .json_response(fixture.request("stacks_webhook_secret_write", &arguments))
         .await;
     assert!(replay.get("error").is_some());
     let read = fixture
-        .json_response(fixture.request("stacks.webhook.secret.read", &json!({"selector":"stack"})))
+        .json_response(fixture.request("stacks_webhook_secret_read", &json!({"selector":"stack"})))
         .await;
     assert!(!read.to_string().contains("fixture-read-token"));
     assert_eq!(read["result"]["structuredContent"]["valueAvailable"], true);
@@ -437,7 +476,7 @@ async fn authenticated_http_content_reads_work_without_administrative_credential
     let response = fixture
         .router
         .clone()
-        .oneshot(fixture.request("stacks.environment.read", &json!({"selector":"stack"})))
+        .oneshot(fixture.request("stacks_environment_read", &json!({"selector":"stack"})))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -447,11 +486,11 @@ async fn authenticated_http_content_reads_work_without_administrative_credential
             .unwrap()
             .contains("TEST_MODE=available")
     );
-    assert_eq!(fixture.requests().await.len(), 2);
+    assert_eq!(fixture.requests().await.len(), 3);
     let response = fixture
         .router
         .clone()
-        .oneshot(fixture.request("stacks.stop", &json!({"selector":"stack"})))
+        .oneshot(fixture.request("stacks_stop", &json!({"selector":"stack"})))
         .await
         .unwrap();
     let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
@@ -462,7 +501,7 @@ async fn authenticated_http_content_reads_work_without_administrative_credential
     );
     assert_eq!(
         fixture.requests().await.len(),
-        2,
+        3,
         "a missing admin client cannot submit a mutation"
     );
 }
@@ -470,13 +509,13 @@ async fn authenticated_http_content_reads_work_without_administrative_credential
 #[tokio::test]
 async fn timeout_during_resolution_never_submits_an_action_configuration_or_file_write() {
     for (tool, arguments) in [
-        ("stacks.stop", json!({"selector":"stack"})),
+        ("stacks_stop", json!({"selector":"stack"})),
         (
-            "stacks.environment.write",
+            "stacks_environment_write",
             json!({"selector":"stack","environment":"synthetic"}),
         ),
         (
-            "stacks.file.write",
+            "stacks_file_write",
             json!({"selector":"stack","file_path":"compose.yaml","contents":"synthetic"}),
         ),
     ] {
@@ -495,8 +534,14 @@ async fn timeout_during_resolution_never_submits_an_action_configuration_or_file
         assert!(std::str::from_utf8(&body).unwrap().contains("reconcile"));
         tokio::time::sleep(Duration::from_millis(600)).await;
         let requests = fixture.requests().await;
-        assert_eq!(requests.len(), 1, "no work after the resolution read");
-        assert_eq!(requests[0]["type"], "ListStacks");
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request["type"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["GetVersion", "ListStacks"],
+            "no work after the resolution read"
+        );
     }
 }
 
@@ -508,13 +553,13 @@ async fn dropped_http_future_cancels_resolution_and_new_calls_wait_for_handler_c
         fixture
             .router
             .clone()
-            .oneshot(fixture.request("stacks.stop", &json!({"selector":"stack"}))),
+            .oneshot(fixture.request("stacks_stop", &json!({"selector":"stack"}))),
     );
     fixture.wait_for("ListStacks").await;
     let overloaded = fixture
         .router
         .clone()
-        .oneshot(fixture.request("system.status", &json!({})))
+        .oneshot(fixture.request("system_status", &json!({})))
         .await
         .unwrap();
     assert_eq!(overloaded.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -523,13 +568,13 @@ async fn dropped_http_future_cancels_resolution_and_new_calls_wait_for_handler_c
     tokio::time::sleep(Duration::from_millis(1100)).await;
     assert_eq!(
         fixture.requests().await.len(),
-        1,
+        2,
         "cancelled request cannot submit later"
     );
     let next = fixture
         .router
         .clone()
-        .oneshot(fixture.request("system.status", &json!({})))
+        .oneshot(fixture.request("system_status", &json!({})))
         .await
         .unwrap();
     assert_eq!(
@@ -550,7 +595,7 @@ async fn cancellation_after_submission_keeps_the_outcome_uncertain_and_does_not_
     let response = fixture
         .router
         .clone()
-        .oneshot(fixture.request("stacks.stop", &json!({"selector":"stack"})))
+        .oneshot(fixture.request("stacks_stop", &json!({"selector":"stack"})))
         .await
         .unwrap();
     let body = to_bytes(response.into_body(), 4096).await.unwrap();
@@ -575,7 +620,7 @@ async fn shutdown_cancels_work_and_readiness_without_disabling_liveness() {
         fixture
             .router
             .clone()
-            .oneshot(fixture.request("stacks.stop", &json!({"selector":"stack"}))),
+            .oneshot(fixture.request("stacks_stop", &json!({"selector":"stack"}))),
     );
     fixture.wait_for("ListStacks").await;
     fixture.cancellation.cancel();
@@ -599,10 +644,215 @@ async fn shutdown_cancels_work_and_readiness_without_disabling_liveness() {
     let refused = fixture
         .router
         .clone()
-        .oneshot(fixture.request("system.status", &json!({})))
+        .oneshot(fixture.request("system_status", &json!({})))
         .await
         .unwrap();
     assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
     tokio::time::sleep(Duration::from_millis(1100)).await;
-    assert_eq!(fixture.requests().await.len(), 1);
+    assert_eq!(fixture.requests().await.len(), 2);
+}
+
+#[tokio::test]
+async fn stack_facts_reach_tool_results_and_omitted_facts_are_null() {
+    let log = json!({"stage":"get log","start_ts":10,"end_ts":20});
+    for (service, detail) in [
+        (
+            json!({"service":"api","latest_image":"api:2"}),
+            json!({"description":"Public API","updated_at":30,
+                "base_permission":{"level":"Read","specific":["Logs"]}}),
+        ),
+        (json!({}), json!({"base_permission":"Read"})),
+        (json!({}), json!({})),
+    ] {
+        let fixture = Fixture::new(Duration::from_secs(3)).await;
+        let stacks = json!([{"id":"stack-1","name":"stack","type":"Stack",
+            "info":{"state":"running","services":[service]}}]);
+        for (kind, body) in [
+            ("ListStacks", &stacks),
+            ("GetStack", &detail),
+            ("GetStackLog", &log),
+        ] {
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"type":kind})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&fixture.upstream)
+                .await;
+        }
+        let image = &service["latest_image"];
+        let in_list = "/items/0/resource/info/services/0/latest_image";
+        for (tool, pointer, expected) in [
+            ("stacks_search", in_list, image),
+            ("stacks_status", &in_list["/items/0".len()..], image),
+            ("stacks_diagnostics", "/services/0/latestImage", image),
+            ("stacks_config_read", "/description", &detail["description"]),
+            (
+                "stacks_config_read",
+                "/basePermission",
+                &detail["base_permission"],
+            ),
+            ("stacks_config_read", "/updatedAt", &detail["updated_at"]),
+            ("stacks_logs_tail", "/stage", &log["stage"]),
+            ("stacks_logs_tail", "/startTs", &log["start_ts"]),
+            ("stacks_logs_tail", "/endTs", &log["end_ts"]),
+        ] {
+            let arguments = if tool == "stacks_search" {
+                json!({})
+            } else {
+                json!({"selector":"stack"})
+            };
+            let request = fixture.request(tool, &arguments);
+            let response = fixture.json_response(request).await;
+            let result = &response["result"]["structuredContent"];
+            assert_eq!(
+                result.pointer(pointer),
+                Some(expected),
+                "{tool}{pointer}: {response}"
+            );
+        }
+    }
+}
+
+async fn mock_docker_reads(fixture: &Fixture) {
+    for (request, status, response) in [
+        (
+            json!({"type":"ListServers"}),
+            200,
+            json!([
+                {"id":"s","name":"source","type":"Server","info":{"state":"Ok"}},
+                {"id":"t","name":"other","type":"Server","info":{"state":"Disabled"}}
+            ]),
+        ),
+        (
+            json!({"type":"ListContainers","params":{"server":"s"}}),
+            200,
+            json!([
+                {"name":"app","id":"a".repeat(64),"state":"running"},
+                {"name":"db","id":"b".repeat(64),"state":"exited"},
+                {"name":"old","image":"old-image","state":"exited"},
+                {"name":"gone","state":"exited"}
+            ]),
+        ),
+        (
+            json!({"type":"ListContainers","params":{"server":"t"}}),
+            200,
+            json!([]),
+        ),
+        (
+            json!({"type":"InspectContainer","params":{"server":"s","container":"a".repeat(64)}}),
+            200,
+            json!({"Id":"a".repeat(64),"Config":{"Labels":{"com.docker.compose.project":"demo"}}}),
+        ),
+        (
+            json!({"type":"InspectContainer","params":{"server":"s","container":"b".repeat(64)}}),
+            200,
+            json!({"Id":"b".repeat(64),"Config":{"Labels":{"com.docker.compose.project":"demo"}}}),
+        ),
+        (
+            json!({"type":"InspectContainer","params":{"server":"s","container":"old"}}),
+            200,
+            json!({"Name":"/old","Id":"d".repeat(64),"State":{"Status":"running"},"Config":{"Labels":{"com.docker.compose.project":"demo"}}}),
+        ),
+        (
+            json!({"type":"InspectContainer","params":{"server":"s","container":"gone"}}),
+            404,
+            json!({"error":"No such container: gone"}),
+        ),
+        (
+            json!({"type":"InspectContainer","params":{"server":"s","container":"db"}}),
+            200,
+            json!({
+                "Name":"/db","Id":"b".repeat(64),
+                "Config":{"Labels":{"owner":"team","com.docker.compose.project":"demo"},"Env":["KOMODO_MCP_GATEWAY_BEARER_CURRENT=synthetic-bearer"]},
+                "NetworkSettings":{"Networks":{"app":{"IPAddress":"10.0.0.1","DriverOpts":{"api-key":"synthetic-key"}}}}
+            }),
+        ),
+        (
+            json!({"type":"InspectVolume","params":{"server":"s","volume":"pg"}}),
+            200,
+            json!({
+                "Name":"pg","Options":{"type":"nfs","o":"rw,token=synthetic-token,api_key=synthetic-key"}
+            }),
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(body_partial_json(request))
+            .respond_with(ResponseTemplate::new(status).set_body_json(response))
+            .mount(&fixture.upstream)
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn docker_cache_evidence_and_inspection_survive_the_http_boundary() {
+    let fixture = Fixture::with_administrative_credentials(Duration::from_secs(3), false).await;
+    mock_docker_reads(&fixture).await;
+    for (server, project, offset, count, state, next) in [
+        ("source", "demo", 0, 4, json!("running"), json!(1)),
+        ("source", "demo", 1, 4, json!("exited"), json!(2)),
+        ("source", "absent", 0, 4, Value::Null, json!(1)),
+        ("source", "demo", 2, 4, Value::Null, json!(3)),
+        ("source", "demo", 3, 4, Value::Null, Value::Null),
+        ("other", "demo", 0, 0, Value::Null, Value::Null),
+    ] {
+        let page = fixture
+            .json_response(fixture.request(
+                "servers_containers_search",
+                &json!({
+                    "server":server,"compose_project":project,"window":{"limit":1,"offset":offset}
+                }),
+            ))
+            .await;
+        let out = &page["result"]["structuredContent"];
+        assert!(!page.to_string().contains("synthetic-"));
+        assert_eq!(out["observedBeforeFilter"], count);
+        if offset == 1 {
+            assert_eq!(out["items"][0]["id"], "b".repeat(64));
+        }
+        if offset == 2 {
+            assert_eq!(out["unresolved"][0]["name"], "gone");
+        } else if offset == 3 {
+            assert_eq!(out["items"], json!([]));
+            assert!(out["unresolved"][0]["id"].is_null());
+            assert_eq!(out["unresolved"][0]["inspectedId"], "d".repeat(64));
+        } else {
+            assert_eq!(out["unresolved"], json!([]));
+        }
+        assert_eq!(out["items"][0]["state"], state);
+        assert_eq!(out["itemsPage"]["nextOffset"], next);
+    }
+    let missing = fixture
+        .json_response(fixture.request(
+            "servers_containers_inspect",
+            &json!({"server":"source","container":"gone"}),
+        ))
+        .await;
+    assert!(missing.to_string().contains("No such container: gone"));
+    for (tool, args) in [
+        (
+            "servers_containers_inspect",
+            json!({"server":"source","container":"db"}),
+        ),
+        (
+            "servers_volumes_read",
+            json!({"server":"source","volume":"pg"}),
+        ),
+    ] {
+        let response = fixture.json_response(fixture.request(tool, &args)).await;
+        assert!(!response.to_string().contains("synthetic-"));
+        let out = &response["result"]["structuredContent"];
+        if tool == "servers_containers_inspect" {
+            assert_eq!(out["container"]["Config"]["Labels"]["owner"], "team");
+            assert_eq!(
+                out["container"]["NetworkSettings"]["Networks"]["app"]["IPAddress"],
+                "10.0.0.1"
+            );
+        } else {
+            assert_eq!(out["volume"]["Options"]["type"], "nfs");
+        }
+        let uri = &out["credentials"]["file"]["uri"];
+        let authorized = fixture
+            .json_response(fixture.file_request("files/authorizeDownload", json!({"uri":uri})))
+            .await;
+        assert_eq!(authorized["result"]["sensitivity"], "secret");
+    }
 }

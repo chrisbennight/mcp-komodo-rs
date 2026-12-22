@@ -36,6 +36,11 @@ source checks, build the image, and smoke it before publishing to
 receives the job's `GITHUB_TOKEN` through stdin. Pull requests, forks, and manual
 validation runs do not publish.
 
+Jobs that build the image first switch the runner's Docker to its classic image
+store. Publication identifies the tested image by its configuration digest, which
+only the classic store reports as the local image ID; the containerd store would
+also push a multi-manifest index that publication refuses.
+
 | Source | Image tags |
 | --- | --- |
 | Current `main` push | `sha-<full commit SHA>` and `latest` |
@@ -89,8 +94,11 @@ stripped Rust binary does not expose all crate metadata to the image scanner;
 the lockfile inventory describes resolved source dependencies, including entries
 that may not be linked into the supported target. Cargo Deny supplies the
 target-aware Rust advisory gate. High and critical container findings fail the
-image job, including findings without an available fix. Review lower-severity
-findings in the full image SBOM; do not silently turn off the gate to publish.
+image job, including findings without an available fix. The only exceptions are
+the entries in `.trivyignore.yaml`, each limited to one finding and package,
+with an expiry date and a [recorded reason](security-review.md#accepted-image-finding).
+The full image SBOM still lists them. Review lower-severity findings there too;
+do not silently turn off the gate to publish.
 
 Actions retains the JSON evidence as `image-evidence-<commit SHA>` for 90 days.
 `build-record.json` records the checkout commit/tree, dirty-state flag, local
