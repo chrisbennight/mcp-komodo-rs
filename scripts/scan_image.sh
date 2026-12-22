@@ -21,11 +21,13 @@ docker run --rm --user "$scanner_user" --cap-drop ALL --security-opt no-new-priv
   --cache-dir /scan/cache --scanners vuln --format cyclonedx \
   --output /scan/sbom.cdx.json
 cp "$scan_dir/sbom.cdx.json" artifacts/sbom.cdx.json
+cp .trivyignore.yaml "$scan_dir/trivyignore.yaml"
 scan_status=0
 docker run --rm --user "$scanner_user" --cap-drop ALL --security-opt no-new-privileges \
   -v "$scan_dir:/scan" "$scanner" image --input /scan/image.tar \
   --cache-dir /scan/cache --scanners vuln --format json \
-  --severity HIGH,CRITICAL --exit-code 1 --output /scan/vulnerabilities.json || scan_status=$?
+  --severity HIGH,CRITICAL --ignorefile /scan/trivyignore.yaml \
+  --exit-code 1 --output /scan/vulnerabilities.json || scan_status=$?
 if [ -f "$scan_dir/vulnerabilities.json" ]; then
   cp "$scan_dir/vulnerabilities.json" artifacts/vulnerabilities.json
 fi
