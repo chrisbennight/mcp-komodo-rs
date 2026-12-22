@@ -283,10 +283,10 @@ mod tests {
             .mount(&upstream)
             .await;
         for _ in 0..2 {
-            assert_eq!(
+            assert!(matches!(
                 client.core_2_3_or_later().await,
-                Err(crate::ApiError::IncompatibleResponse)
-            );
+                Err(crate::ApiError::IncompatibleResponse(reason)) if reason.contains("GetVersion")
+            ));
         }
     }
 

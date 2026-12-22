@@ -454,6 +454,15 @@ alongside the diagnostic. Authentication, authorization, and not-found responses
 remain distinct. Reads retry a server-unavailable response at most once; mutations
 are never replayed. A diagnostic is evidence, not permission to retry a write.
 
+When no readable response arrives, the error message carries the reason:
+
+- A failed connection includes the network error, which tells a timeout, a name
+  lookup failure, a refused connection and a certificate problem apart.
+- An unreadable response names the Komodo request and the field or position.
+- Rejected arguments name the field that is wrong, missing or unknown.
+
+These messages omit the server URL, response values and submitted values.
+
 ## Metadata ownership
 
 Standard MCP annotations describe whether an operation reads, destroys,

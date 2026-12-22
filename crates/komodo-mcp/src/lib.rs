@@ -2880,8 +2880,10 @@ fn parse<T: DeserializeOwned>(params: &CallToolRequestParams) -> Result<T, McpEr
         .arguments
         .clone()
         .map_or_else(|| Value::Object(Map::new()), Value::Object);
-    serde_json::from_value(value)
-        .map_err(|_| McpError::invalid_params("arguments do not match the advertised schema", None))
+    komodo_api::errors::decode(value).map_err(|reason| {
+        let message = format!("arguments do not match the advertised schema: {reason}");
+        McpError::invalid_params(message, None)
+    })
 }
 
 fn structured<T: Serialize>(output: T) -> Result<CallToolResult, McpError> {
@@ -3777,6 +3779,9 @@ mod tests {
                         "Name":format!("/{container}"),"Id":"b".repeat(64)
                     }))
                     .unwrap());
+                }
+                if container == "short-id" {
+                    return Ok(serde_json::from_value(json!({"Id":"abc"})).unwrap());
                 }
                 if container == "older" {
                     return Ok(serde_json::from_value(
@@ -5425,10 +5430,13 @@ mod tests {
             json!({"server":"mini","container":"cccccccccccc"}),
             json!({"server":"mini","container":"e".repeat(64)}),
             json!({"server":"mini","container":"gone"}),
+            json!({"server":"mini","container":"short-id"}),
         ] {
             let req = CallToolRequestParams::new("servers_containers_destroy")
                 .with_arguments(arguments(&input));
-            handler.dispatch(&req).await.unwrap_err();
+            let error = handler.dispatch(&req).await.unwrap_err();
+            let names_id = error.message.contains("`Id` is not a full container ID");
+            assert_eq!(names_id, input["container"] == "short-id");
         }
         assert_eq!(admin.attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
@@ -5436,7 +5444,7 @@ mod tests {
     #[tokio::test]
     async fn uncertain_container_removal_identifies_the_server_without_retry() {
         let admin = Arc::new(FakeApi {
-            failure: Some(ApiError::Unavailable),
+            failure: Some(ApiError::Unavailable("connection refused".into())),
             ..FakeApi::default()
         });
         let handler = KomodoMcp::new(Arc::new(FakeApi::default()), admin.clone());
@@ -5596,9 +5604,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejected_arguments_are_named_without_their_values() {
+        for (name, input, reason) in [
+            (
+                "stacks_environment_write",
+                json!({"environment":"private-sentinel"}),
+                "missing field `selector` (path `.`)",
+            ),
+            (
+                "stacks_status",
+                json!({"selector":"stack-1","window":"private-sentinel"}),
+                "unknown field `window`, expected `selector` or `projection` (path `window`)",
+            ),
+            (
+                "stacks_config_patch",
+                json!({"selector":"stack-1","files_on_host":"private-sentinel"}),
+                "wrong type or value (path `files_on_host`)",
+            ),
+            (
+                "stacks_compose_read",
+                json!({"selector":"stack-1","source":"private-sentinel"}),
+                "wrong type or value (path `source`)",
+            ),
+            (
+                "stacks_compose_read",
+                json!({"selector":"stack-1","window":{"offset":"private-sentinel"}}),
+                "wrong type or value (path `window.offset`)",
+            ),
+            (
+                "stacks_webhook_secret_write",
+                json!({"selector":"stack-1","secret":{"source":"private-sentinel"}}),
+                "wrong type or value (path `secret.source`)",
+            ),
+        ] {
+            let request = CallToolRequestParams::new(name).with_arguments(arguments(&input));
+            let error = handler().dispatch(&request).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+            assert_eq!(
+                error.message,
+                format!("arguments do not match the advertised schema: {reason}")
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn invalid_reads_fail_before_any_upstream_request_even_during_an_outage() {
         let read = Arc::new(FakeApi {
-            read_failure: Some(ApiError::Unavailable),
+            read_failure: Some(ApiError::Unavailable("connection refused".into())),
             ..FakeApi::default()
         });
         let handler = KomodoMcp::new(read.clone(), Arc::new(FakeApi::default()));
@@ -5675,10 +5727,9 @@ mod tests {
         let valid = CallToolRequestParams::new("servers_search").with_arguments(arguments(
             &json!({"query":"é".repeat(64), "limit":50, "offset":10000}),
         ));
-        assert_eq!(
-            handler.dispatch(&valid).await.unwrap_err().code,
-            ErrorCode::INTERNAL_ERROR
-        );
+        let error = handler.dispatch(&valid).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::INTERNAL_ERROR);
+        assert!(error.message.contains("connection refused"));
         assert_eq!(
             read.read_attempts.load(std::sync::atomic::Ordering::SeqCst),
             1,
@@ -6662,7 +6713,7 @@ mod tests {
             ),
         ] {
             let admin = Arc::new(FakeApi {
-                failure: Some(ApiError::Unavailable),
+                failure: Some(ApiError::Unavailable("connection refused".into())),
                 ..FakeApi::default()
             });
             let handler = KomodoMcp::new(Arc::new(FakeApi::default()), admin.clone())
@@ -6677,6 +6728,7 @@ mod tests {
             assert_eq!(encoded["data"]["reconcileWith"], read, "{name}");
             assert_eq!(encoded["data"]["target"], "stack-1");
             assert_eq!(encoded["data"]["retrySafe"], false);
+            assert!(error.message.contains("connection refused"));
             assert!(!encoded.to_string().contains("private-sentinel"));
             assert_eq!(admin.attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
         }

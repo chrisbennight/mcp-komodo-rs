@@ -85,10 +85,11 @@ impl KomodoMcp {
             .container(&server, &input.container)
             .await
             .map_err(|error| self.api_error(error))?;
-        let id = record
-            .id
-            .filter(|value| full_id(value))
-            .ok_or_else(|| self.api_error(komodo_api::ApiError::IncompatibleResponse))?;
+        let id = record.id.filter(|value| full_id(value)).ok_or_else(|| {
+            self.api_error(komodo_api::ApiError::IncompatibleResponse(
+                "container inspection: `Id` is not a full container ID".into(),
+            ))
+        })?;
         let matches = if full_id(&input.container) {
             id == input.container
         } else {

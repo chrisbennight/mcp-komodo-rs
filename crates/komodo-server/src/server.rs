@@ -186,44 +186,44 @@ mod tests {
 
     impl KomodoApi for UnavailableApi {
         fn version(&self) -> ApiFuture<'_, String> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
         fn servers(&self) -> ApiFuture<'_, Vec<ResourceListItem<ServerInfo>>> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
         fn containers<'a>(
             &'a self,
             _server: &'a str,
         ) -> ApiFuture<'a, Vec<komodo_api::docker::ContainerListItem>> {
-            Box::pin(async move { Err(ApiError::Unavailable) })
+            Box::pin(async move { Err(ApiError::Unavailable(String::new())) })
         }
         fn container<'a>(
             &'a self,
             _server: &'a str,
             _container: &'a str,
         ) -> ApiFuture<'a, komodo_api::docker::Container> {
-            Box::pin(async move { Err(ApiError::Unavailable) })
+            Box::pin(async move { Err(ApiError::Unavailable(String::new())) })
         }
         fn volumes<'a>(
             &'a self,
             _server: &'a str,
         ) -> ApiFuture<'a, Vec<komodo_api::docker::VolumeListItem>> {
-            Box::pin(async move { Err(ApiError::Unavailable) })
+            Box::pin(async move { Err(ApiError::Unavailable(String::new())) })
         }
         fn volume<'a>(
             &'a self,
             _server: &'a str,
             _volume: &'a str,
         ) -> ApiFuture<'a, komodo_api::docker::Volume> {
-            Box::pin(async move { Err(ApiError::Unavailable) })
+            Box::pin(async move { Err(ApiError::Unavailable(String::new())) })
         }
         fn networks<'a>(
             &'a self,
             _server: &'a str,
         ) -> ApiFuture<'a, Vec<komodo_api::networks::NetworkListItem>> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
         fn network<'a>(
@@ -231,35 +231,35 @@ mod tests {
             _server: &'a str,
             _network: &'a str,
         ) -> ApiFuture<'a, komodo_api::networks::Network> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
         fn stacks(&self) -> ApiFuture<'_, Vec<ResourceListItem<StackInfo>>> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
         fn deployments(&self) -> ApiFuture<'_, Vec<ResourceListItem<DeploymentInfo>>> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
         fn builds(&self) -> ApiFuture<'_, Vec<ResourceListItem<BuildInfo>>> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
         fn repos(&self) -> ApiFuture<'_, Vec<ResourceListItem<RepoInfo>>> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
         fn operations(&self, _page: u32) -> ApiFuture<'_, OperationPage> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
         fn update<'a>(&'a self, _operation_id: &'a str) -> ApiFuture<'a, OperationItem> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
         fn stack_detail<'a>(&'a self, _selector: &'a str) -> ApiFuture<'a, StackDetail> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
         fn stack_log<'a>(
@@ -269,11 +269,11 @@ mod tests {
             _tail: u64,
             _timestamps: bool,
         ) -> ApiFuture<'a, Log> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
         fn update_logs<'a>(&'a self, _operation_id: &'a str) -> ApiFuture<'a, Vec<Log>> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
         fn update_stack<'a>(
@@ -281,7 +281,7 @@ mod tests {
             _id: &'a str,
             _patch: &'a StackConfigPatch,
         ) -> ApiFuture<'a, ()> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
         fn write_stack_file<'a>(
@@ -290,7 +290,7 @@ mod tests {
             _file_path: &'a str,
             _contents: &'a str,
         ) -> ApiFuture<'a, MutationReceipt> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
         fn destroy_container<'a>(
@@ -300,7 +300,7 @@ mod tests {
             _: Option<komodo_api::TerminationSignal>,
             _: Option<u32>,
         ) -> ApiFuture<'a, MutationReceipt> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
         fn execute<'a>(
@@ -308,7 +308,7 @@ mod tests {
             _action: Action,
             _selector: &'a str,
         ) -> ApiFuture<'a, MutationReceipt> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
     }
 
