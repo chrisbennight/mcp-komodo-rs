@@ -3780,6 +3780,9 @@ mod tests {
                     }))
                     .unwrap());
                 }
+                if container == "short-id" {
+                    return Ok(serde_json::from_value(json!({"Id":"abc"})).unwrap());
+                }
                 if container == "older" {
                     return Ok(serde_json::from_value(
                         json!({"Name":"/older","Id":"d".repeat(64)}),
@@ -5427,10 +5430,13 @@ mod tests {
             json!({"server":"mini","container":"cccccccccccc"}),
             json!({"server":"mini","container":"e".repeat(64)}),
             json!({"server":"mini","container":"gone"}),
+            json!({"server":"mini","container":"short-id"}),
         ] {
             let req = CallToolRequestParams::new("servers_containers_destroy")
                 .with_arguments(arguments(&input));
-            handler.dispatch(&req).await.unwrap_err();
+            let error = handler.dispatch(&req).await.unwrap_err();
+            let names_id = error.message.contains("`Id` is not a full container ID");
+            assert_eq!(names_id, input["container"] == "short-id");
         }
         assert_eq!(admin.attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
     }

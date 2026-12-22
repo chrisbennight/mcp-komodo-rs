@@ -69,6 +69,8 @@ mod tests {
         for (page, items) in [
             (0, vec![item(id, "application"); PAGE_SIZE]),
             (1, vec![item("last", "last")]),
+            (2, vec![item(id, "application"); PAGE_SIZE + 1]),
+            (u32::MAX, vec![item(id, "application"); PAGE_SIZE]),
         ] {
             Mock::given(body_json(json!({"type":"ListStacks","params":{"query":{},"page":page,"limit":PAGE_SIZE,"sort_by":"Name","sort_desc":false}})))
                 .respond_with(ResponseTemplate::new(200).set_body_json(items)).expect(1).mount(&server).await;
@@ -91,6 +93,16 @@ mod tests {
             .unwrap();
         assert_eq!(last.items[0].id, "last");
         assert_eq!(last.next_page, None);
+        for (page, reason) in [
+            (2, "ListStacks: more than 100 items in one page"),
+            (u32::MAX, "ListStacks: no page number left"),
+        ] {
+            let result = client.stacks_inventory(InventoryRequest::Page(page)).await;
+            assert_eq!(
+                result.unwrap_err(),
+                ApiError::IncompatibleResponse(reason.into())
+            );
+        }
     }
 
     #[tokio::test]
