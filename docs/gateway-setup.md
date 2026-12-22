@@ -114,7 +114,8 @@ use. Test mutations only against disposable resources. Follow
 never automatically repeat a timed-out write.
 
 An HTTP 403 from `/mcp` indicates a rejected Origin. An HTTP 401 can indicate a Host mismatch, bearer mismatch,
-unverifiable identity token, stale timestamps, or JWKS failure. Inspect the
+unverifiable identity token, stale timestamps, or JWKS failure. The server log
+[names the reason](configuration.md#rejected-gateway-logins). Inspect the
 configuration names and clock synchronization without logging tokens. A Komodo
 authentication/permission error after a valid MCP call concerns the upstream
 service user. A healthy process does not rule out either problem.
