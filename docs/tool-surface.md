@@ -29,7 +29,8 @@ Additional read-only tools for stack configuration and content:
 
 - `stacks_config_read` — complete ordinary configuration and a compatibility summary;
 - `stacks_compose_read` — Compose contents for a configured, latest, or deployed source,
-  plus the resolved deployed configuration, which can contain environment values;
+  plus the resolved deployed configuration when Core reports it, which can contain
+  environment values;
 - `stacks_environment_read` and `stacks_commands_read`;
 - `stacks_webhook_secret_read`;
 - `stacks_logs_tail` and `operations_logs_read`; and

@@ -301,7 +301,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
     read_spec(
         ToolKind::StacksComposeRead,
         "stacks_compose_read",
-        "Read one stack's Compose file contents for a chosen source: configured, latest, or deployed. Returns file paths and full contents, plus provenance. For every source, provenance includes the resolved deployed Compose configuration, which can contain substituted environment values, including credentials. Excludes the webhook secret field.",
+        "Read one stack's Compose file contents for a chosen source: configured, latest, or deployed. Returns file paths and full contents, plus provenance. For every source, provenance includes the resolved deployed Compose configuration when Core reports it; that text can contain substituted environment values, including credentials. Excludes the webhook secret field.",
     ),
     read_spec(
         ToolKind::StacksEnvironmentRead,
