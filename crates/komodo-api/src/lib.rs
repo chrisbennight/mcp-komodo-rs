@@ -98,10 +98,10 @@ pub enum ApiError {
     Forbidden,
     #[error("the requested Komodo resource was not found")]
     NotFound,
-    #[error("Komodo is temporarily unavailable")]
-    Unavailable,
-    #[error("Komodo returned an incompatible response")]
-    IncompatibleResponse,
+    #[error("the Komodo request failed: {0}")]
+    Unavailable(String),
+    #[error("Komodo returned an incompatible response to {0}")]
+    IncompatibleResponse(String),
     #[error("Komodo response exceeded the configured bound")]
     ResponseTooLarge,
     #[error("inventory pagination requires Komodo Core 2.3 or later; use page zero on older Core")]
@@ -118,7 +118,7 @@ impl ApiError {
     pub fn mutation_outcome_unknown(&self) -> bool {
         matches!(
             self,
-            Self::Unavailable | Self::IncompatibleResponse | Self::ResponseTooLarge
+            Self::Unavailable(_) | Self::IncompatibleResponse(_) | Self::ResponseTooLarge
         ) || matches!(self, Self::Upstream(failure) if !matches!(failure.status, 401 | 403 | 404))
     }
 
@@ -828,8 +828,10 @@ impl Client {
         if let Some(version) = cached.as_ref().filter(|v| v.expires_at > Instant::now()) {
             return Ok(version.at_least_2_3);
         }
-        let at_least_2_3 = networks::uses_current_names(&self.version().await?)
-            .ok_or(ApiError::IncompatibleResponse)?;
+        let at_least_2_3 =
+            networks::uses_current_names(&self.version().await?).ok_or_else(|| {
+                ApiError::IncompatibleResponse("GetVersion: unrecognized version number".into())
+            })?;
         *cached = Some(CachedCoreVersion {
             at_least_2_3,
             expires_at: Instant::now() + CORE_VERSION_CACHE_TTL,
@@ -847,7 +849,7 @@ impl Client {
         match self.post_once(family, variant, &params).await {
             Err(error)
                 if retry_read
-                    && (matches!(&error, ApiError::Unavailable)
+                    && (matches!(&error, ApiError::Unavailable(_))
                         || matches!(&error, ApiError::Upstream(failure) if matches!(failure.status, 500..=599))) =>
             {
                 self.post_once(family, variant, &params).await
@@ -874,7 +876,7 @@ impl Client {
             .json(&json!({ "type": variant, "params": params }))
             .send()
             .await
-            .map_err(|_| ApiError::Unavailable)?;
+            .map_err(errors::unavailable)?;
 
         let status = response.status();
         let mut bytes = Vec::new();
@@ -891,7 +893,7 @@ impl Client {
                         ),
                     )));
                 }
-                Err(_) => return Err(ApiError::Unavailable),
+                Err(error) => return Err(errors::unavailable(error)),
             };
             if bytes.len().saturating_add(chunk.len()) > MAXIMUM_RESPONSE_BYTES {
                 if !status.is_success() {
@@ -929,7 +931,14 @@ impl Client {
                 ),
             )));
         }
-        serde_json::from_slice(&bytes).map_err(|_| ApiError::IncompatibleResponse)
+        let mut body = serde_json::Deserializer::from_slice(&bytes);
+        errors::decode(&mut body)
+            .and_then(|value| {
+                body.end()
+                    .map(|()| value)
+                    .map_err(|error| error.to_string())
+            })
+            .map_err(|reason| ApiError::IncompatibleResponse(format!("{variant}: {reason}")))
     }
 }
 
@@ -1517,13 +1526,12 @@ mod tests {
         Mock::given(method("POST")).and(path("/execute")).and(body_json(json!({
             "type":"DestroyContainer", "params":{"server":"source","container":id,"signal":null,"time":null}
         }))).respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5))).expect(1).mount(&server).await;
-        assert_eq!(
-            client(&server)
-                .destroy_container("source", &id, None, None)
-                .await
-                .unwrap_err(),
-            ApiError::Unavailable
-        );
+        let error = client(&server)
+            .destroy_container("source", &id, None, None)
+            .await
+            .unwrap_err();
+        assert!(error.mutation_outcome_unknown());
+        assert!(matches!(error, ApiError::Unavailable(cause) if cause.contains("timed out")));
     }
 
     #[tokio::test]
@@ -1543,13 +1551,10 @@ mod tests {
                 .expect(1)
                 .mount(&server)
                 .await;
-            assert_eq!(
-                client(&server)
-                    .execute(action, "stack-1")
-                    .await
-                    .unwrap_err(),
-                ApiError::Unavailable
-            );
+            assert!(matches!(
+                client(&server).execute(action, "stack-1").await,
+                Err(ApiError::Unavailable(_))
+            ));
         }
     }
 
@@ -2203,19 +2208,31 @@ mod tests {
             assert!(failure.take_credential_document().is_none());
         }
 
-        let invalid_json = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200).set_body_string("not-json"))
-            .expect(1)
-            .mount(&invalid_json)
-            .await;
-        assert_eq!(
-            client(&invalid_json)
-                .version()
-                .await
-                .expect_err("invalid JSON"),
-            ApiError::IncompatibleResponse
-        );
+        for (body, reason) in [
+            ("SENTINEL", "expected value at line 1 column 1 (path `.`)"),
+            ("[] SENTINEL", "trailing characters at line 1 column 4"),
+            (
+                r#"[{"id":"","type":"","name":"","info":{"version":null}}]"#,
+                "missing field `state` at line 1 column 53 (path `[0].info`)",
+            ),
+            (
+                r#"[{"id":"","type":"","name":"","info":{"last_built_at":"SENTINEL"}}]"#,
+                "wrong type or value at line 1 column 64 (path `[0].info.last_built_at`)",
+            ),
+        ] {
+            let unreadable = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .expect(1)
+                .mount(&unreadable)
+                .await;
+            let error = client(&unreadable).builds().await.unwrap_err();
+            assert!(error.mutation_outcome_unknown());
+            assert_eq!(
+                error.to_string(),
+                format!("Komodo returned an incompatible response to ListBuilds: {reason}")
+            );
+        }
 
         let oversized = MockServer::start().await;
         Mock::given(method("POST"))
@@ -2301,6 +2318,57 @@ mod tests {
                 Some("response body interrupted")
             );
             server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_failures_name_their_cause_and_only_reads_retry() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        // One interrupted write, then an interrupted read and its single retry.
+        let server = tokio::spawn(async move {
+            for request in ["RestartStack", "GetVersion", "GetVersion"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut received = [0_u8; 4096];
+                let length = stream.read(&mut received).await.unwrap();
+                assert!(String::from_utf8_lossy(&received[..length]).contains(request));
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nSENTINEL")
+                    .await
+                    .unwrap();
+            }
+        });
+        let connect = |host: &str| {
+            Client::new(
+                Url::parse(&format!("http://{host}/")).unwrap(),
+                Credentials::new("read-key".into(), "read-secret".into()).unwrap(),
+                Duration::from_secs(2),
+            )
+            .unwrap()
+        };
+        let client = connect(&address.to_string());
+        let write = client.execute(Action::RestartStack, "stack-1").await;
+        let read = client.version().await;
+        let finished = tokio::time::timeout(Duration::from_secs(5), server).await;
+        finished.expect("every expected request").unwrap();
+        let refused = client.version().await;
+        // A label over 63 bytes fails in the local resolver without a DNS query.
+        let host = "a".repeat(64);
+        let lookup = connect(&host).version().await;
+        for (error, cause) in [
+            (write.unwrap_err(), "end of file before message length"),
+            (read.unwrap_err(), "end of file before message length"),
+            (refused.unwrap_err(), "Connection refused"),
+            (lookup.unwrap_err(), "dns error"),
+        ] {
+            assert!(matches!(error, ApiError::Unavailable(_)));
+            assert!(error.mutation_outcome_unknown());
+            let text = error.to_string();
+            assert!(text.contains(cause), "{text}");
+            for absent in ["read-key", "read-secret", "SENTINEL", "http://", &host] {
+                assert!(!text.contains(absent), "{text}");
+            }
         }
     }
 

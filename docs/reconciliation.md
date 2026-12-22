@@ -36,7 +36,8 @@ ambiguous, leave removal unconfirmed and investigate before another submission.
 
 An uncertain upstream mutation error includes `outcome: "unknown"`,
 `retrySafe: false`, the resolved stable `target`, and a `reconcileWith` tool
-name. It never includes submitted configuration, paths, commands or secrets.
+name. Its message ends with the cause, such as a timeout or an unreadable field.
+It never includes submitted configuration, paths, commands or secrets.
 The error also sets `operatorVerificationRequired: true`: the suggested read
 is evidence for an operator, not an automatic authorization to retry.
 A regular upstream lookup error while resolving a selector occurs before the

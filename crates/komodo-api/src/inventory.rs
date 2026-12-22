@@ -311,10 +311,14 @@ impl Client {
             json!({"query":query,"page":page,"limit":PAGE_SIZE,"sort_by":"Name","sort_desc":false}), true,
         ).await?;
         if items.len() > PAGE_SIZE {
-            return Err(ApiError::IncompatibleResponse);
+            return Err(ApiError::IncompatibleResponse(format!(
+                "{variant}: more than {PAGE_SIZE} items in one page"
+            )));
         }
         let next_page = if items.len() == PAGE_SIZE {
-            Some(page.checked_add(1).ok_or(ApiError::IncompatibleResponse)?)
+            Some(page.checked_add(1).ok_or_else(|| {
+                ApiError::IncompatibleResponse(format!("{variant}: no page number left"))
+            })?)
         } else {
             None
         };

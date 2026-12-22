@@ -89,4 +89,7 @@ outcome. An upstream mutation error names the resolved target and relevant read
 tool without echoing submitted values. Request-lifetime errors can instead lack
 a target or receipt and conservatively require reconciliation. Follow the
 [operation-specific reconciliation guide](reconciliation.md) instead of
-replaying the intent. Upstream response bodies are never returned as errors.
+replaying the intent. Errors Komodo reports are returned as untrusted
+[diagnostics](tool-surface.md#upstream-failure-details). Errors this server
+raises for a failed connection, an unreadable response, or rejected arguments
+name the cause without repeating the response or the submitted values.
