@@ -28,7 +28,8 @@ Read-only tools:
 Additional read-only tools for stack configuration and content:
 
 - `stacks_config_read` — complete ordinary configuration and a compatibility summary;
-- `stacks_compose_read` — Compose contents for a configured, latest, or deployed source;
+- `stacks_compose_read` — Compose contents for a configured, latest, or deployed source,
+  plus the resolved deployed configuration, which can contain environment values;
 - `stacks_environment_read` and `stacks_commands_read`;
 - `stacks_webhook_secret_read`;
 - `stacks_logs_tail` and `operations_logs_read`; and
@@ -253,10 +254,11 @@ its configuration changes.
 No content scanner classifies configuration text as a credential.
 `stacks_compose_read` returns a page of configured, latest, or deployed files, plus
 `provenance` containing cached and deployed project, commit, service, resolved
-Compose configuration, missing-file, and remote-error facts. Remote file records
-also retain their service dependencies and required action. `stacks_environment_read`
-and `stacks_commands_read` return environment text and pre/post-deploy commands;
-commands retain Core's shell-mode setting. Command writes accept optional
+Compose configuration, missing-file, and remote-error facts. For every source, the
+resolved configuration can contain substituted environment values, including
+credentials. Remote file records also retain their service dependencies and
+required action. `stacks_environment_read` and `stacks_commands_read` return
+environment text and pre/post-deploy commands; commands retain Core's shell-mode setting. Command writes accept optional
 `shell_mode`; omitting it uses Core's default for the replacement command.
 `stacks_webhook_status` reports whether the webhook is enabled, whether it forces
 deploy, and whether its secret is custom or inherited. `stacks_webhook_secret_read`

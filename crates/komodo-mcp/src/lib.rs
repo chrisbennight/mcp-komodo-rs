@@ -301,7 +301,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
     read_spec(
         ToolKind::StacksComposeRead,
         "stacks_compose_read",
-        "Read one stack's Compose file contents for a chosen source: configured, latest, or deployed. Returns file paths and full contents; excludes environment and the webhook secret.",
+        "Read one stack's Compose file contents for a chosen source: configured, latest, or deployed. Returns file paths and full contents, plus provenance. For every source, provenance includes the resolved deployed Compose configuration, which can contain substituted environment values, including credentials. Excludes the webhook secret field.",
     ),
     read_spec(
         ToolKind::StacksEnvironmentRead,
@@ -7577,6 +7577,12 @@ mod tests {
 
     #[tokio::test]
     async fn compose_read_selects_the_requested_source() {
+        assert!(TOOL_REGISTRY.iter().any(|spec| {
+            spec.name == "stacks_compose_read"
+                && spec
+                    .description
+                    .contains("substituted environment values, including credentials")
+        }));
         let (configured, _) = dispatch_read(
             "stacks_compose_read",
             json!({ "selector": "stack-1", "source": "configured" }),
