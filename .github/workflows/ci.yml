@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -22,13 +22,25 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Select changed components
+        id: scope
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: bash scripts/ci-scope.sh
       - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2
+        if: steps.scope.outputs.deps == 'true'
         with:
           rust-version: "1.96.0"
           arguments: --all-features --locked
           command: check
 
   test:
+    outputs:
+      image: ${{ steps.scope.outputs.image }}
+      publish: ${{ steps.scope.outputs.publish }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -41,8 +53,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
 
+      - name: Select changed components
+        id: scope
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: bash scripts/ci-scope.sh
       - name: Install the pinned Rust toolchain
+        if: steps.scope.outputs.rust == 'true' || steps.scope.outputs.image == 'true'
         run: |
           set -euo pipefail
           if ! command -v rustup >/dev/null 2>&1; then
@@ -59,22 +80,30 @@ jobs:
           rustup default "${RUST_TOOLCHAIN_VERSION}"
 
       - name: Verify formatting
+        if: steps.scope.outputs.rust == 'true'
         run: cargo fmt --all -- --check
       - name: Lint all targets
+        if: steps.scope.outputs.rust == 'true'
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Test all features
+        if: steps.scope.outputs.rust == 'true'
         run: cargo test --workspace --all-features --locked
       - name: Build documentation
+        if: steps.scope.outputs.rust == 'true'
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps --locked
       - name: Validate documentation links
+        if: steps.scope.outputs.docs == 'true'
         run: python3 scripts/check_docs.py
       - name: Test repository tooling
+        if: steps.scope.outputs.python == 'true'
         run: python3 -m unittest discover -s scripts/tests
       - name: Package dependency license notices
+        if: steps.scope.outputs.image == 'true'
         run: python3 scripts/package_notices.py
       - name: Retain dependency notices
+        if: steps.scope.outputs.image == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: dependency-notices-${{ github.sha }}
@@ -82,13 +111,14 @@ jobs:
           if-no-files-found: error
           retention-days: 90
       - name: Verify generated gateway manifest
+        if: steps.scope.outputs.rust == 'true'
         run: |
           cargo run --locked -p komodo-server -- --emit-gateway-manifest > /tmp/komodo.yaml
           grep -q '^name: komodo$' /tmp/komodo.yaml
-          grep -q '^  - name: stacks.deploy$' /tmp/komodo.yaml
+          grep -q '^  - name: stacks_deploy$' /tmp/komodo.yaml
 
   image:
-    if: github.event_name != 'push'
+    if: github.event_name != 'push' || needs.test.outputs.publish != 'true'
     needs: [test, dependencies]
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -96,12 +126,27 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Select changed components
+        id: scope
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: bash scripts/ci-scope.sh
+      # The image identity checks need Docker's classic image store; see
+      # scripts/use_classic_image_store.py.
+      - name: Use Docker's classic image store
+        if: steps.scope.outputs.image == 'true'
+        run: sudo python3 scripts/use_classic_image_store.py
       - name: Build and smoke the source image
+        if: steps.scope.outputs.image == 'true'
         run: bash scripts/test_image.sh
       - name: Scan the tested image and generate release evidence
+        if: steps.scope.outputs.image == 'true'
         run: bash scripts/scan_image.sh
       - name: Retain image inventory and scan reports
-        if: always()
+        if: (steps.scope.outputs.image == 'true') && (always())
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: image-evidence-${{ github.sha }}
@@ -110,22 +155,29 @@ jobs:
           retention-days: 90
 
   publish:
+    concurrency:
+      group: mcp-komodo-rs-image-publication
+      queue: max
+      cancel-in-progress: false
     if: >-
-      github.event_name == 'push' &&
-      github.repository == 'chrisbennight/mcp-komodo-rs' &&
-      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+      github.event_name == 'push' && github.repository == 'chrisbennight/mcp-komodo-rs' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) &&
+      needs.test.outputs.publish == 'true'
     needs: [test, dependencies]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Validate publication context
         run: python3 scripts/publish_image.py --check
+      - name: Use Docker's classic image store
+        run: sudo python3 scripts/use_classic_image_store.py
       - name: Build and smoke the source image
         run: bash scripts/test_image.sh
       - name: Scan the tested image and generate release evidence
@@ -138,7 +190,67 @@ jobs:
           path: artifacts/*.json
           if-no-files-found: error
           retention-days: 90
+      - name: Read current main before moving latest
+        if: github.ref == 'refs/heads/main'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          path: .ci/publication-main
+          persist-credentials: false
+      - name: Resolve current main
+        id: publication_source
+        if: github.ref == 'refs/heads/main'
+        run: printf 'main=%s\n' "$(git -C .ci/publication-main rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Publish the tested image
+        id: publish
         env:
+          PUBLICATION_MAIN_SHA: ${{ steps.publication_source.outputs.main }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 scripts/publish_image.py
+      - name: Attest the verified registry manifest
+        id: provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ghcr.io/chrisbennight/mcp-komodo-rs
+          subject-digest: ${{ steps.publish.outputs.image_digest }}
+          push-to-registry: false
+          create-storage-record: false
+      - name: Attest the image OS inventory
+        id: sbom
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ghcr.io/chrisbennight/mcp-komodo-rs
+          subject-digest: ${{ steps.publish.outputs.image_digest }}
+          sbom-path: artifacts/sbom.cdx.json
+          push-to-registry: false
+          create-storage-record: false
+      - name: Download notices from this workflow's validated test job
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: dependency-notices-${{ github.sha }}
+          path: artifacts
+          digest-mismatch: error
+      - name: Assemble release evidence
+        id: evidence
+        env:
+          PUBLISHED_IMAGE_DIGEST: ${{ steps.publish.outputs.image_digest }}
+          PROVENANCE_BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+          SBOM_BUNDLE: ${{ steps.sbom.outputs.bundle-path }}
+        run: python3 scripts/package_release_evidence.py
+      - name: Retain the complete release evidence bundle
+        if: steps.evidence.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-evidence-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/release-evidence.*
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Retain verified publication record
+        if: steps.evidence.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: komodo-publication-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/komodo-publication.json
+          if-no-files-found: error
+          retention-days: 90

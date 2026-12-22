@@ -7,25 +7,43 @@ Restart the process after changing configuration.
 
 ## Select a profile
 
-Start with `--stdio` for local status tools. This mode loads only the read key,
-read secret, upstream URL, and upstream timeout. It opens no listener and does
-not load admin credentials or gateway settings. The parent MCP client owns
-access to the process; see the [quickstart](quickstart.md).
+Start with `--stdio --tool-profile read-only` for local reads. This mode loads
+only the read key, read secret, upstream URL, and upstream timeout. It opens no
+listener and does not read admin credentials or gateway settings. The parent
+MCP client owns access to the process; see the [quickstart](quickstart.md).
 
 Starting without a mode flag selects the full HTTP gateway profile. All settings
 marked required below apply to that profile. Listener and gateway variables do
 not change stdio limits.
 
-| Capability | Local status-only stdio | Full HTTP gateway profile | Access boundary |
+| Capability | Local stdio | HTTP gateway | Access boundary |
 | --- | --- | --- | --- |
+| Server container and volume inventory and inspection | Available with read credentials | Available with read credentials | Core requires inspect permission on the server for container inspection. |
 | Ordinary status and search | Available | Available when admitted by the gateway | Restrict the read service user to the intended resources. |
-| Diagnostics, logs, configuration, Compose, environment, and commands | Excluded, including direct calls by name | Separately named sensitive reads | Gateway authorization must permit the specific sensitive capability. |
-| Custom webhook secret | Excluded | Governed secret read/write tools | Secret values and their source/presence metadata have different exposure rules. |
-| Deploy, restart, stop, build, cancel, and repository pull | Excluded | Named mutation tools | Gateway `komodo-admin` membership and applicable approval policy. |
-| Configuration, content, file, and webhook writes | Excluded | Typed partial intents | Administrative upstream identity, gateway authorization, and consequential-write approval. |
+| Diagnostics, logs, configuration, Compose, environment, and commands | Available with read credentials | Available with read credentials | The operator chooses disclosure and authorization policy outside this library. |
+| Literal credential values | Require a native file-transfer adapter | Native file-transfer capability | Passwords and tokens stay outside model context; source/presence metadata remains ordinary data. |
+| Deploy, restart, stack start, stack stop, stack destroy, container removal, build, cancel, and repository pull | Available in a mutating profile with an admin credential pair | Named mutation tools when admin credentials are supplied | Administrative upstream identity and operator authorization and approval policy. |
+| Configuration, content, file, and webhook writes | Available in the full profile with admin credentials; credential writes also require file transfer | Typed partial intents when admin credentials are supplied | Administrative upstream identity and operator authorization and approval policy. |
 
-The current profiles are status-only stdio and full HTTP; this table groups
-capabilities and does not imply additional selectable runtime profiles.
+Both transports default to the full capability profile. Select a smaller process-wide catalog with
+`--tool-profile status`, `--tool-profile read-only`, or `--tool-profile operations`:
+
+| Tool profile | Included capabilities |
+| --- | --- |
+| `status` | Compatibility alias for the complete read-only profile. |
+| `read-only` | All reads, including server container and volume inspection, logs, configuration, and credential file-transfer operations. |
+| `operations` | All reads plus deploy, restart, stack start, stack stop, stack destroy, container removal, build, cancel, and repository pull. |
+| `full` | Every typed read, action, and configuration write. |
+
+Stack destroy removes containers and their writable layers. See the
+[tool descriptions](tool-surface.md) before enabling this capability.
+
+Excluded tools are hidden from discovery and rejected when called directly.
+Profiles limit the whole process; they do not replace user authorization or
+approval policy. Read-only profiles never load administrative credentials.
+Other profiles load an optional admin credential pair: without it, every read
+remains available and all mutations are excluded. Supplying only one member of
+the pair is a configuration error. Stdio supports the same profile selection.
 HTTP always requires both the rotating gateway bearer and a verified identity
 JWT. A visible tool or an MCP annotation does not itself grant permission.
 For a configuration task, select the intended [write consequence](tool-surface.md#choose-the-intended-configuration-effect)
@@ -38,8 +56,8 @@ before changing values or deciding to deploy.
 | `KOMODO_MCP_UPSTREAM_URL` | `http://core:9120/` | Core base URL, with no path other than `/`, user information, query, or fragment |
 | `KOMODO_MCP_READ_API_KEY` | Required | Read service-user API key |
 | `KOMODO_MCP_READ_API_SECRET` | Required | Read service-user API secret |
-| `KOMODO_MCP_ADMIN_API_KEY` | Required in HTTP mode | Separate administrative service-user API key |
-| `KOMODO_MCP_ADMIN_API_SECRET` | Required in HTTP mode | Administrative service-user API secret |
+| `KOMODO_MCP_ADMIN_API_KEY` | Optional | Separate administrative service-user API key; used only for enabled mutations |
+| `KOMODO_MCP_ADMIN_API_SECRET` | Optional | Administrative API secret; supply both admin variables or neither |
 | `KOMODO_MCP_UPSTREAM_TIMEOUT_SECONDS` | `20` | Integer, 1–120 seconds per upstream request |
 
 Credential values must contain 1–16384 UTF-8 bytes and no CR or LF. They are
@@ -60,7 +78,10 @@ settings are not used for Komodo or JWKS requests.
 | `KOMODO_MCP_IDENTITY_ACTOR` | Required | Exact `act.sub`, 1–256 bytes, no control characters or leading/trailing whitespace; never normalized |
 
 JWKS fetches have a fixed three-second timeout, five-minute cache lifetime, and
-64 KiB response limit. Identity-token timing and claim requirements are in
+64 KiB response limit. Miss-triggered refreshes, including failed fetches, are
+limited to one attempt per thirty seconds. A fetched set remains cached even
+when the requested key is absent; published signing-key rotation is discovered
+on the next permitted refresh. Identity-token timing and claim requirements are in
 [the architecture](architecture.md#request-path). A previous bearer remains
 valid until removed from configuration and the process restarted. Generate
 bearers with a trusted secret manager or platform cryptographic random generator.
@@ -79,18 +100,22 @@ The example placeholders are not credentials to deploy.
 | `KOMODO_MCP_MAX_BODY_BYTES` | `1048576` | Integer, 1024–4194304 bytes |
 | `KOMODO_MCP_LOG_LEVEL` | `info` | Tracing EnvFilter expression restricted to the `komodo_server::diagnostics` target; cannot enable dependency logs or protocol payloads |
 
-Host and Origin lists are trimmed, lowercased, and empty entries removed. Host
+An unapproved supplied Origin receives HTTP 403. Missing or invalid gateway
+credentials receive HTTP 401. Host and Origin lists are trimmed, lowercased, and
+empty entries removed. Host
 matching is case-insensitive; incoming Origin is compared exactly to the
 normalized list. List values are not wildcards. Optional numeric values use
 their defaults when absent or blank. Most ordinary string settings are trimmed;
 credential values and the identity actor are not.
 
-HTTP diagnostics are JSON on stderr. At `info`, they report listener startup;
+HTTP diagnostics are JSON on stderr. At `info`, they report listener startup and
+[rejected gateway logins](#rejected-gateway-logins);
 `debug` and `trace` additionally report HTTP completion status and duration.
 Only the dedicated diagnostic target is eligible for output. Filter directives
 such as `rmcp=trace` cannot enable SDK messages, request URLs or headers, tool
 arguments, or upstream/result content. `off` disables diagnostics. Stdio installs
-no diagnostic subscriber and reserves stdout for protocol responses.
+no diagnostic subscriber and reserves stdout for protocol responses. An
+invalid filter expression stops startup with an error naming `KOMODO_MCP_LOG_LEVEL`.
 
 The HTTP request deadline starts at admission, before identity verification and
 body parsing, and covers resource resolution, read retries, and tool execution.
@@ -110,18 +135,48 @@ local requests, and allows up to five seconds for HTTP connections to drain.
 liveness endpoint. Readiness indicates whether this process accepts work, not
 whether Komodo is healthy.
 
+Listener addresses accept IPv4 and IPv6 IP literals without brackets. Health
+checks use the configured listener address, substituting the same address
+family's loopback address for an unspecified bind address.
+
+## Rejected gateway logins
+
+Each `/mcp` request that fails authentication, including a native file-transfer
+authorization, writes one warning: `gateway login rejected:` followed by a reason
+below, for the first check that failed. The event contains no request values. The
+HTTP response gives no reason beyond the separate 403 for an unapproved Origin.
+
+| Reason | What to check |
+| --- | --- |
+| `host is not allowed` | `KOMODO_MCP_ALLOWED_HOSTS` |
+| `origin is not allowed` | `KOMODO_MCP_ALLOWED_ORIGINS` |
+| `gateway bearer is missing or wrong` | `KOMODO_MCP_GATEWAY_BEARER_CURRENT` and the bearer the gateway sends |
+| `identity token is missing` | The gateway sends `X-MCP-Identity` |
+| `identity key server is unavailable` | `KOMODO_MCP_IDENTITY_JWKS_URL` is reachable and returns a valid key set |
+| `identity signing key is unavailable` | The key set contains the gateway's signing key. This also appears for up to thirty seconds after a failed key fetch |
+| `identity token has expired` | Clocks on both hosts, and the gateway's token lifetime |
+| `identity token has the wrong issuer` | `KOMODO_MCP_IDENTITY_ISSUER` |
+| `identity token has the wrong audience` | The gateway issues tokens for `komodo` |
+| `identity token has the wrong actor` | `KOMODO_MCP_IDENTITY_ACTOR` |
+| `identity token is invalid` | Token format, signature, and [claim and timing limits](architecture.md#request-path) |
+
 ## Command-line modes
 
 Mode flags are mutually exclusive:
 
-- `--stdio` serves the local status profile over stdin/stdout. Frames are limited
+- `--stdio` serves the selected local profile over stdin/stdout. Frames are limited
   to 64 KiB, with at most 32 pending requests. Initialization and output each
   have a 30-second deadline. See [stdio limits](quickstart.md#limits-and-failures).
 - `--emit-tools-json` prints the full standard MCP `tools/list` catalog without
-  loading runtime credentials. It includes schemas and annotations.
-- `--emit-gateway-manifest` prints a gateway-specific connection and tool-risk
-  scaffold without runtime credentials. It contains no authorization or approval
-  policy and needs gateway-computed behavior hashes before publication; see
+  loading runtime credentials. Add `--tool-profile` to inspect the selected
+  capability catalog. It includes schemas and annotations.
+- `--emit-gateway-contract-json` prints source coverage, schemas, descriptions,
+  and standard MCP annotations for the [deployment validator](gateway-setup.md#validate-deployed-catalog-coverage-and-declarations), without runtime credentials.
+- `--emit-gateway-manifest` prints a gateway-specific connection and tool-name
+  scaffold without runtime credentials; `--tool-profile` selects the same subset
+  as HTTP discovery. It leaves classification authority, authorization, and
+  approval policy to the operator. Supply the deployment's policy and complete
+  the selected gateway mode's contract review before publication; see
   [gateway deployment](gateway-setup.md#configure-the-gateway-and-server).
 - `--healthcheck` loads only host and port, performs a local `/healthz` request
   with a two-second deadline, and exits. It does not authenticate to the gateway

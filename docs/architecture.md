@@ -2,15 +2,16 @@
 
 ## Components and access profiles
 
-- `komodo-api` owns bounded HTTP transport and allowlisted upstream models.
+- `komodo-api` owns bounded HTTP transport and named typed upstream models.
 - `komodo-mcp` owns schemas, validation, dispatch, annotations, and the tool registry.
 - `komodo-server` owns process configuration, credentials, ingress authentication,
   stdio and Streamable HTTP, health checks, and catalog emission.
 
-Local `--stdio` dispatches only ordinary status tools using read credentials.
+Local `--stdio` uses the selected capability profile and upstream clients.
 The launcher controls access to the process and its environment; no HTTP listener
-or gateway identity is used. Sensitive and mutating tools are rejected even if
-called directly by name. The HTTP profile follows the request path below.
+or gateway identity is used. Every read uses read credentials; mutations require
+a selected mutating profile and separate administrative credentials. Excluded
+tools are rejected even if called by name. The HTTP transport follows the request path below.
 
 ## Request path
 
@@ -30,9 +31,11 @@ credential.
 bounds before choosing a read-only or administrative API client. `komodo-api`
 then sends one typed Komodo envelope over a proxy-free, redirect-free client.
 Responses are streaming-capped before deserialization and normalized into
-typed fields. Ordinary tools allowlist non-sensitive status fields; separately
-governed tools may return bounded sensitive content with result trust
-annotations. The caller receives `structuredContent` with the JSON text
+typed fields. Resource search and status retain normalized health summaries
+alongside complete typed list facts in `resource`; operation metadata retains
+identity and provenance reported by Core. Operators
+own disclosure and authorization policy outside the library. The caller receives
+`structuredContent` with the JSON text
 compatibility representation supplied by the MCP library.
 
 ## Network boundary
@@ -57,9 +60,10 @@ command arguments, logs, or health output. Host users with Docker inspection
 access remain inside the trusted infrastructure boundary and can inspect a
 container's environment.
 
-An explicitly authorized secret-read tool may return a stack-specific value to
-its caller. The value must not be copied into MCP or gateway logs, errors,
-metrics, approvals, or audit payloads. An inherited Core secret is reported as
+Literal password and token values use [native file transfer](file-transfers.md)
+outside model context in both directions. Tool arguments and results contain
+file metadata rather than credential bytes. Values must not be copied into MCP
+or gateway logs, errors, metrics, approvals, or audit payloads. An inherited Core secret is reported as
 unavailable because the existing Komodo API does not expose its effective
 value; the MCP server does not bypass Komodo through Infisical or direct
 control-plane access.
@@ -85,4 +89,7 @@ outcome. An upstream mutation error names the resolved target and relevant read
 tool without echoing submitted values. Request-lifetime errors can instead lack
 a target or receipt and conservatively require reconciliation. Follow the
 [operation-specific reconciliation guide](reconciliation.md) instead of
-replaying the intent. Upstream response bodies are never returned as errors.
+replaying the intent. Errors Komodo reports are returned as untrusted
+[diagnostics](tool-surface.md#upstream-failure-details). Errors this server
+raises for a failed connection, an unreadable response, or rejected arguments
+name the cause without repeating the response or the submitted values.

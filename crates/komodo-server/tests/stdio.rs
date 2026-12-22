@@ -7,7 +7,7 @@ use tokio::{
 };
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{method, path},
+    matchers::{body_partial_json, header, method, path},
 };
 
 async fn reply(reader: &mut BufReader<tokio::process::ChildStdout>) -> Value {
@@ -20,7 +20,7 @@ async fn reply(reader: &mut BufReader<tokio::process::ChildStdout>) -> Value {
 }
 
 #[tokio::test]
-async fn actual_binary_initializes_lists_and_calls_status_without_gateway_or_admin_secrets() {
+async fn actual_binary_reads_status_and_content_without_gateway_or_admin_secrets() {
     for filter in [
         "off",
         "error",
@@ -30,20 +30,47 @@ async fn actual_binary_initializes_lists_and_calls_status_without_gateway_or_adm
         "trace",
         "rmcp=trace",
     ] {
-        stdio_status_with_log_filter(filter).await;
+        stdio_reads_with_log_filter(filter, "full").await;
     }
+    stdio_reads_with_log_filter("trace", "read-only").await;
 }
 
-async fn stdio_status_with_log_filter(filter: &str) {
+#[allow(
+    clippy::too_many_lines,
+    reason = "Keep the real process initialization, reads, mutation rejection, and diagnostic checks in one scenario."
+)]
+async fn stdio_reads_with_log_filter(filter: &str, profile: &str) {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/read"))
+        .and(body_partial_json(json!({"type":"GetVersion"})))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"version":"2.1.2"})))
+        .expect(2)
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/read"))
+        .and(header("x-api-key", "synthetic-read-key"))
+        .and(body_partial_json(json!({"type":"ListStacks"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"id":"stack-1","type":"Stack","name":"stack","info":{"state":"running","services":[]}}
+        ])))
         .expect(1)
         .mount(&upstream)
         .await;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_komodo-mcp-rs"))
-        .arg("--stdio")
+    Mock::given(method("POST"))
+        .and(path("/read"))
+        .and(header("x-api-key", "synthetic-read-key"))
+        .and(body_partial_json(json!({"type":"GetStack"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "config":{"environment":"TEST_MODE=available\n"}, "info":{}
+        })))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_komodo-mcp-rs"));
+    command.args(["--stdio", "--tool-profile", profile]);
+    command
         .env_clear()
         .env("KOMODO_MCP_READ_API_KEY", "synthetic-read-key")
         .env("KOMODO_MCP_READ_API_SECRET", "synthetic-read-secret")
@@ -53,9 +80,11 @@ async fn stdio_status_with_log_filter(filter: &str) {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("start binary");
+        .kill_on_drop(true);
+    if profile == "read-only" {
+        command.env("KOMODO_MCP_ADMIN_API_KEY", "unused-incomplete-key");
+    }
+    let mut child = command.spawn().expect("start binary");
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap());
     let initialize = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
@@ -71,28 +100,49 @@ async fn stdio_status_with_log_filter(filter: &str) {
     );
     input.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n").await.unwrap();
     let catalog = reply(&mut output).await;
+    assert!(catalog["result"].get("resultType").is_none(), "{catalog}");
     let tools = catalog["result"]["tools"].as_array().expect("tools");
-    assert!(tools.iter().any(|tool| tool["name"] == "system.status"));
+    assert!(tools.iter().any(|tool| tool["name"] == "system_status"));
+    for name in [
+        "stacks_config_read",
+        "stacks_compose_read",
+        "stacks_environment_read",
+        "stacks_logs_tail",
+    ] {
+        assert!(tools.iter().any(|tool| tool["name"] == name));
+    }
     for tool in tools {
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
     }
     for (id, name) in [
-        (3, "system.status"),
-        (4, "stacks.stop"),
-        (5, "stacks.environment.read"),
+        (3, "system_status"),
+        (4, "stacks_stop"),
+        (5, "stacks_environment_read"),
     ] {
+        let args = if id == 5 {
+            json!({"selector":"stack"})
+        } else {
+            json!({})
+        };
         let call = json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
-            "params":{"name":name,"arguments":{}}});
+            "params":{"name":name,"arguments":args}});
         input
             .write_all(format!("{call}\n").as_bytes())
             .await
             .unwrap();
         let response = reply(&mut output).await;
+        assert!(response["result"].get("resultType").is_none(), "{response}");
         if id == 3 {
             assert_eq!(response["result"]["structuredContent"]["reachable"], true);
             assert_eq!(response["result"]["structuredContent"]["version"], "2.1.2");
-        } else {
+        } else if id == 4 {
             assert_eq!(response["error"]["code"], -32601);
+        } else {
+            assert!(response.get("error").is_none(), "{response}");
+            assert_eq!(
+                response["result"]["structuredContent"]["environment"],
+                "TEST_MODE=available\n"
+            );
         }
     }
     drop(input);
@@ -110,6 +160,81 @@ async fn stdio_status_with_log_filter(filter: &str) {
         .await
         .unwrap();
     assert!(diagnostics.is_empty());
+}
+
+#[tokio::test]
+async fn mcp_2026_07_28_requests_are_served_without_initialize() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/read"))
+        .and(body_partial_json(json!({"type":"GetVersion"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"version":"2.1.2"})))
+        .expect(2)
+        .mount(&upstream)
+        .await;
+    let meta = |version: &str| {
+        json!({
+            "io.modelcontextprotocol/protocolVersion":version,
+            "io.modelcontextprotocol/clientCapabilities":{}
+        })
+    };
+    let list = json!({"method":"tools/list","params":{"_meta":meta("2026-07-28")}});
+    let call = json!({"method":"tools/call","params":{
+        "name":"system_status","arguments":{},"_meta":meta("2026-07-28")}});
+    let unknown = json!({"method":"tools/list","params":{"_meta":meta("2099-01-01")}});
+    // Each order runs in a fresh process: one starts with a supported request,
+    // the other with an unknown version that is refused before the session
+    // continues.
+    for requests in [
+        [(1, list.clone()), (2, call.clone()), (3, unknown.clone())],
+        [(3, unknown), (1, list), (2, call)],
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_komodo-mcp-rs"))
+            .arg("--stdio")
+            .env_clear()
+            .env("KOMODO_MCP_READ_API_KEY", "synthetic-read-key")
+            .env("KOMODO_MCP_READ_API_SECRET", "synthetic-read-secret")
+            .env("KOMODO_MCP_UPSTREAM_URL", upstream.uri())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        for (id, mut request) in requests {
+            request["jsonrpc"] = json!("2.0");
+            request["id"] = json!(id);
+            input
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+            let response = reply(&mut output).await;
+            assert_eq!(response["id"], id, "{response}");
+            match id {
+                1 => {
+                    assert_eq!(response["result"]["resultType"], "complete", "{response}");
+                    let tools = response["result"]["tools"].as_array().expect("tools");
+                    assert!(tools.iter().any(|tool| tool["name"] == "system_status"));
+                }
+                2 => {
+                    assert_eq!(response["result"]["resultType"], "complete", "{response}");
+                    assert_eq!(
+                        response["result"]["structuredContent"],
+                        json!({"version":"2.1.2","reachable":true})
+                    );
+                }
+                _ => assert_eq!(response["error"]["code"], -32022, "{response}"),
+            }
+        }
+        drop(input);
+        let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(status.success());
+    }
 }
 
 #[tokio::test]
