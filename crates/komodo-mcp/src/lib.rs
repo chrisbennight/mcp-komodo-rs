@@ -1230,8 +1230,10 @@ struct ServiceDiagnostic {
     service: String,
     /// Image reference Komodo resolved for the service.
     image: String,
-    /// Latest image when it differs from `image`; null when it does not or when
-    /// Komodo does not report it.
+    /// Image named in the stack's latest Compose source; null when it equals
+    /// `image` or Komodo does not report it. Komodo compares the text only, and
+    /// `image` can be a local image ID, so a value here does not mean an update
+    /// exists. Use `updateAvailable` for that.
     latest_image: Option<String>,
     /// Whether a newer image is available for the service.
     update_available: bool,
