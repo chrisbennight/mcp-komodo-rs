@@ -40,6 +40,17 @@ pub struct StackConfigurationFacts {
     pub ignore_services: Option<Vec<String>>,
 }
 
+/// Core sends a bare level, or an object when specific permissions are also set.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum BasePermission {
+    Level(String),
+    WithSpecific {
+        level: String,
+        specific: Vec<String>,
+    },
+}
+
 /// Core accepts both legacy paths and structured environment-file settings.
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(untagged)]

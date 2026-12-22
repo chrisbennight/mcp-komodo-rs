@@ -652,6 +652,66 @@ async fn shutdown_cancels_work_and_readiness_without_disabling_liveness() {
     assert_eq!(fixture.requests().await.len(), 2);
 }
 
+#[tokio::test]
+async fn stack_facts_reach_tool_results_and_omitted_facts_are_null() {
+    let log = json!({"stage":"get log","start_ts":10,"end_ts":20});
+    for (service, detail) in [
+        (
+            json!({"service":"api","latest_image":"api:2"}),
+            json!({"description":"Public API","updated_at":30,
+                "base_permission":{"level":"Read","specific":["Logs"]}}),
+        ),
+        (json!({}), json!({"base_permission":"Read"})),
+        (json!({}), json!({})),
+    ] {
+        let fixture = Fixture::new(Duration::from_secs(3)).await;
+        let stacks = json!([{"id":"stack-1","name":"stack","type":"Stack",
+            "info":{"state":"running","services":[service]}}]);
+        for (kind, body) in [
+            ("ListStacks", &stacks),
+            ("GetStack", &detail),
+            ("GetStackLog", &log),
+        ] {
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"type":kind})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&fixture.upstream)
+                .await;
+        }
+        let image = &service["latest_image"];
+        let in_list = "/items/0/resource/info/services/0/latest_image";
+        for (tool, pointer, expected) in [
+            ("stacks_search", in_list, image),
+            ("stacks_status", &in_list["/items/0".len()..], image),
+            ("stacks_diagnostics", "/services/0/latestImage", image),
+            ("stacks_config_read", "/description", &detail["description"]),
+            (
+                "stacks_config_read",
+                "/basePermission",
+                &detail["base_permission"],
+            ),
+            ("stacks_config_read", "/updatedAt", &detail["updated_at"]),
+            ("stacks_logs_tail", "/stage", &log["stage"]),
+            ("stacks_logs_tail", "/startTs", &log["start_ts"]),
+            ("stacks_logs_tail", "/endTs", &log["end_ts"]),
+        ] {
+            let arguments = if tool == "stacks_search" {
+                json!({})
+            } else {
+                json!({"selector":"stack"})
+            };
+            let request = fixture.request(tool, &arguments);
+            let response = fixture.json_response(request).await;
+            let result = &response["result"]["structuredContent"];
+            assert_eq!(
+                result.pointer(pointer),
+                Some(expected),
+                "{tool}{pointer}: {response}"
+            );
+        }
+    }
+}
+
 async fn mock_docker_reads(fixture: &Fixture) {
     for (request, status, response) in [
         (
