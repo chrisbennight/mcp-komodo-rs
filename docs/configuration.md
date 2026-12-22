@@ -108,12 +108,14 @@ normalized list. List values are not wildcards. Optional numeric values use
 their defaults when absent or blank. Most ordinary string settings are trimmed;
 credential values and the identity actor are not.
 
-HTTP diagnostics are JSON on stderr. At `info`, they report listener startup;
+HTTP diagnostics are JSON on stderr. At `info`, they report listener startup and
+[rejected gateway logins](#rejected-gateway-logins);
 `debug` and `trace` additionally report HTTP completion status and duration.
 Only the dedicated diagnostic target is eligible for output. Filter directives
 such as `rmcp=trace` cannot enable SDK messages, request URLs or headers, tool
 arguments, or upstream/result content. `off` disables diagnostics. Stdio installs
-no diagnostic subscriber and reserves stdout for protocol responses.
+no diagnostic subscriber and reserves stdout for protocol responses. An
+invalid filter expression stops startup with an error naming `KOMODO_MCP_LOG_LEVEL`.
 
 The HTTP request deadline starts at admission, before identity verification and
 body parsing, and covers resource resolution, read retries, and tool execution.
@@ -136,6 +138,27 @@ whether Komodo is healthy.
 Listener addresses accept IPv4 and IPv6 IP literals without brackets. Health
 checks use the configured listener address, substituting the same address
 family's loopback address for an unspecified bind address.
+
+## Rejected gateway logins
+
+Each `/mcp` request that fails authentication, including a native file-transfer
+authorization, writes one warning: `gateway login rejected:` followed by a reason
+below, for the first check that failed. The event contains no request values. The
+HTTP response gives no reason beyond the separate 403 for an unapproved Origin.
+
+| Reason | What to check |
+| --- | --- |
+| `host is not allowed` | `KOMODO_MCP_ALLOWED_HOSTS` |
+| `origin is not allowed` | `KOMODO_MCP_ALLOWED_ORIGINS` |
+| `gateway bearer is missing or wrong` | `KOMODO_MCP_GATEWAY_BEARER_CURRENT` and the bearer the gateway sends |
+| `identity token is missing` | The gateway sends `X-MCP-Identity` |
+| `identity key server is unavailable` | `KOMODO_MCP_IDENTITY_JWKS_URL` is reachable and returns a valid key set |
+| `identity signing key is unavailable` | The key set contains the gateway's signing key. This also appears for up to thirty seconds after a failed key fetch |
+| `identity token has expired` | Clocks on both hosts, and the gateway's token lifetime |
+| `identity token has the wrong issuer` | `KOMODO_MCP_IDENTITY_ISSUER` |
+| `identity token has the wrong audience` | The gateway issues tokens for `komodo` |
+| `identity token has the wrong actor` | `KOMODO_MCP_IDENTITY_ACTOR` |
+| `identity token is invalid` | Token format, signature, and [claim and timing limits](architecture.md#request-path) |
 
 ## Command-line modes
 
