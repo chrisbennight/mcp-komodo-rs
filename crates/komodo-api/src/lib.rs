@@ -290,6 +290,9 @@ pub struct StackService {
     pub service: String,
     #[serde(default)]
     pub image: String,
+    /// Latest image when it differs from the current one; null when it does not
+    /// or when Core does not report it.
+    pub latest_image: Option<String>,
     #[serde(default)]
     pub update_available: bool,
 }
@@ -579,9 +582,12 @@ pub struct StackComposeInfo {
     pub remote_contents: Option<Vec<ComposeFile>>,
 }
 
-/// Full stack detail from `GetStack`, bounded to config and Compose content.
+/// Stack detail from `GetStack`: description, access, config, and Compose content.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct StackDetail {
+    pub description: Option<String>,
+    pub base_permission: Option<stacks::BasePermission>,
+    pub updated_at: Option<i64>,
     #[serde(default)]
     pub config: StackConfigDetail,
     #[serde(default)]

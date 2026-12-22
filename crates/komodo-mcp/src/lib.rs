@@ -17,6 +17,7 @@ use komodo_api::{
     Action, BuildInfo, ComposeFile, DeploymentInfo, KomodoApi, Log, MutationReceipt, OperationItem,
     RepoInfo, ResourceListItem, ResourceVersion, ServerInfo, StackConfigDetail, StackConfigPatch,
     StackDetail, StackInfo, StackService, SystemCommand, inventory::InventoryRequest,
+    stacks::BasePermission,
 };
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler,
@@ -1229,6 +1230,9 @@ struct ServiceDiagnostic {
     service: String,
     /// Image reference Komodo resolved for the service.
     image: String,
+    /// Latest image when it differs from `image`; null when it does not or when
+    /// Komodo does not report it.
+    latest_image: Option<String>,
     /// Whether a newer image is available for the service.
     update_available: bool,
 }
@@ -1245,6 +1249,13 @@ struct StackConfigView {
     configuration: StackConfigDetail,
     /// Stack name.
     name: String,
+    /// Stack description; empty when none is set and null when not reported.
+    description: Option<String>,
+    /// Access every user has to the stack: a level, or a level with specific permissions.
+    base_permission: Option<BasePermission>,
+    /// Unix timestamp in milliseconds from Komodo's `updated_at`. Komodo sets it
+    /// when the stack is created or renamed, not when its configuration changes.
+    updated_at: Option<i64>,
     /// Whether the stack sources its files from the host rather than the UI.
     files_on_host: bool,
     /// Working directory used before running Compose.
@@ -1349,6 +1360,8 @@ struct WebhookSecretView {
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct LogTailView {
+    /// Label for the log read.
+    stage: String,
     /// The log command Komodo executed.
     command: String,
     /// Combined stdout for the tailed lines.
@@ -1357,6 +1370,10 @@ struct LogTailView {
     stderr: String,
     /// Whether Komodo reported the log read as successful.
     success: bool,
+    /// Unix timestamp in milliseconds when the log read began.
+    start_ts: i64,
+    /// Unix timestamp in milliseconds when the log read finished.
+    end_ts: i64,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
@@ -1835,11 +1852,7 @@ impl KomodoMcp {
             .stack_detail(&item.id)
             .await
             .map_err(|error| self.api_error(error))?;
-        structured(normalize_stack_config(
-            item.name,
-            detail.config,
-            input.window,
-        ))
+        structured(normalize_stack_config(item.name, detail, input.window))
     }
 
     async fn stack_compose_read(
@@ -1978,10 +1991,13 @@ impl KomodoMcp {
             .await
             .map_err(|error| self.api_error(error))?;
         structured(LogTailView {
+            stage: log.stage,
             command: log.command,
             stdout: log.stdout,
             stderr: log.stderr,
             success: log.success,
+            start_ts: log.start_ts,
+            end_ts: log.end_ts,
         })
     }
 
@@ -3136,6 +3152,7 @@ fn normalize_stack_diagnostics(
         .map(|service| ServiceDiagnostic {
             service: service.service,
             image: service.image,
+            latest_image: service.latest_image,
             update_available: service.update_available,
         })
         .collect();
@@ -3174,12 +3191,16 @@ fn compose_source_label(source: ComposeSource) -> &'static str {
 
 fn normalize_stack_config(
     name: String,
-    config: StackConfigDetail,
+    detail: StackDetail,
     window: CollectionWindow,
 ) -> StackConfigView {
+    let config = detail.config;
     let (file_paths, file_paths_page) = collection_page(Some(config.file_paths.clone()), window);
     StackConfigView {
         name,
+        description: detail.description,
+        base_permission: detail.base_permission,
+        updated_at: detail.updated_at,
         files_on_host: config.files_on_host,
         run_directory: config.run_directory.clone(),
         file_paths,
@@ -3874,11 +3895,13 @@ mod tests {
                                 StackService {
                                     service: "api".into(),
                                     image: "ghcr.io/example/api:1.2.3".into(),
+                                    latest_image: None,
                                     update_available: true,
                                 },
                                 StackService {
                                     service: "db".into(),
                                     image: "postgres:16".into(),
+                                    latest_image: None,
                                     update_available: false,
                                 },
                             ],
@@ -4192,6 +4215,7 @@ mod tests {
                                 "latest_hash":"latest-hash", "latest_message":"latest message"
                             })).expect("compose provenance"),
                         },
+                        ..StackDetail::default()
                     })
                 } else if selector == "stack-2" {
                     Ok(StackDetail {
@@ -4200,7 +4224,7 @@ mod tests {
                             webhook_secret: String::new(),
                             ..StackConfigDetail::default()
                         },
-                        info: StackComposeInfo::default(),
+                        ..StackDetail::default()
                     })
                 } else {
                     Err(ApiError::NotFound)
@@ -6388,11 +6412,13 @@ mod tests {
                         StackService {
                             service: "api".into(),
                             image: "example:1".into(),
+                            latest_image: None,
                             update_available: true,
                         },
                         StackService {
                             service: "db".into(),
                             image: "example:2".into(),
+                            latest_image: None,
                             update_available: false,
                         },
                     ],
@@ -6885,6 +6911,7 @@ mod tests {
             services.push(StackService {
                 service: format!("svc-{index}"),
                 image: format!("example/image:{index}"),
+                latest_image: None,
                 update_available: index % 2 == 0,
             });
             missing.push(format!("compose.{index}.yaml"));
@@ -6998,9 +7025,12 @@ mod tests {
         let paths: Vec<_> = (0..251).map(|i| format!("compose-{i}.yaml")).collect();
         let config = normalize_stack_config(
             "stack".into(),
-            StackConfigDetail {
-                file_paths: paths.clone(),
-                ..StackConfigDetail::default()
+            StackDetail {
+                config: StackConfigDetail {
+                    file_paths: paths.clone(),
+                    ..StackConfigDetail::default()
+                },
+                ..StackDetail::default()
             },
             next,
         );
@@ -7018,12 +7048,12 @@ mod tests {
         let compose = normalize_compose(
             ComposeSource::Deployed,
             StackDetail {
-                config: StackConfigDetail::default(),
                 info: StackComposeInfo {
                     deployed_contents: Some(files),
                     remote_contents: None,
                     ..StackComposeInfo::default()
                 },
+                ..StackDetail::default()
             },
             next,
         );
