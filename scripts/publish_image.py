@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish an already tested image from a trusted GitHub push."""
+"""Publish an already tested image from a trusted GitHub run on main."""
 
 from __future__ import annotations
 
@@ -48,21 +48,15 @@ def verified_registry_digest(tag: str, local_id: str, environment: Mapping[str, 
     return digest
 
 
-def publication_tag(environment: Mapping[str, str]) -> str:
+def publication_context(environment: Mapping[str, str]) -> dict:
     if (
-        environment.get("GITHUB_EVENT_NAME") != "push"
+        environment.get("GITHUB_EVENT_NAME") not in {"push", "workflow_dispatch"}
         or environment.get("GITHUB_REPOSITORY") != REPOSITORY
         or environment.get("GITHUB_REF") != "refs/heads/main"
     ):
-        raise ValueError("publication requires a push to main in the canonical repository")
-    sha = environment.get("GITHUB_SHA", "")
-    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise ValueError("publication requires a push or a manual run on main in the canonical repository")
+    if not re.fullmatch(r"[0-9a-f]{40}", environment.get("GITHUB_SHA", "")):
         raise ValueError("publication requires a full commit SHA")
-    return f"{IMAGE}:sha-{sha}"
-
-
-def publication_context(environment: Mapping[str, str]) -> dict:
-    publication_tag(environment)
     if environment.get("GITHUB_WORKFLOW_REF") != f"{REPOSITORY}/{WORKFLOW}@{environment['GITHUB_REF']}":
         raise ValueError("publication requires the designated source workflow")
     for key in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"):
@@ -76,9 +70,14 @@ def publication_context(environment: Mapping[str, str]) -> dict:
     }
 
 
+def candidate_tag(environment: Mapping[str, str]) -> str:
+    """Name the image of one attempt; the workflow assigns the commit tag after its evidence is complete."""
+    context = publication_context(environment)
+    return f"{IMAGE}:candidate-{context['run_id']}-{context['run_attempt']}"
+
+
 def publish(environment: Mapping[str, str], expected_image_digest: str) -> str:
-    publication_context(environment)
-    tag = publication_tag(environment)
+    tag = candidate_tag(environment)
     if not DIGEST.fullmatch(expected_image_digest):
         raise ValueError("publication requires the tested image configuration digest")
     actor = environment.get("GITHUB_ACTOR", "")
@@ -113,8 +112,7 @@ def main() -> int:
     args = parser.parse_args()
     try:
         if args.check:
-            publication_context(os.environ)
-            print(publication_tag(os.environ))
+            print(candidate_tag(os.environ))
         else:
             record_path = Path(__file__).resolve().parents[1] / "artifacts/build-record.json"
             with record_path.open("rb") as source:
@@ -131,7 +129,7 @@ def main() -> int:
             if output := os.environ.get("GITHUB_OUTPUT"):
                 with open(output, "a", encoding="utf-8") as destination:
                     destination.write(f"image_digest={digest}\n")
-            print(f"Published image: {IMAGE}@{digest}")
+            print(f"Pushed image: {IMAGE}@{digest}")
     except ValueError as error:
         print(str(error), file=sys.stderr)
         return 1

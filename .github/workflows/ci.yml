@@ -9,9 +9,11 @@ on:
 permissions:
   contents: read
 
+# Runs for different commits of main never wait for or cancel each other. Runs for one commit take
+# turns, so that it gets one image.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   dependencies:
@@ -108,6 +110,7 @@ jobs:
           name: dependency-notices-${{ github.sha }}
           path: artifacts/dependency-notices.*
           if-no-files-found: error
+          overwrite: true
           retention-days: 90
       - name: Verify generated gateway manifest
         if: steps.scope.outputs.rust == 'true'
@@ -117,7 +120,7 @@ jobs:
           grep -q '^  - name: stacks_deploy$' /tmp/komodo.yaml
 
   image:
-    if: github.event_name != 'push' || needs.test.outputs.publish != 'true'
+    if: github.ref != 'refs/heads/main' || needs.test.outputs.publish != 'true' || github.repository != 'chrisbennight/mcp-komodo-rs'
     needs: [test, dependencies]
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -153,15 +156,46 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-  # Every push to main that changes the image publishes it. The job has no
-  # concurrency group, so a later push can neither cancel nor replace it.
-  publish:
+  # Every push to main that changes the image publishes it, and so does a manual run on main.
+  # A commit is published once. The tag is assigned last, so an image that has it is complete.
+  find:
     if: >-
-      github.event_name == 'push' && github.repository == 'chrisbennight/mcp-komodo-rs' && github.ref == 'refs/heads/main' &&
+      github.repository == 'chrisbennight/mcp-komodo-rs' && github.ref == 'refs/heads/main' &&
       needs.test.outputs.publish == 'true'
     needs: [test, dependencies]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      packages: read
+    outputs:
+      published: ${{ steps.image.outputs.published }}
+    steps:
+      # GitHub ignores case when its conditions compare a branch name, so check the exact name.
+      - name: Require the main branch
+        run: test "$GITHUB_REF" = refs/heads/main
+
+      - name: Look for the commit tag
+        id: image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="ghcr.io/chrisbennight/mcp-komodo-rs:sha-$GITHUB_SHA"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          if docker buildx imagetools inspect "$image" 2> inspect.err; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$(<inspect.err)" != "ERROR: $image: not found" ]]; then
+            cat inspect.err >&2
+            exit 1
+          fi
+
+  publish:
+    needs: find
+    if: needs.find.outputs.published != 'true'
+    runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      digest: ${{ steps.publish.outputs.image_digest }}
     permissions:
       contents: read
       packages: write
@@ -186,8 +220,9 @@ jobs:
           name: image-evidence-${{ github.sha }}
           path: artifacts/*.json
           if-no-files-found: error
+          overwrite: true
           retention-days: 90
-      - name: Publish the tested image
+      - name: Push the tested image under a temporary tag
         id: publish
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -239,3 +274,36 @@ jobs:
           path: artifacts/komodo-publication.json
           if-no-files-found: error
           retention-days: 90
+
+  # Last, so that the tag only ever names an image with complete evidence. It is its own
+  # job, so that re-running it after a registry failure does not build another image.
+  tag:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      packages: write
+    env:
+      IMAGE: ghcr.io/chrisbennight/mcp-komodo-rs
+    steps:
+      - name: Assign the commit tag
+        env:
+          IMAGE_DIGEST: ${{ needs.publish.outputs.digest }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          if existing="$(docker buildx imagetools inspect "$IMAGE:sha-$GITHUB_SHA" --format '{{.Manifest.Digest}}' 2> inspect.err)"; then
+            if [[ "$existing" != "$IMAGE_DIGEST" ]]; then
+              echo "another run already published this commit; its image stays" >&2
+              exit 1
+            fi
+            exit 0
+          elif [[ "$(<inspect.err)" != "ERROR: $IMAGE:sha-$GITHUB_SHA: not found" ]]; then
+            cat inspect.err >&2
+            exit 1
+          fi
+          docker buildx imagetools create --prefer-index=false \
+            --tag "$IMAGE:sha-$GITHUB_SHA" "$IMAGE@$IMAGE_DIGEST"
+          published_digest="$(docker buildx imagetools inspect "$IMAGE:sha-$GITHUB_SHA" --format '{{.Manifest.Digest}}')"
+          test "$published_digest" = "$IMAGE_DIGEST"

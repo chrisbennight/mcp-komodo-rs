@@ -38,21 +38,22 @@ class PublicationTests(unittest.TestCase):
             **overrides,
         }
 
-    def test_main_publishes_only_the_full_commit_tag(self) -> None:
+    def test_each_attempt_has_its_own_temporary_tag(self) -> None:
         self.assertEqual(
-            publish_image.publication_tag(self.environment()),
-            f"ghcr.io/chrisbennight/mcp-komodo-rs:sha-{'a' * 40}",
+            publish_image.candidate_tag(self.environment()),
+            "ghcr.io/chrisbennight/mcp-komodo-rs:candidate-123-2",
         )
 
     def test_invalid_context_is_rejected_before_any_docker_call(self) -> None:
         cases = [
             {"GITHUB_EVENT_NAME": event}
-            for event in ["pull_request", "pull_request_target", "workflow_dispatch", "workflow_run", ""]
+            for event in ["pull_request", "pull_request_target", "workflow_run", ""]
         ] + [
             {"GITHUB_REPOSITORY": "contributor/mcp-komodo-rs"},
             {"GITHUB_SHA": "short"},
             {"GITHUB_SHA": "$(command)"},
             {"GITHUB_REF": "refs/heads/feature"},
+            {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/feature"},
             {"GITHUB_REF": "refs/tags/v1.2.3"},
             {"GITHUB_ACTOR": "--username=other"},
             {"GITHUB_TOKEN": ""},
@@ -93,6 +94,19 @@ class PublicationTests(unittest.TestCase):
         pinned = [command[4] for command, _ in calls if command[-1] == "--raw"]
         self.assertEqual(pinned, [f"{publish_image.IMAGE}@{self.registry_digest}"])
         self.assertTrue(all(not config.exists() for config in configs))
+
+    def test_a_manual_run_on_main_pushes_only_the_temporary_tag(self) -> None:
+        pushed = []
+
+        def docker(command, **kwargs):
+            if command[1] == "push":
+                pushed.append(command[-1])
+            return subprocess.CompletedProcess(command, 0, stdout=self.metadata(command))
+
+        environment = self.environment(GITHUB_EVENT_NAME="workflow_dispatch")
+        with patch.object(publish_image.subprocess, "run", side_effect=docker):
+            self.assertEqual(publish_image.publish(environment, self.local_id), self.registry_digest)
+        self.assertEqual(pushed, [f"{publish_image.IMAGE}:candidate-123-2"])
 
     def test_failed_push_is_not_retried_and_credentials_are_cleaned(self) -> None:
         pushed = []
