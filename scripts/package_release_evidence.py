@@ -49,8 +49,7 @@ def package(root: Path, environment: dict[str, str]) -> Path:
     artifacts = root / "artifacts"
     if not artifacts.resolve().is_relative_to(root.resolve()):
         raise ValueError("artifact directory escapes repository")
-    outputs = [artifacts / name for name in ("release-evidence.zip", "release-evidence.zip.tmp",
-                                             "release-evidence.sha256", "komodo-publication.json")]
+    outputs = [artifacts / name for name in ("release-evidence.zip", "release-evidence.zip.tmp", "release-evidence.sha256")]
     if any(not path.resolve().is_relative_to(artifacts.resolve()) for path in outputs):
         raise ValueError("release output escapes the artifact directory")
     for path in outputs:
@@ -101,11 +100,6 @@ def package(root: Path, environment: dict[str, str]) -> Path:
         temporary.unlink(missing_ok=True)
     checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
     (artifacts / "release-evidence.sha256").write_text(f"{checksum}  release-evidence.zip\n")
-    (artifacts / "komodo-publication.json").write_text(json.dumps({
-        "schema_version": 1, **context,
-        "images": [{"repository": IMAGE, "tag": "sha-" + context["source_commit"],
-                    "digest": digest, "platforms": ["linux/amd64"]}],
-    }, sort_keys=True) + "\n")
     return archive
 
 

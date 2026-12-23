@@ -25,7 +25,6 @@ intent_requirements:
     - .py
 review:
   llm_required: true
-  max_diff_chars: 50000
   max_comment_chars: 16000
   agent_enabled: true
   agent_max_steps: 15
@@ -37,7 +36,7 @@ sensitive_paths:
   - crates/komodo-server/src/config.rs
   - Dockerfile
   - .github/workflows/**
-  - .github/pr-review/**
+  - .gitea/pr-review/**
   - scripts/test_image.sh
   - scripts/publish_image.py
   - scripts/scan_image.sh
@@ -53,7 +52,7 @@ impact_map:
   crates/komodo-server/src/config.rs: "Environment-injected secret and bounded runtime configuration boundary"
   Dockerfile: "Published non-root service image and build supply chain"
   .github/workflows/**: "CI and GHCR publication boundary"
-  .github/pr-review/**: "AERB review and security policy"
+  .gitea/pr-review/**: "AERB review and security policy"
   scripts/test_image.sh: "Isolated source-image validation"
   scripts/publish_image.py: "Validated GHCR publication and workflow credential handling"
   scripts/scan_image.sh: "Container and source inventory with vulnerability gating"

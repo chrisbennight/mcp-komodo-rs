@@ -131,15 +131,6 @@ subject data. Its subject check is not cryptographic signature verification.
 `release-evidence-<source SHA>-<run ID>-<run attempt>` is retained in Actions for 90 days. Attach that
 bundle and checksum to the durable version release before advertising it.
 
-After assembly succeeds, CI also retains the compact `komodo-publication.json`
-as `komodo-publication-<run ID>-<run attempt>`. It shares the unsigned index's
-validated source and workflow context and records the commit tag that is assigned
-next, the manifest digest and platform. A failed or skipped assembly cannot upload this
-record, and stale output is cleared before validation. Consumers must authenticate
-the designated successful workflow run and its artifact; the unsigned record
-does not independently verify signatures or grant deployment authority. The
-original signed payloads remain intact in the archive.
-
 Provenance signatures describe the build; they do not certify absence of
 vulnerabilities or make the source lockfile inventory a list of linked crates.
 
@@ -149,7 +140,7 @@ Workflow files do not configure repository permissions or protection. Before
 merging, require the `dependencies`, `test`, `image`, and `pr-review/gate` checks on the current
 pull-request head. Confirm their displayed names after the first run. Install
 and authorize the AERB GitHub App for review status publication; the checked-in
-review policy is in `.github/pr-review`. Keep dependency update tooling enabled
+review policy is in `.gitea/pr-review`. Keep dependency update tooling enabled
 for the repository and assess advisory and dependency-review coverage separately.
 
 The former private dependency threat-gate action is replaced by the public
