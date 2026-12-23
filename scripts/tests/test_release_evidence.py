@@ -23,10 +23,10 @@ class ReleaseEvidenceTests(unittest.TestCase):
         digest = "sha256:" + "b" * 64
         env = {
             "GITHUB_EVENT_NAME": "push", "GITHUB_REPOSITORY": "chrisbennight/mcp-komodo-rs",
-            "GITHUB_SHA": "a" * 40, "GITHUB_REF": "refs/tags/v0.1.0",
+            "GITHUB_SHA": "a" * 40, "GITHUB_REF": "refs/heads/main",
             "PUBLISHED_IMAGE_DIGEST": digest, "RUNNER_TEMP": str(runner),
             "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2",
-            "GITHUB_WORKFLOW_REF": "chrisbennight/mcp-komodo-rs/.github/workflows/ci.yml@refs/tags/v0.1.0",
+            "GITHUB_WORKFLOW_REF": "chrisbennight/mcp-komodo-rs/.github/workflows/ci.yml@refs/heads/main",
         }
         files = {}
         for name in ("sbom.cdx.json", "rust-sbom.cdx.json", "vulnerabilities.json"):
