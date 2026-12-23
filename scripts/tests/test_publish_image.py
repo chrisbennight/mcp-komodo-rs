@@ -47,12 +47,13 @@ class PublicationTests(unittest.TestCase):
     def test_invalid_context_is_rejected_before_any_docker_call(self) -> None:
         cases = [
             {"GITHUB_EVENT_NAME": event}
-            for event in ["pull_request", "pull_request_target", "workflow_dispatch", "workflow_run", ""]
+            for event in ["pull_request", "pull_request_target", "workflow_run", ""]
         ] + [
             {"GITHUB_REPOSITORY": "contributor/mcp-komodo-rs"},
             {"GITHUB_SHA": "short"},
             {"GITHUB_SHA": "$(command)"},
             {"GITHUB_REF": "refs/heads/feature"},
+            {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/feature"},
             {"GITHUB_REF": "refs/tags/v1.2.3"},
             {"GITHUB_ACTOR": "--username=other"},
             {"GITHUB_TOKEN": ""},
@@ -93,6 +94,19 @@ class PublicationTests(unittest.TestCase):
         pinned = [command[4] for command, _ in calls if command[-1] == "--raw"]
         self.assertEqual(pinned, [f"{publish_image.IMAGE}@{self.registry_digest}"])
         self.assertTrue(all(not config.exists() for config in configs))
+
+    def test_a_manual_run_publishes_and_an_existing_image_is_kept(self) -> None:
+        for published, pushes in (("", 1), ("true", 0)):
+            commands = []
+
+            def docker(command, **kwargs):
+                commands.append(command[1])
+                return subprocess.CompletedProcess(command, 0, stdout=self.metadata(command))
+
+            environment = self.environment(GITHUB_EVENT_NAME="workflow_dispatch", PUBLISHED=published)
+            with self.subTest(published=published), patch.object(publish_image.subprocess, "run", side_effect=docker):
+                self.assertEqual(publish_image.publish(environment, self.local_id), self.registry_digest)
+                self.assertEqual(commands.count("push"), pushes)
 
     def test_failed_push_is_not_retried_and_credentials_are_cleaned(self) -> None:
         pushed = []

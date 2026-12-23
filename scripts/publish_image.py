@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish an already tested image from a trusted GitHub push."""
+"""Publish an already tested image from a trusted GitHub run on main."""
 
 from __future__ import annotations
 
@@ -50,11 +50,11 @@ def verified_registry_digest(tag: str, local_id: str, environment: Mapping[str, 
 
 def publication_tag(environment: Mapping[str, str]) -> str:
     if (
-        environment.get("GITHUB_EVENT_NAME") != "push"
+        environment.get("GITHUB_EVENT_NAME") not in {"push", "workflow_dispatch"}
         or environment.get("GITHUB_REPOSITORY") != REPOSITORY
         or environment.get("GITHUB_REF") != "refs/heads/main"
     ):
-        raise ValueError("publication requires a push to main in the canonical repository")
+        raise ValueError("publication requires a push or a manual run on main in the canonical repository")
     sha = environment.get("GITHUB_SHA", "")
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise ValueError("publication requires a full commit SHA")
@@ -103,7 +103,9 @@ def publish(environment: Mapping[str, str], expected_image_digest: str) -> str:
             ["docker", "login", "ghcr.io", "--username", actor, "--password-stdin"],
             input=token, text=True, env=child_environment, check=True,
         )
-        subprocess.run(["docker", "push", tag], env=child_environment, check=True)
+        # A commit keeps its first image. The check below still compares it with the tested one.
+        if environment.get("PUBLISHED") != "true":
+            subprocess.run(["docker", "push", tag], env=child_environment, check=True)
         return verified_registry_digest(tag, local_id, child_environment)
 
 

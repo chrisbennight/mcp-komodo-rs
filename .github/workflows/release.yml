@@ -3,13 +3,18 @@ name: release
 # A version tag names the image that main already published for the tagged commit.
 on:
   push:
-    tags: ["v*.*.*"]
+    tags: ["v*"]
 
 permissions: {}
 
+# Runs for the same version wait for each other, so that a moved tag cannot race its first run.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   tag:
-    if: github.repository_owner == 'chrisbennight'
+    if: github.repository == 'chrisbennight/mcp-komodo-rs'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -24,7 +29,7 @@ jobs:
           fi
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -38,10 +43,21 @@ jobs:
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           if ! digest="$(docker buildx imagetools inspect "${image}:sha-${GITHUB_SHA}" --format '{{.Manifest.Digest}}')"; then
-            echo "main has not published this commit; tag the commit of a successful publish run" >&2
+            echo "cannot read the image of this commit; main may not have published it" >&2
             exit 1
           fi
           gh attestation verify "oci://${image}@${digest}" --repo "$GITHUB_REPOSITORY" \
             --source-ref refs/heads/main --source-digest "$GITHUB_SHA"
+          # A version never moves to another image.
+          if existing="$(docker buildx imagetools inspect "${image}:${GITHUB_REF_NAME}" --format '{{.Manifest.Digest}}' 2> inspect.err)"; then
+            if [[ "$existing" != "$digest" ]]; then
+              echo "${GITHUB_REF_NAME} already names another image" >&2
+              exit 1
+            fi
+          elif [[ "$(<inspect.err)" != "ERROR: ${image}:${GITHUB_REF_NAME}: not found" ]]; then
+            cat inspect.err >&2
+            exit 1
+          fi
           docker buildx imagetools create --prefer-index=false \
             --tag "${image}:${GITHUB_REF_NAME}" "${image}@${digest}"
+          echo "${image}:${GITHUB_REF_NAME} names ${digest}"

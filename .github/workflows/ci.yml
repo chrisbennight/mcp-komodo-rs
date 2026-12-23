@@ -9,8 +9,10 @@ on:
 permissions:
   contents: read
 
+# Runs for different commits of main never wait for or cancel each other. Runs for one commit take
+# turns, so that it gets one image.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -117,7 +119,7 @@ jobs:
           grep -q '^  - name: stacks_deploy$' /tmp/komodo.yaml
 
   image:
-    if: github.event_name != 'push' || needs.test.outputs.publish != 'true'
+    if: github.ref != 'refs/heads/main' || needs.test.outputs.publish != 'true' || github.repository != 'chrisbennight/mcp-komodo-rs'
     needs: [test, dependencies]
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -153,11 +155,10 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-  # Every push to main that changes the image publishes it. The job has no
-  # concurrency group, so a later push can neither cancel nor replace it.
+  # Every push to main that changes the image publishes it, and so does a manual run on main.
   publish:
     if: >-
-      github.event_name == 'push' && github.repository == 'chrisbennight/mcp-komodo-rs' && github.ref == 'refs/heads/main' &&
+      github.repository == 'chrisbennight/mcp-komodo-rs' && github.ref == 'refs/heads/main' &&
       needs.test.outputs.publish == 'true'
     needs: [test, dependencies]
     runs-on: ubuntu-latest
@@ -175,6 +176,22 @@ jobs:
         run: python3 scripts/publish_image.py --check
       - name: Use Docker's classic image store
         run: sudo python3 scripts/use_classic_image_store.py
+      # A commit is published once: a repeated run tests and records the image that already has the tag.
+      - name: Look for a published image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="ghcr.io/chrisbennight/mcp-komodo-rs:sha-${GITHUB_SHA}"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          if docker buildx imagetools inspect "$image" > /dev/null 2> "$RUNNER_TEMP/inspect.err"; then
+            docker pull "$image"
+            docker tag "$image" mcp-komodo-rs:ci
+            echo "PUBLISHED=true" >> "$GITHUB_ENV"
+          elif [[ "$(<"$RUNNER_TEMP/inspect.err")" != "ERROR: $image: not found" ]]; then
+            cat "$RUNNER_TEMP/inspect.err" >&2
+            exit 1
+          fi
       - name: Build and smoke the source image
         run: bash scripts/test_image.sh
       - name: Scan the tested image and generate release evidence

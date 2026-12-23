@@ -29,12 +29,13 @@ require one. Do not put credentials in a mirror URL or Docker build argument.
 
 ## Container publication
 
-In `chrisbennight/mcp-komodo-rs`, pushes to `main` with image inputs run the
+In `chrisbennight/mcp-komodo-rs`, pushes to `main` with image inputs, and manual runs on `main`, run the
 source checks, build the image, and smoke it before publishing to
 `ghcr.io/chrisbennight/mcp-komodo-rs`. The publication job alone has
 `packages: write`, `id-token: write`, and `attestations: write`; its registry login
 receives the job's `GITHUB_TOKEN` through stdin. Pull requests, forks, and manual
-validation runs do not publish.
+runs on other branches do not publish. A repeated run keeps the image a commit
+already has: it checks and records that image instead of building another.
 
 Jobs that build the image first switch the runner's Docker to its classic image
 store. Publication identifies the tested image by its configuration digest, which
@@ -43,12 +44,12 @@ also push a multi-manifest index that publication refuses.
 
 | Source | Image tags |
 | --- | --- |
-| `main` push with image inputs | `sha-<full commit SHA>` |
+| `main` push with image inputs, or a manual run on `main` | `sha-<full commit SHA>` |
 | `vMAJOR.MINOR.PATCH` tag, or a prerelease such as `v0.2.0-rc.1` | Adds the exact version to the image `main` published for that commit |
 
 Version tags cannot contain build metadata (`+...`) because Docker tags do not
 accept it. A version tag does not rebuild the image. It fails unless `main` has
-published and attested the image for its commit. No `latest` tag is maintained. Use a registry digest for
+published and attested the image for its commit, and it never moves a version to another image. No `latest` tag is maintained. Use a registry digest for
 an immutable deployment reference; a tag alone is not an immutability guarantee.
 A later push to `main` neither skips nor cancels a publication that has started.
 If a push fails, check the registry and workflow before rerunning it rather than
