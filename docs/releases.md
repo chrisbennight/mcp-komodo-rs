@@ -47,8 +47,8 @@ also push a multi-manifest index that publication refuses.
 | `vMAJOR.MINOR.PATCH` tag, or a prerelease such as `v0.2.0-rc.1` | Adds the exact version to the image `main` published for that commit |
 
 Version tags cannot contain build metadata (`+...`) because Docker tags do not
-accept it. A version tag does not rebuild the image and fails if `main` has not
-published its commit. No `latest` tag is maintained. Use a registry digest for
+accept it. A version tag does not rebuild the image. It fails unless `main` has
+published and attested the image for its commit. No `latest` tag is maintained. Use a registry digest for
 an immutable deployment reference; a tag alone is not an immutability guarantee.
 A later push to `main` neither skips nor cancels a publication that has started.
 If a push fails, check the registry and workflow before rerunning it rather than
