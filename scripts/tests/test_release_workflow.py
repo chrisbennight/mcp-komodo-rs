@@ -151,7 +151,7 @@ class WorkflowStepTests(unittest.TestCase):
         self.assertIn("github.ref == 'refs/heads/main' &&\n      needs.test.outputs.publish == 'true'\n", find)
         self.assertNotIn("event_name", find)
         self.assertTrue(publish.startswith("    needs: find\n    if: needs.find.outputs.published != 'true'\n"))
-        self.assertLess(publish.index("uses: actions/attest@"), publish.index("name: Retain verified publication record"))
+        self.assertLess(publish.index("uses: actions/attest@"), publish.index("name: Retain the complete release evidence bundle"))
         self.assertTrue(tag.startswith("    needs: publish\n"))
 
 

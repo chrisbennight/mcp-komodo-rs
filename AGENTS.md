@@ -82,7 +82,7 @@ never line-number anchors.
 
 GitHub pull requests require the `dependencies`, `test`, and `image` CI jobs and `pr-review/gate`
 on the current head. The AERB GitHub App must cover this repository and publish
-its status; policy is in `.github/pr-review`. A missing AERB status is an
+its status; policy is in `.gitea/pr-review`. A missing AERB status is an
 enrollment failure, not a reason to waive review. Configure branch protection
 with the check names GitHub actually reports; do not assume importing files
 also configures repository settings.

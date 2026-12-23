@@ -59,11 +59,6 @@ class ReleaseEvidenceTests(unittest.TestCase):
                 self.assertEqual(record["sourceCommit"], env["GITHUB_SHA"])
                 context = evidence.publication_context(env)
                 self.assertEqual({key: record[key] for key in context}, context)
-                self.assertEqual(json.loads((root / "artifacts/komodo-publication.json").read_text()), {
-                    "schema_version": 1, **context,
-                    "images": [{"repository": evidence.IMAGE, "tag": "sha-" + env["GITHUB_SHA"],
-                                "digest": env["PUBLISHED_IMAGE_DIGEST"], "platforms": ["linux/amd64"]}],
-                })
                 for name, metadata in record["files"].items():
                     self.assertEqual(metadata["sha256"], hashlib.sha256(bundle.read(name)).hexdigest())
                 self.assertEqual(bundle.read("provenance.sigstore.json"), Path(env["PROVENANCE_BUNDLE"]).read_bytes())
@@ -109,27 +104,21 @@ class ReleaseEvidenceTests(unittest.TestCase):
             env["GITHUB_RUN_ATTEMPT"] = "0"
             with self.assertRaises(ValueError):
                 evidence.package(root, env)
-            for name in ("release-evidence.zip", "release-evidence.sha256", "komodo-publication.json"):
+            for name in ("release-evidence.zip", "release-evidence.sha256"):
                 self.assertFalse((root / "artifacts" / name).exists())
             env["GITHUB_RUN_ATTEMPT"] = "3"
-            evidence.package(root, env)
-            self.assertEqual(json.loads((root / "artifacts/komodo-publication.json").read_text())["run_attempt"], 3)
+            with zipfile.ZipFile(evidence.package(root, env)) as bundle:
+                self.assertEqual(json.loads(bundle.read("release-record.json"))["run_attempt"], 3)
             (root / "artifacts/vulnerabilities.json").write_text("changed scan")
             with self.assertRaises(ValueError):
                 evidence.package(root, env)
-            self.assertFalse((root / "artifacts/komodo-publication.json").exists())
+            self.assertFalse((root / "artifacts/release-evidence.zip").exists())
 
-    def test_ci_retains_the_exact_emitted_record_only_after_assembly_succeeds(self):
+    def test_ci_names_the_evidence_after_its_commit_and_attempt(self):
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text()
         assembly = workflow.split("      - name: Assemble release evidence\n", 1)[1]
         self.assertIn("        id: evidence\n", assembly)
         self.assertIn("name: release-evidence-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}", assembly)
-        retained = assembly.split("      - name: Retain verified publication record\n", 1)[1]
-        self.assertIn("        if: steps.evidence.outcome == 'success'\n", retained)
-        self.assertIn("name: komodo-publication-${{ github.run_id }}-${{ github.run_attempt }}", retained)
-        self.assertIn("path: artifacts/komodo-publication.json", retained)
-        self.assertIn("if-no-files-found: error", retained)
-        self.assertNotIn("always()", retained)
 
     def test_size_limit_is_enforced_on_read(self):
         with tempfile.TemporaryDirectory() as directory:
