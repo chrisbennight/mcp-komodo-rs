@@ -5,15 +5,16 @@ on:
   push:
     tags: ["v*.*.*"]
 
-permissions:
-  attestations: read
-  packages: write
+permissions: {}
 
 jobs:
   tag:
     if: github.repository_owner == 'chrisbennight'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      attestations: read
+      packages: write
     steps:
       - name: Validate release tag
         run: |

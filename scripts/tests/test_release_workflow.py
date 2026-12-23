@@ -47,6 +47,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertIn(f"{IMAGE}:sha-{'a' * 40}", calls[0])
         self.assertIn(f"oci://{IMAGE}@{DIGEST}", calls[1])
+        self.assertIn("--source-ref refs/heads/main --source-digest " + "a" * 40, calls[1])
         self.assertTrue(calls[2].endswith(f"--tag {IMAGE}:v1.2.3 {IMAGE}@{DIGEST}"))
 
     def test_missing_or_unattested_image_gets_no_version(self) -> None:
