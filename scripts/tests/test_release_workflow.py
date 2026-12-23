@@ -138,15 +138,19 @@ class WorkflowStepTests(unittest.TestCase):
         (self.state / "unreadable" / tag).unlink()
         self.assertEqual(assign(), 0)
         self.assertEqual((self.state / "tags" / tag).read_text(), DIGEST)
+        self.assertEqual(assign(), 0, "the tag already names this image")
         (self.state / "tags" / tag).write_text(OTHER)
-        self.assertEqual(assign(), 0)
-        self.assertEqual((self.state / "tags" / tag).read_text(), OTHER, "an existing image was replaced")
+        self.assertNotEqual(assign(), 0, "another run published this commit")
+        self.assertEqual((self.state / "tags" / tag).read_text(), OTHER)
         self.assertEqual(len(self.created()), 1)
 
     def test_the_commit_tag_follows_the_evidence(self):
         text = (ROOT / ".github/workflows/ci.yml").read_text()
         publish, tag = text.split("\n  publish:\n", 1)[1].split("\n  tag:\n", 1)
-        self.assertIn("needs.find.outputs.published != 'true'", publish.split("    steps:\n", 1)[0])
+        find = text.split("\n  find:\n", 1)[1].split("    steps:\n", 1)[0]
+        self.assertIn("github.ref == 'refs/heads/main' &&\n      needs.test.outputs.publish == 'true'\n", find)
+        self.assertNotIn("event_name", find)
+        self.assertTrue(publish.startswith("    needs: find\n    if: needs.find.outputs.published != 'true'\n"))
         self.assertLess(publish.index("uses: actions/attest@"), publish.index("name: Retain verified publication record"))
         self.assertTrue(tag.startswith("    needs: publish\n"))
 

@@ -156,9 +156,13 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+  # Every push to main that changes the image publishes it, and so does a manual run on main.
   # A commit is published once. The tag is assigned last, so an image that has it is complete.
   find:
-    if: github.repository == 'chrisbennight/mcp-komodo-rs' && github.ref == 'refs/heads/main'
+    if: >-
+      github.repository == 'chrisbennight/mcp-komodo-rs' && github.ref == 'refs/heads/main' &&
+      needs.test.outputs.publish == 'true'
+    needs: [test, dependencies]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -185,12 +189,9 @@ jobs:
             exit 1
           fi
 
-  # Every push to main that changes the image publishes it, and so does a manual run on main.
   publish:
-    if: >-
-      github.repository == 'chrisbennight/mcp-komodo-rs' && github.ref == 'refs/heads/main' &&
-      needs.test.outputs.publish == 'true' && needs.find.outputs.published != 'true'
-    needs: [find, test, dependencies]
+    needs: find
+    if: needs.find.outputs.published != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
@@ -292,8 +293,11 @@ jobs:
         run: |
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           trap 'docker logout ghcr.io' EXIT
-          if docker buildx imagetools inspect "$IMAGE:sha-$GITHUB_SHA" 2> inspect.err; then
-            echo "this commit already has a complete image, which stays"
+          if existing="$(docker buildx imagetools inspect "$IMAGE:sha-$GITHUB_SHA" --format '{{.Manifest.Digest}}' 2> inspect.err)"; then
+            if [[ "$existing" != "$IMAGE_DIGEST" ]]; then
+              echo "another run already published this commit; its image stays" >&2
+              exit 1
+            fi
             exit 0
           elif [[ "$(<inspect.err)" != "ERROR: $IMAGE:sha-$GITHUB_SHA: not found" ]]; then
             cat inspect.err >&2

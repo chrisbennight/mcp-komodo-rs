@@ -32,10 +32,9 @@ require one. Do not put credentials in a mirror URL or Docker build argument.
 In `chrisbennight/mcp-komodo-rs`, pushes to `main` with image inputs, and manual runs on `main`, run the
 source checks, build the image, and smoke it before publishing to
 `ghcr.io/chrisbennight/mcp-komodo-rs`. The publication job alone has
-`packages: write`, `id-token: write`, and `attestations: write`; its registry login
-receives the job's `GITHUB_TOKEN` through stdin. Pull requests, forks, and manual
-runs on other branches do not publish. A repeated run keeps the image a commit
-already has: it checks and records that image instead of building another.
+`id-token: write` and `attestations: write`. It and the job that assigns the commit tag
+have `packages: write`; their registry logins receive the job's `GITHUB_TOKEN` through stdin. Pull requests, forks, and manual
+runs on other branches do not publish.
 
 Jobs that build the image first switch the runner's Docker to its classic image
 store. Publication identifies the tested image by its configuration digest, which
@@ -55,8 +54,9 @@ A later push to `main` neither skips nor cancels a publication that has started.
 Each attempt pushes its image under a temporary `candidate-<run ID>-<attempt>`
 tag. The commit tag is assigned last, after the scan, the attestations and the
 evidence uploads succeeded. If a run fails before that, re-run its failed jobs, or
-start a manual run on `main` if the commit is still the newest one. A run for a
-commit that already has its tag publishes nothing and succeeds.
+start a manual run on `main` if the commit is still the newest one. A new run for a
+commit that already has its tag builds nothing and succeeds. If another run publishes
+the commit first, a re-run of the failed jobs fails and the published image stays.
 
 The image revision label identifies the full checked-out Git commit, matching
 the source revision used by the publisher and downstream image verification.
