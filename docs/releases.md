@@ -9,7 +9,7 @@ GitHub Actions runs the Rust and documentation checks listed in
 [the development instructions](../CONTRIBUTING.md#build-and-check). Checks select
 the changed inputs: Markdown runs documentation checks, test changes run Rust
 checks, dependency changes run the dependency gate, and runtime or packaging
-changes build and check the image. Manual runs and version tags select all checks.
+changes build and check the image. Manual runs select all checks.
 Missing Git history fails selection. The existing check names remain required;
 a successful job can report that its costly steps were skipped.
 
@@ -29,7 +29,7 @@ require one. Do not put credentials in a mirror URL or Docker build argument.
 
 ## Container publication
 
-In `chrisbennight/mcp-komodo-rs`, pushes to `main` with image inputs and version tags run the
+In `chrisbennight/mcp-komodo-rs`, pushes to `main` with image inputs run the
 source checks, build the image, and smoke it before publishing to
 `ghcr.io/chrisbennight/mcp-komodo-rs`. The publication job alone has
 `packages: write`, `id-token: write`, and `attestations: write`; its registry login
@@ -43,20 +43,16 @@ also push a multi-manifest index that publication refuses.
 
 | Source | Image tags |
 | --- | --- |
-| Current `main` push | `sha-<full commit SHA>` and `latest` |
-| Older `main` push | `sha-<full commit SHA>` only |
-| `vMAJOR.MINOR.PATCH` tag | `sha-<full commit SHA>` and the exact version tag |
-| Prerelease such as `v0.2.0-rc.1` | `sha-<full commit SHA>` and the exact prerelease tag |
+| `main` push with image inputs | `sha-<full commit SHA>` |
+| `vMAJOR.MINOR.PATCH` tag, or a prerelease such as `v0.2.0-rc.1` | Adds the exact version to the image `main` published for that commit |
 
 Version tags cannot contain build metadata (`+...`) because Docker tags do not
-accept it. Version-tag builds do not move `latest`. Use a registry digest for
+accept it. A version tag does not rebuild the image and fails if `main` has not
+published its commit. No `latest` tag is maintained. Use a registry digest for
 an immutable deployment reference; a tag alone is not an immutability guarantee.
-The publisher reads current `main` after qualification. Older runs can publish
-their immutable reference but cannot move `latest` backwards. If a documentation
-commit advances `main` during a build, `latest` waits for the next image-relevant
-push to `main`. The tested image remains available by its immutable reference.
-Publishing several tags is not atomic. If a push fails, check the registry and
-workflow before rerunning it rather than assuming nothing was published.
+A later push to `main` neither skips nor cancels a publication that has started.
+If a push fails, check the registry and workflow before rerunning it rather than
+assuming nothing was published.
 
 The image revision label identifies the full checked-out Git commit, matching
 the source revision used by the publisher and downstream image verification.
@@ -106,9 +102,9 @@ image configuration digest, and report hashes. It is unsigned build evidence,
 not a signed provenance attestation or proof that a local image was built from
 that checkout. On CI the reviewed workflow binds the sequence: build, smoke,
 scan, then publish. The image configuration digest is not the registry manifest
-digest used for pulls. Publication resolves each pushed tag through Docker Buildx,
+digest used for pulls. Publication resolves the pushed tag through Docker Buildx,
 reads the resulting immutable manifest, and checks that its configuration digest
-matches the tested local image. Different tag digests or an unexpected image fail
+matches the tested local image. An unexpected image fails
 verification without repeating a push. A verification failure can follow a
 successful push; inspect the registry before rerunning the workflow.
 
@@ -167,14 +163,15 @@ reporting setup and runnable onboarding instructions before a public release.
 
 ## Release record
 
-Before creating a version tag, use a reviewed main commit, verify its checks,
+Before creating a version tag, use a main commit whose image was published, verify its checks,
 and prepare release notes describing user-visible changes, compatibility,
 configuration changes, and known limitations. A first release must identify
 the supported Linux container target and available access profiles accurately;
 do not imply untested operating systems or clients are supported.
 
 After the tag workflow succeeds, record the registry manifest digest and exact
-source commit in the release notes. Download `release-evidence-<source SHA>-<run ID>-<run attempt>`,
+source commit in the release notes. From the `main` run that published the commit, download
+`release-evidence-<source SHA>-<run ID>-<run attempt>`,
 verify `sha256sum -c release-evidence.sha256`, and attach its archive and checksum
 to the durable GitHub release record before advertising it. Actions retention is
 temporary. Use the official verifier against the immutable image reference:

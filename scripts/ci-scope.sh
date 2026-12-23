@@ -30,7 +30,10 @@ else
     case "$path" in
       scripts/ci-scope.sh) rust=true; deps=true; python=true; docs=true; image=true ;;
 
+      # This workflow and the build script decide what the published image contains.
+      .github/workflows/ci.yml) rust=true; deps=true; python=true; docs=true; image=true; publish=true ;;
       .github/workflows/*) rust=true; deps=true; python=true; docs=true; image=true ;;
+      scripts/test_image.sh) image=true; publish=true ;;
       Cargo.toml|Cargo.lock|rust-toolchain.toml|rust-toolchain|crates/*/Cargo.toml) rust=true; deps=true; image=true; publish=true ;;
       .cargo/*) rust=true; image=true; publish=true ;;
       rustfmt.toml|.rustfmt.toml|clippy.toml|.clippy.toml) rust=true ;;
@@ -41,7 +44,7 @@ else
         image=true; publish=true ;;
       # The image store setting changes how the published image is built.
       scripts/use_classic_image_store.py) image=true; publish=true ;;
-      .trivyignore.yaml|scripts/test_image.sh|scripts/scan_image.sh|scripts/record_build.py|scripts/publish_image.py|scripts/package_release_evidence.py|scripts/package_notices.py)
+      .trivyignore.yaml|scripts/scan_image.sh|scripts/record_build.py|scripts/publish_image.py|scripts/package_release_evidence.py|scripts/package_notices.py)
         image=true ;;
       deny.toml) deps=true ;;
     esac
