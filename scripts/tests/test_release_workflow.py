@@ -1,5 +1,6 @@
 """Run the shell steps that move image tags, with stand-ins for the registry and GitHub."""
 
+from itertools import takewhile
 import os
 from pathlib import Path
 import subprocess
@@ -23,9 +24,11 @@ case "$1 $2 $3" in
     fi
     if [ ! -f "$tag" ]; then echo "ERROR: $4: not found" >&2; exit 1; fi
     cat "$tag" ;;
-  "buildx imagetools create") echo "$*" >> "$STATE/created" ;;
-  "image inspect "*) cat "$STATE/revision" ;;
-  "pull "*|"tag "*) echo "$1" >> "$STATE/prepared" ;;
+  "buildx imagetools create")
+    echo "$*" >> "$STATE/created"
+    printf '%s' "${7##*@}" > "$STATE/tags/${6##*:}" ;;
+  "login ghcr.io --username"|"logout ghcr.io "|"pull ghcr.io/"*) ;;
+  *) echo "unexpected docker command: $*" >&2; exit 1 ;;
 esac
 """
 GH = """#!/bin/sh
@@ -37,7 +40,9 @@ test -f "$STATE/attested"
 def step_script(workflow, name):
     text = (ROOT / ".github/workflows" / workflow).read_text()
     step = text.split("      - name: " + name + "\n", 1)[1].split("\n      - ", 1)[0]
-    return textwrap.dedent(step.split("        run: |\n", 1)[1])
+    script = step.split("        run: |\n", 1)[1].splitlines(keepends=True)
+    # The last step of a job ends where the indentation does.
+    return textwrap.dedent("".join(takewhile(lambda line: line.startswith(" " * 10) or not line.strip(), script)))
 
 
 class WorkflowStepTests(unittest.TestCase):
@@ -109,27 +114,41 @@ class WorkflowStepTests(unittest.TestCase):
                 result = self.run_step("release.yml", "Validate release tag", GITHUB_REF_NAME=tag)
                 self.assertEqual(result.returncode == 0, valid)
 
-    def test_an_existing_image_is_used_again(self):
-        environment = {"GITHUB_ENV": str(self.state / "env"), "RUNNER_TEMP": str(self.state)}
-        step, tag = "Look for a published image", "sha-" + COMMIT
-        self.assertEqual(self.run_step("ci.yml", step, **environment).returncode, 0)
-        self.assertFalse((self.state / "env").exists())
+    def test_a_run_publishes_only_a_commit_without_a_tag(self):
+        output, tag = self.state / "output", "sha-" + COMMIT
+        def look():
+            return self.run_step("ci.yml", "Look for the commit tag", GITHUB_OUTPUT=str(output)).returncode
+        self.assertEqual(look(), 0)
+        self.assertFalse(output.exists())
         (self.state / "unreadable" / tag).touch()
-        self.assertNotEqual(self.run_step("ci.yml", step, **environment).returncode, 0)
-        self.assertFalse((self.state / "env").exists())
+        self.assertNotEqual(look(), 0)
+        self.assertFalse(output.exists())
         (self.state / "unreadable" / tag).unlink()
         (self.state / "tags" / tag).write_text(DIGEST)
-        (self.state / "revision").write_text("b" * 40)
-        self.assertNotEqual(self.run_step("ci.yml", step, **environment).returncode, 0)
-        self.assertFalse((self.state / "env").exists())
-        (self.state / "revision").write_text(COMMIT)
-        self.assertNotEqual(self.run_step("ci.yml", step, **environment).returncode, 0, "main did not attest it")
-        self.assertFalse((self.state / "env").exists())
-        (self.state / "prepared").unlink()
-        (self.state / "attested").touch()
-        self.assertEqual(self.run_step("ci.yml", step, **environment).returncode, 0)
-        self.assertEqual((self.state / "env").read_text(), "PUBLISHED=true\n")
-        self.assertEqual((self.state / "prepared").read_text().split(), ["pull", "tag"])
+        self.assertEqual(look(), 0)
+        self.assertEqual(output.read_text(), "published=true\n")
+
+    def test_the_commit_tag_is_assigned_once(self):
+        image, tag = "ghcr.io/chrisbennight/mcp-komodo-rs", "sha-" + COMMIT
+        def assign():
+            return self.run_step("ci.yml", "Assign the commit tag", IMAGE=image, IMAGE_DIGEST=DIGEST).returncode
+        (self.state / "unreadable" / tag).touch()
+        self.assertNotEqual(assign(), 0)
+        self.assertEqual(self.created(), [])
+        (self.state / "unreadable" / tag).unlink()
+        self.assertEqual(assign(), 0)
+        self.assertEqual((self.state / "tags" / tag).read_text(), DIGEST)
+        (self.state / "tags" / tag).write_text(OTHER)
+        self.assertEqual(assign(), 0)
+        self.assertEqual((self.state / "tags" / tag).read_text(), OTHER, "an existing image was replaced")
+        self.assertEqual(len(self.created()), 1)
+
+    def test_the_commit_tag_follows_the_evidence(self):
+        text = (ROOT / ".github/workflows/ci.yml").read_text()
+        publish, tag = text.split("\n  publish:\n", 1)[1].split("\n  tag:\n", 1)
+        self.assertIn("needs.find.outputs.published != 'true'", publish.split("    steps:\n", 1)[0])
+        self.assertLess(publish.index("uses: actions/attest@"), publish.index("name: Retain verified publication record"))
+        self.assertTrue(tag.startswith("    needs: publish\n"))
 
 
 if __name__ == "__main__":

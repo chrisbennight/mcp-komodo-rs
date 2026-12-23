@@ -52,10 +52,11 @@ accept it. A version tag does not rebuild the image. It fails unless `main` has
 published and attested the image for its commit, and it never moves a version to another image. No `latest` tag is maintained. Use a registry digest for
 an immutable deployment reference; a tag alone is not an immutability guarantee.
 A later push to `main` neither skips nor cancels a publication that has started.
-If a push fails, check the registry and workflow before rerunning it rather than
-assuming nothing was published. A repeated run keeps the image a commit already
-has, and only if `main` attested it. If the attestation itself failed, publish
-the next commit instead.
+Each attempt pushes its image under a temporary `candidate-<run ID>-<attempt>`
+tag. The commit tag is assigned last, after the scan, the attestations and the
+evidence uploads succeeded. If a run fails before that, re-run its failed jobs, or
+start a manual run on `main` if the commit is still the newest one. A run for a
+commit that already has its tag publishes nothing and succeeds.
 
 The image revision label identifies the full checked-out Git commit, matching
 the source revision used by the publisher and downstream image verification.
@@ -105,11 +106,10 @@ image configuration digest, and report hashes. It is unsigned build evidence,
 not a signed provenance attestation or proof that a local image was built from
 that checkout. On CI the reviewed workflow binds the sequence: build, smoke,
 scan, then publish. The image configuration digest is not the registry manifest
-digest used for pulls. Publication resolves the pushed tag through Docker Buildx,
+digest used for pulls. Publication resolves the pushed temporary tag through Docker Buildx,
 reads the resulting immutable manifest, and checks that its configuration digest
 matches the tested local image. An unexpected image fails
-verification without repeating a push. A verification failure can follow a
-successful push; inspect the registry before rerunning the workflow.
+verification without repeating a push, and the commit gets no tag.
 
 The publication job uses the pinned official `actions/attest` action to sign
 provenance for that verified registry digest, plus a separate attestation of the
@@ -133,8 +133,8 @@ bundle and checksum to the durable version release before advertising it.
 
 After assembly succeeds, CI also retains the compact `komodo-publication.json`
 as `komodo-publication-<run ID>-<run attempt>`. It shares the unsigned index's
-validated source and workflow context and records the verified revision tag,
-manifest digest and platform. A failed or skipped assembly cannot upload this
+validated source and workflow context and records the commit tag that is assigned
+next, the manifest digest and platform. A failed or skipped assembly cannot upload this
 record, and stale output is cleared before validation. Consumers must authenticate
 the designated successful workflow run and its artifact; the unsigned record
 does not independently verify signatures or grant deployment authority. The

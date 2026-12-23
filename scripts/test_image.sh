@@ -33,13 +33,10 @@ docker build --check --progress=plain \
 
 revision="$(git rev-parse --verify HEAD)"
 [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || { echo "A full source revision is required" >&2; exit 1; }
-# CI sets PUBLISHED when mcp-komodo-rs:ci is the image this commit already has in the registry.
-if [ "${PUBLISHED:-}" != true ]; then
-  docker build --tag mcp-komodo-rs:ci --progress=plain \
-    --label "org.opencontainers.image.revision=$revision" \
-    --label org.opencontainers.image.source=https://github.com/chrisbennight/mcp-komodo-rs \
-    --label org.opencontainers.image.licenses=MIT .
-fi
+docker build --tag mcp-komodo-rs:ci --progress=plain \
+  --label "org.opencontainers.image.revision=$revision" \
+  --label org.opencontainers.image.source=https://github.com/chrisbennight/mcp-komodo-rs \
+  --label org.opencontainers.image.licenses=MIT .
 
 # Explicit sentinels prevent an inherited operator environment from reaching
 # the smoke container. No network is available and no host port is published.

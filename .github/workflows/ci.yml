@@ -110,6 +110,7 @@ jobs:
           name: dependency-notices-${{ github.sha }}
           path: artifacts/dependency-notices.*
           if-no-files-found: error
+          overwrite: true
           retention-days: 90
       - name: Verify generated gateway manifest
         if: steps.scope.outputs.rust == 'true'
@@ -155,24 +156,51 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+  # A commit is published once. The tag is assigned last, so an image that has it is complete.
+  find:
+    if: github.repository == 'chrisbennight/mcp-komodo-rs' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      packages: read
+    outputs:
+      published: ${{ steps.image.outputs.published }}
+    steps:
+      # GitHub ignores case when its conditions compare a branch name, so check the exact name.
+      - name: Require the main branch
+        run: test "$GITHUB_REF" = refs/heads/main
+
+      - name: Look for the commit tag
+        id: image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="ghcr.io/chrisbennight/mcp-komodo-rs:sha-$GITHUB_SHA"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          if docker buildx imagetools inspect "$image" 2> inspect.err; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$(<inspect.err)" != "ERROR: $image: not found" ]]; then
+            cat inspect.err >&2
+            exit 1
+          fi
+
   # Every push to main that changes the image publishes it, and so does a manual run on main.
   publish:
     if: >-
       github.repository == 'chrisbennight/mcp-komodo-rs' && github.ref == 'refs/heads/main' &&
-      needs.test.outputs.publish == 'true'
-    needs: [test, dependencies]
+      needs.test.outputs.publish == 'true' && needs.find.outputs.published != 'true'
+    needs: [find, test, dependencies]
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      digest: ${{ steps.publish.outputs.image_digest }}
     permissions:
       contents: read
       packages: write
       id-token: write
       attestations: write
     steps:
-      # GitHub ignores case when its conditions compare a branch name, so check the exact name.
-      - name: Require the main branch
-        run: test "$GITHUB_REF" = refs/heads/main
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -180,29 +208,6 @@ jobs:
         run: python3 scripts/publish_image.py --check
       - name: Use Docker's classic image store
         run: sudo python3 scripts/use_classic_image_store.py
-      # A commit is published once: a repeated run tests and records the image that already has the tag.
-      - name: Look for a published image
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          image="ghcr.io/chrisbennight/mcp-komodo-rs:sha-${GITHUB_SHA}"
-          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          unset GHCR_TOKEN
-          trap 'docker logout ghcr.io' EXIT
-          if docker buildx imagetools inspect "$image" > /dev/null 2> "$RUNNER_TEMP/inspect.err"; then
-            docker pull "$image"
-            revision="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")"
-            test "$revision" = "$GITHUB_SHA"
-            # Only an image that main attested may be used again and attested by this run.
-            gh attestation verify "oci://$image" --repo "$GITHUB_REPOSITORY" \
-              --source-ref refs/heads/main --source-digest "$GITHUB_SHA"
-            docker tag "$image" mcp-komodo-rs:ci
-            echo "PUBLISHED=true" >> "$GITHUB_ENV"
-          elif [[ "$(<"$RUNNER_TEMP/inspect.err")" != "ERROR: $image: not found" ]]; then
-            cat "$RUNNER_TEMP/inspect.err" >&2
-            exit 1
-          fi
       - name: Build and smoke the source image
         run: bash scripts/test_image.sh
       - name: Scan the tested image and generate release evidence
@@ -214,8 +219,9 @@ jobs:
           name: image-evidence-${{ github.sha }}
           path: artifacts/*.json
           if-no-files-found: error
+          overwrite: true
           retention-days: 90
-      - name: Publish the tested image
+      - name: Push the tested image under a temporary tag
         id: publish
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -267,3 +273,33 @@ jobs:
           path: artifacts/komodo-publication.json
           if-no-files-found: error
           retention-days: 90
+
+  # Last, so that the tag only ever names an image with complete evidence. It is its own
+  # job, so that re-running it after a registry failure does not build another image.
+  tag:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      packages: write
+    env:
+      IMAGE: ghcr.io/chrisbennight/mcp-komodo-rs
+    steps:
+      - name: Assign the commit tag
+        env:
+          IMAGE_DIGEST: ${{ needs.publish.outputs.digest }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          if docker buildx imagetools inspect "$IMAGE:sha-$GITHUB_SHA" 2> inspect.err; then
+            echo "this commit already has a complete image, which stays"
+            exit 0
+          elif [[ "$(<inspect.err)" != "ERROR: $IMAGE:sha-$GITHUB_SHA: not found" ]]; then
+            cat inspect.err >&2
+            exit 1
+          fi
+          docker buildx imagetools create --prefer-index=false \
+            --tag "$IMAGE:sha-$GITHUB_SHA" "$IMAGE@$IMAGE_DIGEST"
+          published_digest="$(docker buildx imagetools inspect "$IMAGE:sha-$GITHUB_SHA" --format '{{.Manifest.Digest}}')"
+          test "$published_digest" = "$IMAGE_DIGEST"

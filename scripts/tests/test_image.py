@@ -26,7 +26,7 @@ if args[0] == os.environ.get('DOCKER_TEST_FAIL'):
 
 
 class ImageSmokeTests(unittest.TestCase):
-    def run_image_check(self, fail: str = "", published: str = ""):
+    def run_image_check(self, fail: str = ""):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             docker = root / "docker"
@@ -41,7 +41,6 @@ class ImageSmokeTests(unittest.TestCase):
                 "PATH": f"{root}:{os.environ['PATH']}",
                 "DOCKER_TEST_LOG": str(log),
                 "DOCKER_TEST_FAIL": fail,
-                "PUBLISHED": published,
                 "KOMODO_MCP_READ_API_SECRET": "inherited-test-value",
                 "KOMODO_MCP_ADMIN_API_SECRET": "inherited-test-value",
             }
@@ -67,12 +66,6 @@ class ImageSmokeTests(unittest.TestCase):
             if arg == "-e":
                 self.assertNotIn("=", args[index + 1])
         self.assertEqual(calls[-1]["args"][0:2], ["rm", "-f"])
-
-    def test_a_published_image_is_checked_without_building_another(self) -> None:
-        result, calls = self.run_image_check(published="true")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(any(call["args"][:2] == ["build", "--tag"] for call in calls))
-        self.assertEqual(next(call["args"] for call in calls if call["args"][0] == "create")[-1], "mcp-komodo-rs:ci")
 
     def test_unhealthy_image_fails_and_is_removed(self) -> None:
         result, calls = self.run_image_check("exec")
