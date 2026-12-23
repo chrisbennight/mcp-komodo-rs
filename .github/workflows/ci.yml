@@ -13,7 +13,7 @@ permissions:
 # turns, so that it gets one image.
 concurrency:
   group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   dependencies:
@@ -183,6 +183,7 @@ jobs:
       # A commit is published once: a repeated run tests and records the image that already has the tag.
       - name: Look for a published image
         env:
+          GH_TOKEN: ${{ github.token }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           image="ghcr.io/chrisbennight/mcp-komodo-rs:sha-${GITHUB_SHA}"
@@ -193,6 +194,9 @@ jobs:
             docker pull "$image"
             revision="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")"
             test "$revision" = "$GITHUB_SHA"
+            # Only an image that main attested may be used again and attested by this run.
+            gh attestation verify "oci://$image" --repo "$GITHUB_REPOSITORY" \
+              --source-ref refs/heads/main --source-digest "$GITHUB_SHA"
             docker tag "$image" mcp-komodo-rs:ci
             echo "PUBLISHED=true" >> "$GITHUB_ENV"
           elif [[ "$(<"$RUNNER_TEMP/inspect.err")" != "ERROR: $image: not found" ]]; then

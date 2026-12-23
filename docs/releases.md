@@ -53,7 +53,9 @@ published and attested the image for its commit, and it never moves a version to
 an immutable deployment reference; a tag alone is not an immutability guarantee.
 A later push to `main` neither skips nor cancels a publication that has started.
 If a push fails, check the registry and workflow before rerunning it rather than
-assuming nothing was published.
+assuming nothing was published. A repeated run keeps the image a commit already
+has, and only if `main` attested it. If the attestation itself failed, publish
+the next commit instead.
 
 The image revision label identifies the full checked-out Git commit, matching
 the source revision used by the publisher and downstream image verification.
