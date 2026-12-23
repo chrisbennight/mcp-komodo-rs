@@ -24,6 +24,7 @@ case "$1 $2 $3" in
     if [ ! -f "$tag" ]; then echo "ERROR: $4: not found" >&2; exit 1; fi
     cat "$tag" ;;
   "buildx imagetools create") echo "$*" >> "$STATE/created" ;;
+  "image inspect "*) cat "$STATE/revision" ;;
   "pull "*|"tag "*) echo "$1" >> "$STATE/prepared" ;;
 esac
 """
@@ -118,6 +119,11 @@ class WorkflowStepTests(unittest.TestCase):
         self.assertFalse((self.state / "env").exists())
         (self.state / "unreadable" / tag).unlink()
         (self.state / "tags" / tag).write_text(DIGEST)
+        (self.state / "revision").write_text("b" * 40)
+        self.assertNotEqual(self.run_step("ci.yml", step, **environment).returncode, 0)
+        self.assertFalse((self.state / "env").exists())
+        (self.state / "prepared").unlink()
+        (self.state / "revision").write_text(COMMIT)
         self.assertEqual(self.run_step("ci.yml", step, **environment).returncode, 0)
         self.assertEqual((self.state / "env").read_text(), "PUBLISHED=true\n")
         self.assertEqual((self.state / "prepared").read_text().split(), ["pull", "tag"])

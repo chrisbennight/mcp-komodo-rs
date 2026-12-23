@@ -12,7 +12,7 @@ permissions:
 # Runs for different commits of main never wait for or cancel each other. Runs for one commit take
 # turns, so that it gets one image.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -187,9 +187,12 @@ jobs:
         run: |
           image="ghcr.io/chrisbennight/mcp-komodo-rs:sha-${GITHUB_SHA}"
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          unset GHCR_TOKEN
           trap 'docker logout ghcr.io' EXIT
           if docker buildx imagetools inspect "$image" > /dev/null 2> "$RUNNER_TEMP/inspect.err"; then
             docker pull "$image"
+            revision="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")"
+            test "$revision" = "$GITHUB_SHA"
             docker tag "$image" mcp-komodo-rs:ci
             echo "PUBLISHED=true" >> "$GITHUB_ENV"
           elif [[ "$(<"$RUNNER_TEMP/inspect.err")" != "ERROR: $image: not found" ]]; then
