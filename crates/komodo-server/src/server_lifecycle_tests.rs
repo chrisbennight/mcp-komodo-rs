@@ -527,11 +527,16 @@ async fn timeout_during_resolution_never_submits_an_action_configuration_or_file
             .oneshot(fixture.request(tool, &arguments))
             .await
             .unwrap();
-        assert!(
-            response.status() == StatusCode::REQUEST_TIMEOUT || response.status() == StatusCode::OK
-        );
+        let status = response.status();
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
-        assert!(std::str::from_utf8(&body).unwrap().contains("reconcile"));
+        let body = std::str::from_utf8(&body).unwrap();
+        // The HTTP layer cannot see which tool ran, so its timeout always
+        // mentions reconciliation; the handler knows no write was sent.
+        match status {
+            StatusCode::REQUEST_TIMEOUT => assert!(body.contains("reconcile"), "{body}"),
+            StatusCode::OK => assert!(body.contains("no write was sent"), "{body}"),
+            other => panic!("unexpected status {other}"),
+        }
         tokio::time::sleep(Duration::from_millis(600)).await;
         let requests = fixture.requests().await;
         assert_eq!(

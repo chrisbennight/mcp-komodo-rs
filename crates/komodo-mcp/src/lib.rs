@@ -1495,6 +1495,9 @@ pub struct KomodoMcp {
     admin: Option<Arc<dyn KomodoApi>>,
     budget: Option<execution::ExecutionBudget>,
     rpc_cancellation: Option<tokio_util::sync::CancellationToken>,
+    /// Set once this invocation has handed out the administrative client, so
+    /// a write may have been submitted from then on.
+    write_started: Option<Arc<std::sync::atomic::AtomicBool>>,
     profile: ToolProfile,
     credential_files: Option<(String, Arc<dyn files::CredentialFiles>)>,
 }
@@ -1508,6 +1511,7 @@ impl KomodoMcp {
             admin: Some(admin),
             budget: None,
             rpc_cancellation: None,
+            write_started: None,
             profile: ToolProfile::Full,
             credential_files: None,
         }
@@ -1521,6 +1525,7 @@ impl KomodoMcp {
             admin: None,
             budget: None,
             rpc_cancellation: None,
+            write_started: None,
             profile: ToolProfile::Status,
             credential_files: None,
         }
@@ -1584,9 +1589,13 @@ impl KomodoMcp {
         {
             return Err(execution::ended_before_write());
         }
-        self.admin.as_deref().ok_or_else(|| {
+        let admin = self.admin.as_deref().ok_or_else(|| {
             McpError::invalid_request("administrative upstream credentials unavailable", None)
-        })
+        })?;
+        if let Some(started) = &self.write_started {
+            started.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(admin)
     }
 
     /// Return the immutable full catalog, built once from the executable registry.
@@ -2628,13 +2637,13 @@ impl KomodoMcp {
     ) -> Result<CallToolResponse, McpError> {
         let mut invocation = self.clone();
         invocation.rpc_cancellation = Some(cancellation.clone());
-        // Only a mutation can have reached Komodo before its lifetime ended.
-        // Read-only tools and unknown names never send a write.
-        let may_have_written = TOOL_REGISTRY
-            .iter()
-            .any(|spec| spec.name == params.name.as_ref() && !spec.behavior.read_only);
+        // Every write goes through `admin()`, which records when it hands out
+        // the administrative client. Until then no write can have been sent,
+        // whatever the tool is.
+        let write_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        invocation.write_started = Some(Arc::clone(&write_started));
         let ended = || {
-            if may_have_written {
+            if write_started.load(std::sync::atomic::Ordering::SeqCst) {
                 execution::ended()
             } else {
                 execution::ended_before_write()
@@ -3706,6 +3715,9 @@ mod tests {
         /// be asserted; the fake would otherwise discard the argument.
         recorded: std::sync::Arc<std::sync::Mutex<Vec<StackConfigPatch>>>,
         cancel_on_resolution: Option<tokio_util::sync::CancellationToken>,
+        /// Cancels this token once an action is submitted, then never answers,
+        /// so the caller's lifetime ends after the write was sent.
+        cancel_on_submission: Option<tokio_util::sync::CancellationToken>,
         collection_reads: std::sync::atomic::AtomicUsize,
     }
 
@@ -4390,6 +4402,10 @@ mod tests {
             Box::pin(async move {
                 self.attempts
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(cancellation) = &self.cancel_on_submission {
+                    cancellation.cancel();
+                    std::future::pending::<()>().await;
+                }
                 if let Some(error) = &self.failure {
                     return Err(error.clone());
                 }
@@ -4569,10 +4585,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_mutation_tool_keeps_the_outcome_unknown() {
+    async fn cancelled_mutation_tool_before_submission_reports_that_no_write_was_sent() {
         let cancellation = tokio_util::sync::CancellationToken::new();
         cancellation.cancel();
-        let error = handler()
+        let admin = Arc::new(FakeApi::default());
+        let attempts = Arc::clone(&admin.attempts);
+        let error = KomodoMcp::new(Arc::new(FakeApi::default()), admin)
             .invoke(
                 CallToolRequestParams::new("stacks_stop")
                     .with_arguments(arguments(&json!({"selector":"stack-1"}))),
@@ -4580,7 +4598,28 @@ mod tests {
             )
             .await
             .expect_err("cancelled before completion");
+        assert_no_write_sent(&error);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn cancellation_after_submission_keeps_the_outcome_unknown() {
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let admin = Arc::new(FakeApi {
+            cancel_on_submission: Some(cancellation.clone()),
+            ..FakeApi::default()
+        });
+        let attempts = Arc::clone(&admin.attempts);
+        let error = KomodoMcp::new(Arc::new(FakeApi::default()), admin)
+            .invoke(
+                CallToolRequestParams::new("stacks_stop")
+                    .with_arguments(arguments(&json!({"selector":"stack-1"}))),
+                cancellation,
+            )
+            .await
+            .expect_err("cancelled after submission");
         assert_outcome_unknown(&error);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

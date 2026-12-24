@@ -8,7 +8,8 @@ does not prove a queued operation has completed.
 An ingress deadline can instead produce HTTP 408, and shutdown can produce
 HTTP 503. The HTTP layer runs before the tool is known, so its text always
 mentions reconciliation. If a mutation tool returns its cancellation error
-first, its MCP error marks the outcome unknown and retry unsafe. These
+first, after its administrative call may have been submitted, its MCP error
+marks the outcome unknown and retry unsafe. These
 request-lifetime failures need not include a resolved target or receipt; use
 the original intended resource and the operation-specific evidence below.
 Cancellation stops local work and prevents later submission, but cannot
