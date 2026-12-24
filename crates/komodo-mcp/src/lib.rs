@@ -1589,13 +1589,19 @@ impl KomodoMcp {
         {
             return Err(execution::ended_before_write());
         }
-        let admin = self.admin.as_deref().ok_or_else(|| {
-            McpError::invalid_request("administrative upstream credentials unavailable", None)
-        })?;
+        let admin = self.admin_client()?;
         if let Some(started) = &self.write_started {
             started.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         Ok(admin)
+    }
+
+    /// Confirm administrative credentials exist without handing out the client,
+    /// so no write is recorded as started.
+    fn admin_client(&self) -> Result<&dyn KomodoApi, McpError> {
+        self.admin.as_deref().ok_or_else(|| {
+            McpError::invalid_request("administrative upstream credentials unavailable", None)
+        })
     }
 
     /// Return the immutable full catalog, built once from the executable registry.
@@ -2552,7 +2558,7 @@ impl KomodoMcp {
     ) -> Result<CallToolResult, McpError> {
         let input = parse::<WebhookSecretWriteInput>(params)?;
         validate_selector(&input.selector)?;
-        self.admin()?;
+        self.admin_client()?;
         let secret = match input.secret {
             WebhookSecretInput::Inherited => Zeroizing::new(String::new()),
             WebhookSecretInput::Custom { file } => {
@@ -3715,6 +3721,9 @@ mod tests {
         /// be asserted; the fake would otherwise discard the argument.
         recorded: std::sync::Arc<std::sync::Mutex<Vec<StackConfigPatch>>>,
         cancel_on_resolution: Option<tokio_util::sync::CancellationToken>,
+        /// Never answers the resolution read after cancelling, so the caller's
+        /// cancellation wins while resolution is still pending.
+        hang_on_resolution: bool,
         /// Cancels this token once an action is submitted, then never answers,
         /// so the caller's lifetime ends after the write was sent.
         cancel_on_submission: Option<tokio_util::sync::CancellationToken>,
@@ -3924,6 +3933,9 @@ mod tests {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if let Some(cancellation) = &self.cancel_on_resolution {
                     cancellation.cancel();
+                    if self.hang_on_resolution {
+                        std::future::pending::<()>().await;
+                    }
                 }
                 Ok(vec![
                     ResourceListItem {
@@ -4657,6 +4669,31 @@ mod tests {
         .invoke(
             CallToolRequestParams::new("stacks_stop")
                 .with_arguments(arguments(&json!({"selector":"stack-1"}))),
+            cancellation,
+        )
+        .await
+        .expect_err("cancelled during resolution");
+        assert_no_write_sent(&error);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn cancellation_while_resolving_a_webhook_secret_write_reports_that_no_write_was_sent() {
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let admin = Arc::new(FakeApi::default());
+        let attempts = Arc::clone(&admin.attempts);
+        let error = KomodoMcp::new(
+            Arc::new(FakeApi {
+                cancel_on_resolution: Some(cancellation.clone()),
+                hang_on_resolution: true,
+                ..FakeApi::default()
+            }),
+            admin,
+        )
+        .invoke(
+            CallToolRequestParams::new("stacks_webhook_secret_write").with_arguments(arguments(
+                &json!({"selector":"stack-1","secret":{"source":"inherited"}}),
+            )),
             cancellation,
         )
         .await
