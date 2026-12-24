@@ -527,11 +527,16 @@ async fn timeout_during_resolution_never_submits_an_action_configuration_or_file
             .oneshot(fixture.request(tool, &arguments))
             .await
             .unwrap();
-        assert!(
-            response.status() == StatusCode::REQUEST_TIMEOUT || response.status() == StatusCode::OK
-        );
+        let status = response.status();
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
-        assert!(std::str::from_utf8(&body).unwrap().contains("reconcile"));
+        let body = std::str::from_utf8(&body).unwrap();
+        // The HTTP layer cannot see which tool ran, so its timeout always
+        // mentions reconciliation; the handler knows no write was sent.
+        match status {
+            StatusCode::REQUEST_TIMEOUT => assert!(body.contains("reconcile"), "{body}"),
+            StatusCode::OK => assert!(body.contains("no write was sent"), "{body}"),
+            other => panic!("unexpected status {other}"),
+        }
         tokio::time::sleep(Duration::from_millis(600)).await;
         let requests = fixture.requests().await;
         assert_eq!(
@@ -855,4 +860,116 @@ async fn docker_cache_evidence_and_inspection_survive_the_http_boundary() {
             .await;
         assert_eq!(authorized["result"]["sensitivity"], "secret");
     }
+}
+
+/// Komodo Core 2.3.4 reports refusals and missing resources as HTTP 500.
+#[tokio::test]
+async fn komodo_refusals_reach_the_caller_with_their_reason_and_outcome() {
+    const REFUSED: &str = "User does not have required permissions on this Server. Must have at least Read permissions, as well as these specific permissions: [Inspect]";
+    let fixture = Fixture::new(Duration::from_secs(2)).await;
+    let id = "c".repeat(64);
+    for (kind, result) in [
+        (
+            "ListStacks",
+            json!([{"id":"stack-1","name":"stack","type":"Stack",
+                "info":{"state":"running","services":[]}}]),
+        ),
+        (
+            "ListServers",
+            json!([{"id":"server-1","name":"host","type":"Server","info":{"state":"ok"}}]),
+        ),
+        (
+            "ListContainers",
+            json!([{"name":"web","id":id,"state":"running"}]),
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"type":kind})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(result))
+            .mount(&fixture.upstream)
+            .await;
+    }
+    for (kind, text, calls) in [
+        ("InspectContainer", REFUSED, 2),
+        ("GetUpdate", "no update exists with given id", 1),
+        ("RestartStack", "Did not find any Stack matching stack-1", 1),
+        ("StopStack", "Stack busy", 1),
+    ] {
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"type":kind})))
+            .respond_with(
+                ResponseTemplate::new(500).set_body_json(json!({"error":text,"trace":[]})),
+            )
+            .expect(calls)
+            .mount(&fixture.upstream)
+            .await;
+    }
+
+    let inspect = fixture
+        .json_response(fixture.request(
+            "servers_containers_inspect",
+            &json!({"server":"host","container":"web"}),
+        ))
+        .await;
+    let message = inspect["error"]["message"].as_str().unwrap();
+    assert_eq!(
+        message,
+        format!(
+            "Komodo returned HTTP 500 to InspectContainer; Komodo refused: permission denied; Komodo reported: {REFUSED}"
+        )
+    );
+    assert_eq!(
+        inspect["error"]["data"],
+        json!({"upstream":{"httpStatus":500,"request":"InspectContainer",
+            "diagnostic":{"error":REFUSED,"trace":[]},"diagnosticUnavailable":null,
+            "credentialValuesPresent":false,"untrusted":true}})
+    );
+
+    // A failed label inspection keeps the same status, request and reason.
+    let search = fixture
+        .json_response(fixture.request(
+            "servers_containers_search",
+            &json!({"server":"host","compose_project":"app"}),
+        ))
+        .await;
+    let unresolved = &search["result"]["structuredContent"]["unresolved"][0];
+    assert_eq!(unresolved["reason"], message, "{search}");
+    assert_eq!(unresolved["upstream"]["httpStatus"], 500);
+    assert_eq!(unresolved["upstream"]["request"], "InspectContainer");
+    assert_eq!(unresolved["upstream"]["diagnostic"]["error"], REFUSED);
+
+    let lookup = fixture
+        .json_response(fixture.request(
+            "operations_status",
+            &json!({"operation_id":"operation-absent"}),
+        ))
+        .await;
+    assert_eq!(
+        lookup["error"]["message"], "operation not found",
+        "{lookup}"
+    );
+    assert_eq!(lookup["error"]["code"], -32602);
+
+    // Core resolves an execution's target before recording it, so a missing
+    // stack establishes that nothing happened; an unrecognized failure does not.
+    let refused = fixture
+        .json_response(fixture.request("stacks_restart", &json!({"selector":"stack"})))
+        .await;
+    assert!(
+        refused["error"]["data"].get("outcome").is_none(),
+        "{refused}"
+    );
+    assert!(
+        refused["error"]["message"].as_str().unwrap().starts_with(
+            "Komodo returned HTTP 500 to RestartStack; Komodo reports the resource does not exist"
+        ),
+        "{refused}"
+    );
+    let uncertain = fixture
+        .json_response(fixture.request("stacks_stop", &json!({"selector":"stack"})))
+        .await;
+    assert_eq!(
+        uncertain["error"]["data"]["outcome"], "unknown",
+        "{uncertain}"
+    );
 }

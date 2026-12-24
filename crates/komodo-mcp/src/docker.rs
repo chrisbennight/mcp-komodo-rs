@@ -128,6 +128,9 @@ struct Unresolved {
     /// The independent result of inspecting by name, never attributed to the cached row.
     inspected_id: Option<String>,
     reason: String,
+    /// The failed inspection's upstream facts, as in a tool error's `data.upstream`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upstream: Option<super::errors::UpstreamDiagnostic>,
 }
 pub(super) type Volumes = Inventory<VolumeListItem>;
 
@@ -223,7 +226,7 @@ impl KomodoMcp {
         if let Some(project) = input.compose_project {
             for mut item in std::mem::take(&mut page.items) {
                 if item.labels.is_none()
-                    && let Err((reason, inspected_id)) =
+                    && let Err((reason, inspected_id, upstream)) =
                         self.inspect_labels(&page.server.id, &mut item).await
                 {
                     unresolved.push(Unresolved {
@@ -231,6 +234,7 @@ impl KomodoMcp {
                         id: item.id,
                         reason,
                         inspected_id,
+                        upstream,
                     });
                     continue;
                 }
@@ -252,16 +256,27 @@ impl KomodoMcp {
         &self,
         server: &str,
         item: &mut ContainerListItem,
-    ) -> Result<(), (String, Option<String>)> {
+    ) -> Result<
+        (),
+        (
+            String,
+            Option<String>,
+            Option<super::errors::UpstreamDiagnostic>,
+        ),
+    > {
         let id = item.id.as_deref().filter(|id| !id.is_empty());
         let selector = id.unwrap_or(&item.name);
         validate_selector(selector)
-            .map_err(|_| ("Invalid inspection selector".to_owned(), None))?;
-        let container = self
-            .read
-            .container(server, selector)
-            .await
-            .map_err(|err| (err.to_string(), None))?;
+            .map_err(|_| ("Invalid inspection selector".to_owned(), None, None))?;
+        let container = self.read.container(server, selector).await.map_err(|err| {
+            // Reuse the tool error projection so the status, request and
+            // reason survive, including any diagnostic file.
+            let error = self.api_error(err);
+            let upstream = error
+                .data
+                .and_then(|mut data| serde_json::from_value(data["upstream"].take()).ok());
+            (error.message.into_owned(), None, upstream)
+        })?;
         let Some(id) = id else {
             // Reusing a container name does not preserve the cache entry's identity.
             let inspected_id = container
@@ -272,14 +287,19 @@ impl KomodoMcp {
             return Err((
                 "No cached ID to verify the inspected container".into(),
                 inspected_id,
+                None,
             ));
         };
         if container.id.as_deref() != Some(id) {
-            return Err(("Inspection returned a different identity".into(), None));
+            return Err((
+                "Inspection returned a different identity".into(),
+                None,
+                None,
+            ));
         }
         item.labels = container.config.and_then(|c| c.labels);
         if item.labels.is_none() {
-            return Err(("Core did not report labels".into(), None));
+            return Err(("Core did not report labels".into(), None, None));
         }
         Ok(())
     }

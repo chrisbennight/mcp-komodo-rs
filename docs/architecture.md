@@ -81,11 +81,11 @@ the administrative submission boundary checks them again after any resolution
 read. Overload is rejected, and local work stops on expiry, transport cancellation,
 or shutdown. See [request limits](configuration.md#listener-and-request-limits).
 
-Idempotent reads retry once only on an unavailable transport while the request
-lifetime permits it. Mutations are never retried. A request cancelled before
+Idempotent reads retry once only on an unavailable transport or an unrecognized
+Komodo server error while the request lifetime permits it. Mutations are never retried. A request cancelled before
 submission sends no mutation; cancellation after submission does not roll back
 an upstream effect. An unavailable response after a mutation is an ambiguous
-outcome. An upstream mutation error names the resolved target and relevant read
+outcome unless the connection was never established. An upstream mutation error names the resolved target and relevant read
 tool without echoing submitted values. Request-lifetime errors can instead lack
 a target or receipt and conservatively require reconciliation. Follow the
 [operation-specific reconciliation guide](reconciliation.md) instead of

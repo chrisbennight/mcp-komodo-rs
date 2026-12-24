@@ -1010,7 +1010,7 @@ struct ServerStatus {
     name: String,
     /// Normalized Komodo server state.
     state: String,
-    /// Derived health category: healthy, unhealthy, or disabled.
+    /// Derived health category: healthy, unhealthy, disabled, or unknown.
     health: String,
     /// Periphery version when Komodo reports one.
     version: Option<String>,
@@ -1028,7 +1028,7 @@ struct StackStatus {
     name: String,
     /// Normalized stack state.
     state: String,
-    /// Derived health category: healthy, unhealthy, or down.
+    /// Derived health category: healthy, unhealthy, down, or unknown.
     health: String,
     /// Number of services reported for the stack.
     service_count: usize,
@@ -1050,7 +1050,7 @@ struct DeploymentStatus {
     name: String,
     /// Normalized deployment state.
     state: String,
-    /// Derived health category: healthy, unhealthy, or down.
+    /// Derived health category: healthy, unhealthy, down, or unknown.
     health: String,
     /// Whether Komodo reports a newer image for the configured tag.
     update_available: bool,
@@ -1168,7 +1168,7 @@ struct StackDiagnostics {
     name: String,
     /// Normalized stack state.
     state: String,
-    /// Derived health category: healthy, unhealthy, or down.
+    /// Derived health category: healthy, unhealthy, down, or unknown.
     health: String,
     /// Short Docker-provided status text, when Komodo reports one.
     status_message: Option<String>,
@@ -1495,6 +1495,9 @@ pub struct KomodoMcp {
     admin: Option<Arc<dyn KomodoApi>>,
     budget: Option<execution::ExecutionBudget>,
     rpc_cancellation: Option<tokio_util::sync::CancellationToken>,
+    /// Set once this invocation has handed out the administrative client, so
+    /// a write may have been submitted from then on.
+    write_started: Option<Arc<std::sync::atomic::AtomicBool>>,
     profile: ToolProfile,
     credential_files: Option<(String, Arc<dyn files::CredentialFiles>)>,
 }
@@ -1508,6 +1511,7 @@ impl KomodoMcp {
             admin: Some(admin),
             budget: None,
             rpc_cancellation: None,
+            write_started: None,
             profile: ToolProfile::Full,
             credential_files: None,
         }
@@ -1521,6 +1525,7 @@ impl KomodoMcp {
             admin: None,
             budget: None,
             rpc_cancellation: None,
+            write_started: None,
             profile: ToolProfile::Status,
             credential_files: None,
         }
@@ -1582,8 +1587,18 @@ impl KomodoMcp {
             .as_ref()
             .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
         {
-            return Err(execution::ended());
+            return Err(execution::ended_before_write());
         }
+        let admin = self.admin_client()?;
+        if let Some(started) = &self.write_started {
+            started.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(admin)
+    }
+
+    /// Confirm administrative credentials exist without handing out the client,
+    /// so no write is recorded as started.
+    fn admin_client(&self) -> Result<&dyn KomodoApi, McpError> {
         self.admin.as_deref().ok_or_else(|| {
             McpError::invalid_request("administrative upstream credentials unavailable", None)
         })
@@ -2543,7 +2558,7 @@ impl KomodoMcp {
     ) -> Result<CallToolResult, McpError> {
         let input = parse::<WebhookSecretWriteInput>(params)?;
         validate_selector(&input.selector)?;
-        self.admin()?;
+        self.admin_client()?;
         let secret = match input.secret {
             WebhookSecretInput::Inherited => Zeroizing::new(String::new()),
             WebhookSecretInput::Custom { file } => {
@@ -2616,20 +2631,42 @@ impl ServerHandler for KomodoMcp {
         params: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        self.invoke(params, context.ct).await
+    }
+}
+
+impl KomodoMcp {
+    async fn invoke(
+        &self,
+        params: CallToolRequestParams,
+        cancellation: tokio_util::sync::CancellationToken,
+    ) -> Result<CallToolResponse, McpError> {
         let mut invocation = self.clone();
-        invocation.rpc_cancellation = Some(context.ct.clone());
+        invocation.rpc_cancellation = Some(cancellation.clone());
+        // Every write goes through `admin()`, which records when it hands out
+        // the administrative client. Until then no write can have been sent,
+        // whatever the tool is.
+        let write_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        invocation.write_started = Some(Arc::clone(&write_started));
+        let ended = || {
+            if write_started.load(std::sync::atomic::Ordering::SeqCst) {
+                execution::ended()
+            } else {
+                execution::ended_before_write()
+            }
+        };
         let result = if let Some(budget) = &invocation.budget {
             budget.check()?;
             tokio::select! {
                 biased;
-                () = context.ct.cancelled() => Err(execution::ended()),
-                () = budget.ended() => Err(execution::ended()),
+                () = cancellation.cancelled() => Err(ended()),
+                () = budget.ended() => Err(ended()),
                 result = invocation.dispatch(&params) => result,
             }
         } else {
             tokio::select! {
                 biased;
-                () = context.ct.cancelled() => Err(execution::ended()),
+                () = cancellation.cancelled() => Err(ended()),
                 result = invocation.dispatch(&params) => result,
             }
         };
@@ -3080,9 +3117,12 @@ fn select<I>(
     let mut matches = resources
         .into_iter()
         .filter(|item| item.name.eq_ignore_ascii_case(selector));
-    let item = matches
-        .next()
-        .ok_or_else(|| McpError::invalid_params("resource not found", None))?;
+    let item = matches.next().ok_or_else(|| {
+        McpError::invalid_params(
+            "no matching resource is visible to the read credentials",
+            None,
+        )
+    })?;
     if matches.next().is_some() {
         return Err(McpError::invalid_params(
             "selector is ambiguous; use the exact resource id",
@@ -3096,6 +3136,7 @@ fn normalize_server(item: ResourceListItem<ServerInfo>) -> ServerStatus {
     let health = match item.info.state.to_ascii_lowercase().as_str() {
         "ok" => "healthy",
         "disabled" => "disabled",
+        "unknown" => "unknown",
         _ => "unhealthy",
     };
     ServerStatus {
@@ -3112,6 +3153,7 @@ fn stack_health(state: &str, project_missing: bool) -> &'static str {
     match state.to_ascii_lowercase().as_str() {
         "running" if !project_missing => "healthy",
         "down" => "down",
+        "unknown" => "unknown",
         _ => "unhealthy",
     }
 }
@@ -3350,6 +3392,7 @@ fn normalize_deployment(item: ResourceListItem<DeploymentInfo>) -> DeploymentSta
     let health = match item.info.state.to_ascii_lowercase().as_str() {
         "running" => "healthy",
         "not_deployed" => "down",
+        "unknown" => "unknown",
         _ => "unhealthy",
     };
     DeploymentStatus {
@@ -3678,6 +3721,12 @@ mod tests {
         /// be asserted; the fake would otherwise discard the argument.
         recorded: std::sync::Arc<std::sync::Mutex<Vec<StackConfigPatch>>>,
         cancel_on_resolution: Option<tokio_util::sync::CancellationToken>,
+        /// Never answers the resolution read after cancelling, so the caller's
+        /// cancellation wins while resolution is still pending.
+        hang_on_resolution: bool,
+        /// Cancels this token once an action is submitted, then never answers,
+        /// so the caller's lifetime ends after the write was sent.
+        cancel_on_submission: Option<tokio_util::sync::CancellationToken>,
         collection_reads: std::sync::atomic::AtomicUsize,
     }
 
@@ -3884,6 +3933,9 @@ mod tests {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if let Some(cancellation) = &self.cancel_on_resolution {
                     cancellation.cancel();
+                    if self.hang_on_resolution {
+                        std::future::pending::<()>().await;
+                    }
                 }
                 Ok(vec![
                     ResourceListItem {
@@ -4362,6 +4414,10 @@ mod tests {
             Box::pin(async move {
                 self.attempts
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(cancellation) = &self.cancel_on_submission {
+                    cancellation.cancel();
+                    std::future::pending::<()>().await;
+                }
                 if let Some(error) = &self.failure {
                     return Err(error.clone());
                 }
@@ -4498,9 +4554,152 @@ mod tests {
                 .dispatch(&CallToolRequestParams::new(tool).with_arguments(arguments(&input)))
                 .await
                 .expect_err("cancelled during resolution");
-            assert!(error.message.contains("reconcile"));
+            assert_no_write_sent(&error);
             assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
         }
+    }
+
+    fn assert_no_write_sent(error: &rmcp::ErrorData) {
+        assert_eq!(
+            error.message,
+            "request cancelled or deadline exceeded; no write was sent"
+        );
+        assert!(error.data.is_none(), "no outcome or reconciliation fields");
+    }
+
+    fn assert_outcome_unknown(error: &rmcp::ErrorData) {
+        assert!(
+            error
+                .message
+                .contains("a submitted mutation may have taken effect")
+        );
+        assert_eq!(
+            error.data,
+            Some(json!({
+                "outcome": "unknown",
+                "retrySafe": false,
+                "operatorVerificationRequired": true
+            }))
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_read_only_tool_reports_that_no_write_was_sent() {
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        cancellation.cancel();
+        for tool in ["stacks_search", "system_status", "unregistered_tool"] {
+            let error = handler()
+                .invoke(CallToolRequestParams::new(tool), cancellation.clone())
+                .await
+                .expect_err("cancelled before completion");
+            assert_no_write_sent(&error);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_mutation_tool_before_submission_reports_that_no_write_was_sent() {
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        cancellation.cancel();
+        let admin = Arc::new(FakeApi::default());
+        let attempts = Arc::clone(&admin.attempts);
+        let error = KomodoMcp::new(Arc::new(FakeApi::default()), admin)
+            .invoke(
+                CallToolRequestParams::new("stacks_stop")
+                    .with_arguments(arguments(&json!({"selector":"stack-1"}))),
+                cancellation,
+            )
+            .await
+            .expect_err("cancelled before completion");
+        assert_no_write_sent(&error);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn cancellation_after_submission_keeps_the_outcome_unknown() {
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let admin = Arc::new(FakeApi {
+            cancel_on_submission: Some(cancellation.clone()),
+            ..FakeApi::default()
+        });
+        let attempts = Arc::clone(&admin.attempts);
+        let error = KomodoMcp::new(Arc::new(FakeApi::default()), admin)
+            .invoke(
+                CallToolRequestParams::new("stacks_stop")
+                    .with_arguments(arguments(&json!({"selector":"stack-1"}))),
+                cancellation,
+            )
+            .await
+            .expect_err("cancelled after submission");
+        assert_outcome_unknown(&error);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn expired_deadline_before_dispatch_reports_that_no_write_was_sent() {
+        let admin = Arc::new(FakeApi::default());
+        let attempts = Arc::clone(&admin.attempts);
+        let error = KomodoMcp::new(Arc::new(FakeApi::default()), admin)
+            .with_execution_budget(super::execution::ExecutionBudget::new(
+                tokio::time::Instant::now(),
+                tokio_util::sync::CancellationToken::new(),
+            ))
+            .invoke(
+                CallToolRequestParams::new("stacks_stop")
+                    .with_arguments(arguments(&json!({"selector":"stack-1"}))),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .expect_err("deadline already passed");
+        assert_no_write_sent(&error);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn caller_cancellation_before_submission_reports_that_no_write_was_sent() {
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let admin = Arc::new(FakeApi::default());
+        let attempts = Arc::clone(&admin.attempts);
+        let error = KomodoMcp::new(
+            Arc::new(FakeApi {
+                cancel_on_resolution: Some(cancellation.clone()),
+                ..FakeApi::default()
+            }),
+            admin,
+        )
+        .invoke(
+            CallToolRequestParams::new("stacks_stop")
+                .with_arguments(arguments(&json!({"selector":"stack-1"}))),
+            cancellation,
+        )
+        .await
+        .expect_err("cancelled during resolution");
+        assert_no_write_sent(&error);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn cancellation_while_resolving_a_webhook_secret_write_reports_that_no_write_was_sent() {
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let admin = Arc::new(FakeApi::default());
+        let attempts = Arc::clone(&admin.attempts);
+        let error = KomodoMcp::new(
+            Arc::new(FakeApi {
+                cancel_on_resolution: Some(cancellation.clone()),
+                hang_on_resolution: true,
+                ..FakeApi::default()
+            }),
+            admin,
+        )
+        .invoke(
+            CallToolRequestParams::new("stacks_webhook_secret_write").with_arguments(arguments(
+                &json!({"selector":"stack-1","secret":{"source":"inherited"}}),
+            )),
+            cancellation,
+        )
+        .await
+        .expect_err("cancelled during resolution");
+        assert_no_write_sent(&error);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     fn arguments(value: &Value) -> Map<String, Value> {
@@ -6419,6 +6618,7 @@ mod tests {
             ("Ok", "healthy"),
             ("Disabled", "disabled"),
             ("Unreachable", "unhealthy"),
+            ("Unknown", "unknown"),
         ] {
             assert_eq!(
                 normalize_server(resource(
@@ -6454,6 +6654,8 @@ mod tests {
             ("Running", true, "unhealthy"),
             ("Down", false, "down"),
             ("Deploying", false, "unhealthy"),
+            ("Stopped", false, "unhealthy"),
+            ("Unknown", false, "unknown"),
         ] {
             let normalized = normalize_stack(resource(
                 "stack",
@@ -6495,6 +6697,9 @@ mod tests {
             ("Running", "healthy"),
             ("Not_Deployed", "down"),
             ("Restarting", "unhealthy"),
+            ("Exited", "unhealthy"),
+            ("Paused", "unhealthy"),
+            ("unknown", "unknown"),
         ] {
             let normalized = normalize_deployment(resource(
                 "deployment",
@@ -6813,11 +7018,11 @@ mod tests {
         .expect("id match");
         assert_eq!(id_match.items, ["Zulu"]);
 
+        let miss = select(resources.clone(), "RESOURCE-Z").expect_err("ids are exact");
+        assert_eq!(miss.code, rmcp::model::ErrorCode::INVALID_PARAMS);
         assert_eq!(
-            select(resources.clone(), "RESOURCE-Z")
-                .expect_err("ids are exact")
-                .message,
-            "resource not found"
+            miss.message,
+            "no matching resource is visible to the read credentials"
         );
         assert_eq!(
             select(resources.clone(), "zULu").expect("name").id,
