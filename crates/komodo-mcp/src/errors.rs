@@ -26,7 +26,7 @@ pub(super) struct CredentialFailureData {
 
 #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
-struct UpstreamDiagnostic {
+pub(super) struct UpstreamDiagnostic {
     http_status: u16,
     request: String,
     diagnostic: Option<komodo_api::errors::Diagnostic>,

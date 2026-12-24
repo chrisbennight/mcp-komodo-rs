@@ -84,8 +84,10 @@ fn validate_secret(label: &'static str, value: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Local failures and typed upstream diagnostics. Display and Debug never
-/// contain response values; callers obtain ordinary diagnostic facts separately.
+/// Local failures and typed upstream diagnostics. Debug never contains response
+/// values. Display names the HTTP status and request of an upstream failure and
+/// may quote a bounded excerpt of Komodo's credential-free error text, marked as
+/// Komodo's; the complete diagnostic facts remain available separately.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ApiError {
     #[error("{0}")]
@@ -100,6 +102,9 @@ pub enum ApiError {
     NotFound,
     #[error("the Komodo request failed: {0}")]
     Unavailable(String),
+    /// The connection could not be established, so Komodo never received the request.
+    #[error("the Komodo request was not sent: {0}")]
+    NotSent(String),
     #[error("Komodo returned an incompatible response to {0}")]
     IncompatibleResponse(String),
     #[error("Komodo response exceeded the configured bound")]
@@ -119,14 +124,15 @@ impl ApiError {
         matches!(
             self,
             Self::Unavailable(_) | Self::IncompatibleResponse(_) | Self::ResponseTooLarge
-        ) || matches!(self, Self::Upstream(failure) if !matches!(failure.status, 401 | 403 | 404))
+        ) || matches!(self, Self::Upstream(failure) if !failure.refused_before_effect())
     }
 
     /// Whether the upstream explicitly reported that the requested resource is absent.
     #[must_use]
     pub fn resource_not_found(&self) -> bool {
         matches!(self, Self::NotFound)
-            || matches!(self, Self::Upstream(failure) if failure.status == 404)
+            || matches!(self, Self::Upstream(failure)
+                if failure.kind() == errors::FailureKind::ResourceMissing)
     }
 }
 
@@ -856,9 +862,12 @@ impl Client {
     ) -> Result<T, ApiError> {
         match self.post_once(family, variant, &params).await {
             Err(error)
+                // A recognized refusal or missing resource would be refused again.
                 if retry_read
-                    && (matches!(&error, ApiError::Unavailable(_))
-                        || matches!(&error, ApiError::Upstream(failure) if matches!(failure.status, 500..=599))) =>
+                    && (matches!(&error, ApiError::Unavailable(_) | ApiError::NotSent(_))
+                        || matches!(&error, ApiError::Upstream(failure)
+                            if matches!(failure.status, 500..=599)
+                                && failure.kind() == errors::FailureKind::Other)) =>
             {
                 self.post_once(family, variant, &params).await
             }
@@ -2191,6 +2200,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reads_do_not_retry_a_recognized_refusal_or_missing_resource() {
+        for (text, missing) in [
+            (
+                "User does not have required permissions on this Stack. Must have at least Read permissions",
+                false,
+            ),
+            ("no update exists with given id", true),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/read"))
+                .respond_with(
+                    ResponseTemplate::new(500).set_body_json(json!({"error":text,"trace":[]})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let error = client(&server).update("operation-1").await.unwrap_err();
+            assert_eq!(error.resource_not_found(), missing);
+            let message = error.to_string();
+            assert!(message.contains("HTTP 500 to GetUpdate"), "{message}");
+            assert!(
+                message.ends_with(&format!("Komodo reported: {text}")),
+                "{message}"
+            );
+            assert!(!message.contains("temporarily unavailable"), "{message}");
+        }
+    }
+
+    #[tokio::test]
     async fn response_failures_preserve_status_named_request_and_bounded_diagnostics() {
         for (status, expected_calls) in [(401, 1), (403, 1), (404, 1), (409, 1), (500, 2)] {
             let server = MockServer::start().await;
@@ -2203,7 +2242,6 @@ mod tests {
                 .mount(&server)
                 .await;
             let error = client(&server).version().await.expect_err("safe error");
-            assert!(!error.to_string().contains("SENTINEL"));
             let ApiError::Upstream(mut failure) = error else {
                 panic!("typed upstream failure")
             };
@@ -2362,17 +2400,29 @@ mod tests {
         let finished = tokio::time::timeout(Duration::from_secs(5), server).await;
         finished.expect("every expected request").unwrap();
         let refused = client.version().await;
+        let refused_write = client.execute(Action::RestartStack, "stack-1").await;
         // A label over 63 bytes fails in the local resolver without a DNS query.
         let host = "a".repeat(64);
         let lookup = connect(&host).version().await;
-        for (error, cause) in [
-            (write.unwrap_err(), "end of file before message length"),
-            (read.unwrap_err(), "end of file before message length"),
-            (refused.unwrap_err(), "Connection refused"),
-            (lookup.unwrap_err(), "dns error"),
+        // A request interrupted after sending may have been applied; one that
+        // never connected cannot have been.
+        for (error, cause, sent) in [
+            (
+                write.unwrap_err(),
+                "end of file before message length",
+                true,
+            ),
+            (read.unwrap_err(), "end of file before message length", true),
+            (refused.unwrap_err(), "Connection refused", false),
+            (refused_write.unwrap_err(), "Connection refused", false),
+            (lookup.unwrap_err(), "dns error", false),
         ] {
-            assert!(matches!(error, ApiError::Unavailable(_)));
-            assert!(error.mutation_outcome_unknown());
+            if sent {
+                assert!(matches!(error, ApiError::Unavailable(_)));
+            } else {
+                assert!(matches!(error, ApiError::NotSent(_)));
+            }
+            assert_eq!(error.mutation_outcome_unknown(), sent);
             let text = error.to_string();
             assert!(text.contains(cause), "{text}");
             for absent in ["read-key", "read-secret", "SENTINEL", "http://", &host] {

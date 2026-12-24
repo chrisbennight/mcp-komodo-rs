@@ -126,7 +126,9 @@ project searches use direct inspection for up to eight candidates per page.
 The window and `itemsPage.totalObserved` refer to candidates after query and
 state filtering. `itemsPage.returned` counts project matches. Continue even
 when a page has no matches. Check `unresolved` for identities whose inspection
-failed, changed identity or lacked labels. A name-only cache entry cannot establish
+failed, changed identity or lacked labels. A failed inspection keeps Komodo's
+status, request and reason in `reason` and `upstream`, shaped like a tool
+error's `data.upstream`. A name-only cache entry cannot establish
 identity across lookups. Inspect its separate `inspectedId` directly before drawing
 conclusions about its state or storage. Volumes include unused volumes.
 Both searches sort by name before applying the collection `window`. Follow
@@ -433,7 +435,17 @@ diagnostic in the MCP error's `data.upstream`. Core's `error` and `trace` fields
 remain ordinary untrusted data. A UTF-8 text response uses the same diagnostic
 shape with an empty trace; an empty or non-UTF-8 response has a null diagnostic.
 The shared response limit applies before parsing. Diagnostic values never enter
-server logs, metrics, or Rust error formatting.
+server logs or metrics.
+
+The error message names the status and request and quotes Komodo's reason,
+for example `Komodo returned HTTP 500 to InspectContainer; Komodo refused:
+permission denied; Komodo reported: User does not have required permissions
+...`. The quote joins `error` and `trace` on one line and is cut to 300
+characters; `data.upstream` keeps the complete diagnostic. A diagnostic with a
+removed credential value is never quoted: the message points to the error data
+instead. Komodo Core 2.3.4 reports most refusals as HTTP 500, so the server also
+recognizes its exact permission and missing-resource texts; see
+[compatibility](compatibility.md).
 
 Only literal values explicitly known from the request's API credentials or
 `UpdateStack.webhook_secret` receive the credential boundary. If a diagnostic
@@ -457,13 +469,17 @@ Other failures retain JSON-RPC error responses.
 
 Submitted mutations retain their uncertain-outcome and reconciliation facts
 alongside the diagnostic. Authentication, authorization, and not-found responses
-remain distinct. Reads retry a server-unavailable response at most once; mutations
-are never replayed. A diagnostic is evidence, not permission to retry a write.
+remain distinct. Reads retry a server-unavailable response or failed transport
+at most once, but not a recognized permission refusal or missing resource;
+mutations are never replayed. A diagnostic is evidence, not permission to retry
+a write.
 
 When no readable response arrives, the error message carries the reason:
 
 - A failed connection includes the network error, which tells a timeout, a name
-  lookup failure, a refused connection and a certificate problem apart.
+  lookup failure, a refused connection and a certificate problem apart. When
+  the connection was never established the message says the request was not
+  sent, and a write is not marked as having an unknown outcome.
 - An unreadable response names the Komodo request and the field or position.
 - Rejected arguments name the field that is wrong, missing or unknown.
 

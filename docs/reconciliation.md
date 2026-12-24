@@ -13,6 +13,32 @@ resource and the operation-specific evidence below. Cancellation stops local
 work and prevents later submission, but cannot retract a request already sent
 to Komodo.
 
+## Refused before any change
+
+A write that Komodo refused before changing anything has a known outcome: the
+error carries no `outcome: "unknown"` marker. That holds for HTTP 401, 403 and
+404, and for a connection that was never established. Komodo Core 2.3.4 reports
+permission refusals and missing resources as HTTP 500 with fixed texts (see
+[compatibility](compatibility.md)); those texts settle the outcome only for the
+requests whose Core handlers were checked to raise them before any change:
+
+- Executions (`DeployStack`, `RestartStack`, `StopStack`, `StartStack`,
+  `DestroyStack`, `Deploy`, `RestartDeployment`, `RunBuild`, `CancelBuild`,
+  `PullRepo`, `DestroyContainer`): the `/execute` handler `inner_handler` in
+  `bin/core/src/api/execute/mod.rs` answers once `init_execution_update` in
+  `bin/core/src/helpers/update.rs` (and `validate_cancel_build` for
+  `CancelBuild`) has resolved the target. The work and its permission check run
+  afterward in a spawned task, whose failures appear in the operation's logs.
+- `WriteStackFileContents`: `WriteStackFileContents` in
+  `bin/core/src/api/write/stack.rs` checks the stack and resolves its server,
+  swarm or linked repository before writing.
+- `UpdateStack` (configuration, Compose, environment, commands and webhook
+  writes): `update` in `bin/core/src/resource/mod.rs` checks permission first,
+  so a permission refusal settles the outcome. It looks the stack up again after
+  saving the change, so a missing stack still leaves the outcome unknown.
+
+Any other failure keeps the outcome unknown.
+
 ## Receipt available
 
 Execution tools and `stacks_file_write` normally return an `operationId`.

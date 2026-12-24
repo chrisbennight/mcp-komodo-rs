@@ -44,7 +44,27 @@ Core uses `mogh_error` 1.0.4 for HTTP failures. Its
 [`Serror` source](https://docs.rs/mogh_error/1.0.4/src/mogh_error/serror.rs.html)
 defines the `error` and `trace` diagnostic fields retained by this adapter. HTTP
 status and the named request accompany those fields. UTF-8 non-JSON failures are
-represented as diagnostic text under the same upstream response bound.
+represented as diagnostic text under the same upstream response bound. `error`
+holds the outermost anyhow message and `trace` its causes.
+
+Core 2.3.4 turns almost every handler error into HTTP 500, including permission
+refusals and missing resources. HTTP 401 and 403 count as a refusal and 404 as a
+missing resource. On other statuses the adapter recognizes only these exact
+texts, and only when Core sent them as the whole `error` with an empty `trace`:
+
+- Permission refused: `User does not have required permissions on this {type}.
+  Must have at least {level} permissions`, optionally followed by the specific
+  permissions, from `get_check_permissions` in `bin/core/src/permission.rs`.
+- Resource missing: `Did not find any {type} matching {id}` and `Cannot find
+  {type} with empty name / id` from `get` in `bin/core/src/resource/mod.rs`, and
+  `no update exists with given id` from `GetUpdate` in
+  `bin/core/src/api/read/update.rs`.
+
+The same text beneath added context, such as `Cannot attach Stack to this
+Server`, came from a nested step and stays unclassified. A recognized refusal
+or missing resource is not retried, and a missing update maps to `operation not
+found`. Which writes it settles is described in
+[write reconciliation](reconciliation.md#refused-before-any-change).
 
 The client sends the documented envelope form to `/read`, `/write`, and
 `/execute`, using the request variant in `type` and typed arguments in `params`.

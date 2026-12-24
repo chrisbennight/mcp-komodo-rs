@@ -8,11 +8,19 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::{ApiError, ReportedError};
 
 /// The top-level message is generic; the reason is in the sources, which omit the URL.
+/// A failure to connect means the request never left this process.
 pub(crate) fn unavailable(error: reqwest::Error) -> ApiError {
     let error = error.without_url();
     let chain = std::iter::successors(Some(&error as &dyn std::error::Error), |e| e.source());
-    let causes: Vec<_> = chain.map(ToString::to_string).collect();
-    ApiError::Unavailable(causes.join(": "))
+    let causes = chain
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(": ");
+    if error.is_connect() {
+        ApiError::NotSent(causes)
+    } else {
+        ApiError::Unavailable(causes)
+    }
 }
 
 /// Decode a value, or describe which field stopped it without repeating the value.
@@ -59,6 +67,18 @@ pub struct Diagnostic {
     pub trace: Vec<DiagnosticText>,
 }
 
+/// Longest excerpt of Komodo's own error text placed in the error message.
+/// The complete diagnostic stays available in the structured error data.
+const EXCERPT_CHARACTERS: usize = 300;
+
+/// Why Core refused a request, when its response establishes that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FailureKind {
+    PermissionRefused,
+    ResourceMissing,
+    Other,
+}
+
 /// Facts returned by an unsuccessful named Core request.
 #[derive(Clone, PartialEq, Eq)]
 pub struct UpstreamFailure {
@@ -68,6 +88,8 @@ pub struct UpstreamFailure {
     pub diagnostic_unavailable: Option<&'static str>,
     pub credential_values_present: Option<bool>,
     original: Option<Zeroizing<Vec<u8>>>,
+    kind: FailureKind,
+    excerpt: Option<String>,
 }
 
 impl fmt::Debug for UpstreamFailure {
@@ -82,13 +104,32 @@ impl fmt::Debug for UpstreamFailure {
 
 impl fmt::Display for UpstreamFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self.status {
-            401 => "Komodo authentication failed",
-            403 => "Komodo denied the operation",
-            404 => "the requested Komodo resource was not found",
-            500..=599 => "Komodo is temporarily unavailable",
-            _ => "Komodo rejected the named request",
-        })
+        write!(
+            formatter,
+            "Komodo returned HTTP {} to {}",
+            self.status, self.request
+        )?;
+        match (self.kind, self.status) {
+            (FailureKind::PermissionRefused, 401) => {
+                formatter.write_str("; Komodo refused: authentication failed")?;
+            }
+            (FailureKind::PermissionRefused, _) => {
+                formatter.write_str("; Komodo refused: permission denied")?;
+            }
+            (FailureKind::ResourceMissing, _) => {
+                formatter.write_str("; Komodo reports the resource does not exist")?;
+            }
+            (FailureKind::Other, _) => {}
+        }
+        match (&self.excerpt, self.diagnostic_unavailable) {
+            (Some(excerpt), _) => write!(formatter, "; Komodo reported: {excerpt}"),
+            (None, Some(reason)) => write!(
+                formatter,
+                "; Komodo's reason is not shown here ({reason}); see the error data"
+            ),
+            (None, None) => formatter
+                .write_str("; Komodo's reason contained credential values; see the error data"),
+        }
     }
 }
 
@@ -132,6 +173,8 @@ impl UpstreamFailure {
                 ),
                 credential_values_present: None,
                 original: Some(Zeroizing::new(bytes)),
+                kind: FailureKind::from_status(status),
+                excerpt: None,
             };
         };
         let mut credential_present = false;
@@ -149,10 +192,21 @@ impl UpstreamFailure {
                 .map(|text| project_text(text, &matcher, &mut credential_present, &mut fragmented))
                 .collect(),
         });
+        let diagnostic = (!fragmented).then_some(diagnostic).flatten();
+        // Joining the separately checked texts must not form a known credential.
+        let excerpt = diagnostic
+            .as_ref()
+            .and_then(inline_excerpt)
+            .filter(|text| !matcher.is_match(text.as_str()));
         Self {
             status,
             request,
-            diagnostic: (!fragmented).then_some(diagnostic).flatten(),
+            kind: diagnostic.as_ref().map_or_else(
+                || FailureKind::from_status(status),
+                |diagnostic| FailureKind::classify(status, diagnostic),
+            ),
+            excerpt,
+            diagnostic,
             diagnostic_unavailable: fragmented
                 .then_some(
                     "credential-separated text exceeds inline segment bound; use original file",
@@ -171,6 +225,51 @@ impl UpstreamFailure {
             diagnostic_unavailable: Some(reason),
             credential_values_present: None,
             original: None,
+            kind: FailureKind::from_status(status),
+            excerpt: None,
+        }
+    }
+
+    pub(crate) fn kind(&self) -> FailureKind {
+        self.kind
+    }
+
+    /// Whether Core refused this request before it could have changed anything.
+    ///
+    /// Komodo Core 2.3.4 reports a refusal as HTTP 500 with a fixed text. That
+    /// text proves no effect only where the handler raises it before its first
+    /// change, so the text rule is limited to the requests checked in Core:
+    /// - `/execute` requests return to the caller after `init_execution_update`
+    ///   (and `validate_cancel_build` for `CancelBuild`) resolves the target and
+    ///   records the operation; the work and its permission check run in a
+    ///   spawned task whose failures are recorded on that operation instead.
+    /// - `WriteStackFileContents` resolves and checks the stack, its server or
+    ///   swarm, and any linked repository before writing.
+    /// - `UpdateStack` checks permission first in `resource::update`, but looks
+    ///   the stack up again after saving the change, so a missing resource
+    ///   there leaves the outcome unknown.
+    pub(crate) fn refused_before_effect(&self) -> bool {
+        const EXECUTIONS: [&str; 12] = [
+            "DeployStack",
+            "RestartStack",
+            "StopStack",
+            "StartStack",
+            "DestroyStack",
+            "Deploy",
+            "RestartDeployment",
+            "RunBuild",
+            "CancelBuild",
+            "PullRepo",
+            "DestroyContainer",
+            "WriteStackFileContents",
+        ];
+        match self.kind {
+            _ if matches!(self.status, 401 | 403 | 404) => true,
+            FailureKind::PermissionRefused => {
+                self.request == "UpdateStack" || EXECUTIONS.contains(&self.request)
+            }
+            FailureKind::ResourceMissing => EXECUTIONS.contains(&self.request),
+            FailureKind::Other => false,
         }
     }
 
@@ -179,6 +278,95 @@ impl UpstreamFailure {
     pub fn take_credential_document(&mut self) -> Option<Zeroizing<Vec<u8>>> {
         self.original.take()
     }
+}
+
+impl FailureKind {
+    fn from_status(status: u16) -> Self {
+        match status {
+            401 | 403 => Self::PermissionRefused,
+            404 => Self::ResourceMissing,
+            _ => Self::Other,
+        }
+    }
+
+    /// Recognize only the exact texts Komodo Core 2.3.4 raises, as the whole
+    /// error with no underlying cause: `get_check_permissions` in
+    /// `bin/core/src/permission.rs`, `resource::get` in
+    /// `bin/core/src/resource/mod.rs`, and `GetUpdate` in
+    /// `bin/core/src/api/read/update.rs`. A refusal wrapped in further context
+    /// came from a nested step and is not classified.
+    fn classify(status: u16, diagnostic: &Diagnostic) -> Self {
+        let by_status = Self::from_status(status);
+        let DiagnosticText::Complete(text) = &diagnostic.error else {
+            return by_status;
+        };
+        if by_status != Self::Other || !diagnostic.trace.is_empty() {
+            by_status
+        } else if permission_refusal(text) {
+            Self::PermissionRefused
+        } else if resource_missing(text) {
+            Self::ResourceMissing
+        } else {
+            Self::Other
+        }
+    }
+}
+
+fn resource_type(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+/// `User does not have required permissions on this {type}. Must have at least
+/// {level} permissions`, optionally followed by the specific permissions.
+fn permission_refusal(text: &str) -> bool {
+    let Some((kind, rest)) = text
+        .strip_prefix("User does not have required permissions on this ")
+        .and_then(|rest| rest.split_once(". Must have at least "))
+    else {
+        return false;
+    };
+    let Some((level, specific)) = rest.split_once(" permissions") else {
+        return false;
+    };
+    resource_type(kind)
+        && matches!(level, "None" | "Read" | "Execute" | "Write")
+        && (specific.is_empty()
+            || specific
+                .strip_prefix(", as well as these specific permissions: [")
+                .is_some_and(|list| list.ends_with(']')))
+}
+
+/// `Did not find any {type} matching {id}`, `Cannot find {type} with empty
+/// name / id`, or `no update exists with given id`.
+fn resource_missing(text: &str) -> bool {
+    text == "no update exists with given id"
+        || text
+            .strip_prefix("Cannot find ")
+            .and_then(|rest| rest.strip_suffix(" with empty name / id"))
+            .is_some_and(resource_type)
+        || text
+            .strip_prefix("Did not find any ")
+            .and_then(|rest| rest.split_once(" matching "))
+            .is_some_and(|(kind, id)| resource_type(kind) && !id.is_empty())
+}
+
+/// Komodo's error and its causes on one line, cut on a character boundary.
+/// Text with a removed credential is never inlined.
+fn inline_excerpt(diagnostic: &Diagnostic) -> Option<String> {
+    let mut parts = Vec::with_capacity(diagnostic.trace.len() + 1);
+    for text in std::iter::once(&diagnostic.error).chain(&diagnostic.trace) {
+        let DiagnosticText::Complete(text) = text else {
+            return None;
+        };
+        parts.push(text.as_str());
+    }
+    let joined = parts.join(": ");
+    let mut characters = joined.chars().map(|c| if c.is_control() { ' ' } else { c });
+    let mut excerpt: String = characters.by_ref().take(EXCERPT_CHARACTERS).collect();
+    if characters.next().is_some() {
+        excerpt.push_str("...");
+    }
+    Some(excerpt)
 }
 
 fn project_text(
@@ -327,6 +515,227 @@ mod tests {
                 !matches!(status, 401 | 403 | 404)
             );
         }
+    }
+
+    const REFUSED: &str = "User does not have required permissions on this Server. Must have at least Read permissions, as well as these specific permissions: [Inspect]";
+
+    fn failure(status: u16, request: &'static str, body: &serde_json::Value) -> UpstreamFailure {
+        UpstreamFailure::from_response(
+            status,
+            request,
+            serde_json::to_vec(body).unwrap(),
+            &["synthetic-explicit-key"],
+        )
+    }
+
+    #[test]
+    fn only_exact_komodo_refusal_texts_are_classified() {
+        for (text, kind) in [
+            (REFUSED, FailureKind::PermissionRefused),
+            (
+                "User does not have required permissions on this Stack. Must have at least Write permissions",
+                FailureKind::PermissionRefused,
+            ),
+            (
+                "Did not find any Stack matching photos",
+                FailureKind::ResourceMissing,
+            ),
+            (
+                "Cannot find Server with empty name / id",
+                FailureKind::ResourceMissing,
+            ),
+            (
+                "no update exists with given id",
+                FailureKind::ResourceMissing,
+            ),
+            // Near misses stay unclassified.
+            ("Failed to query db for resource", FailureKind::Other),
+            (&format!("Request failed: {REFUSED}"), FailureKind::Other),
+            (&format!("{REFUSED} and more"), FailureKind::Other),
+            (
+                "User does not have required permissions on this Server. Must have at least Admin permissions",
+                FailureKind::Other,
+            ),
+            (
+                "User does not have required permissions on this Server. Must have at least Read permissions, as well as",
+                FailureKind::Other,
+            ),
+            ("Did not find any Stack matching ", FailureKind::Other),
+            ("Did not find any matching photos", FailureKind::Other),
+            ("Cannot find  with empty name / id", FailureKind::Other),
+            ("No update exists with given id", FailureKind::Other),
+            ("no update exists with given id.", FailureKind::Other),
+        ] {
+            let classified = failure(500, "GetUpdate", &json!({"error":text,"trace":[]}));
+            assert_eq!(classified.kind(), kind, "{text}");
+        }
+        // Text raised beneath further context came from a nested step.
+        let wrapped = failure(
+            500,
+            "UpdateStack",
+            &json!({"error":"Cannot attach Stack to this Server","trace":[REFUSED]}),
+        );
+        assert_eq!(wrapped.kind(), FailureKind::Other);
+        let with_cause = failure(
+            500,
+            "UpdateStack",
+            &json!({"error":REFUSED,"trace":["cause"]}),
+        );
+        assert_eq!(with_cause.kind(), FailureKind::Other);
+        // A text with a removed credential is not inspected.
+        let separated = failure(
+            500,
+            "GetUpdate",
+            &json!({"error":format!("Did not find any Stack matching synthetic-explicit-key"),"trace":[]}),
+        );
+        assert_eq!(separated.kind(), FailureKind::Other);
+        // Explicit statuses keep their meaning whatever the body says.
+        for (status, kind) in [
+            (401, FailureKind::PermissionRefused),
+            (403, FailureKind::PermissionRefused),
+            (404, FailureKind::ResourceMissing),
+        ] {
+            assert_eq!(
+                failure(status, "GetUpdate", &json!({"error":"x"})).kind(),
+                kind
+            );
+        }
+    }
+
+    #[test]
+    fn messages_name_the_status_request_and_komodo_reason() {
+        let refused = failure(
+            500,
+            "InspectContainer",
+            &json!({"error":REFUSED,"trace":[]}),
+        );
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "Komodo returned HTTP 500 to InspectContainer; Komodo refused: permission denied; Komodo reported: {REFUSED}"
+            )
+        );
+        let missing = failure(
+            500,
+            "GetUpdate",
+            &json!({"error":"no update exists with given id","trace":[]}),
+        );
+        assert_eq!(
+            missing.to_string(),
+            "Komodo returned HTTP 500 to GetUpdate; Komodo reports the resource does not exist; Komodo reported: no update exists with given id"
+        );
+        let authentication = failure(401, "GetVersion", &json!({"error":"invalid key"}));
+        assert_eq!(
+            authentication.to_string(),
+            "Komodo returned HTTP 401 to GetVersion; Komodo refused: authentication failed; Komodo reported: invalid key"
+        );
+        let other = failure(
+            500,
+            "UpdateStack",
+            &json!({"error":"Cannot attach Stack to this Server","trace":[REFUSED, "line\nbreak"]}),
+        );
+        assert_eq!(
+            other.to_string(),
+            format!(
+                "Komodo returned HTTP 500 to UpdateStack; Komodo reported: Cannot attach Stack to this Server: {REFUSED}: line break"
+            )
+        );
+
+        // The excerpt is cut on a character boundary and marked as cut.
+        let long = failure(
+            500,
+            "GetUpdate",
+            &json!({"error":"é".repeat(400),"trace":[]}),
+        );
+        let message = long.to_string();
+        let (_, excerpt) = message.split_once("Komodo reported: ").unwrap();
+        assert_eq!(excerpt, format!("{}...", "é".repeat(EXCERPT_CHARACTERS)));
+        let exact = failure(
+            500,
+            "GetUpdate",
+            &json!({"error":"x".repeat(EXCERPT_CHARACTERS),"trace":[]}),
+        );
+        assert!(
+            exact
+                .to_string()
+                .ends_with(&format!(": {}", "x".repeat(EXCERPT_CHARACTERS)))
+        );
+
+        // Text separated around a credential, or forming one when joined, is not inlined.
+        for (body, credential) in [
+            (
+                json!({"error":"Token rejected: synthetic-explicit-key","trace":[]}),
+                "synthetic-explicit-key",
+            ),
+            (json!({"error":"abc","trace":["def"]}), "abc: def"),
+        ] {
+            let failure = UpstreamFailure::from_response(
+                500,
+                "UpdateStack",
+                serde_json::to_vec(&body).unwrap(),
+                &[credential],
+            );
+            assert_eq!(
+                failure.to_string(),
+                "Komodo returned HTTP 500 to UpdateStack; Komodo's reason contained credential values; see the error data"
+            );
+            assert!(failure.diagnostic.is_some());
+        }
+        let empty = UpstreamFailure::from_response(500, "GetVersion", Vec::new(), &[]);
+        assert_eq!(
+            empty.to_string(),
+            "Komodo returned HTTP 500 to GetVersion; Komodo's reason is not shown here (upstream response body is empty); see the error data"
+        );
+    }
+
+    #[test]
+    fn refusals_establish_no_effect_only_where_core_checks_first() {
+        let unknown = |status, request, text: &str| {
+            crate::ApiError::Upstream(Box::new(failure(
+                status,
+                request,
+                &json!({"error":text,"trace":[]}),
+            )))
+            .mutation_outcome_unknown()
+        };
+        let missing = "Did not find any Stack matching photos";
+        for request in [
+            "DeployStack",
+            "RestartStack",
+            "StopStack",
+            "StartStack",
+            "DestroyStack",
+            "Deploy",
+            "RestartDeployment",
+            "RunBuild",
+            "CancelBuild",
+            "PullRepo",
+            "DestroyContainer",
+            "WriteStackFileContents",
+        ] {
+            assert!(!unknown(500, request, missing), "{request}");
+            assert!(!unknown(500, request, REFUSED), "{request}");
+            assert!(unknown(500, request, "Stack busy"), "{request}");
+        }
+        // UpdateStack looks the stack up again after saving the change.
+        assert!(!unknown(500, "UpdateStack", REFUSED));
+        assert!(unknown(500, "UpdateStack", missing));
+        // Requests not checked against Core keep the conservative outcome.
+        assert!(unknown(500, "SomeFutureWrite", REFUSED));
+        assert!(unknown(500, "SomeFutureWrite", missing));
+        assert!(!unknown(404, "SomeFutureWrite", "x"));
+
+        let lookup = |text: &str| {
+            crate::ApiError::Upstream(Box::new(failure(
+                500,
+                "GetUpdate",
+                &json!({"error":text,"trace":[]}),
+            )))
+            .resource_not_found()
+        };
+        assert!(lookup("no update exists with given id"));
+        assert!(!lookup(REFUSED));
+        assert!(!lookup("failed to query to db"));
     }
 
     #[test]
