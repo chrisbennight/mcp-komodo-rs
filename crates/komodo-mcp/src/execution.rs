@@ -26,9 +26,11 @@ impl ExecutionBudget {
     /// # Errors
     ///
     /// Returns a content-free cancellation error on cancellation or expiry.
+    /// Callers check before starting work, so the error states that no write
+    /// was sent.
     pub fn check(&self) -> Result<(), ErrorData> {
         if self.cancellation.is_cancelled() || Instant::now() >= self.deadline {
-            return Err(ended());
+            return Err(ended_before_write());
         }
         Ok(())
     }
@@ -42,6 +44,7 @@ impl ExecutionBudget {
     }
 }
 
+/// The lifetime ended while a mutation may already have been submitted.
 pub(crate) fn ended() -> ErrorData {
     ErrorData::internal_error(
         "request cancelled or deadline exceeded; a submitted mutation may have taken effect; reconcile with its documented read before another write",
@@ -50,5 +53,14 @@ pub(crate) fn ended() -> ErrorData {
             "retrySafe": false,
             "operatorVerificationRequired": true
         })),
+    )
+}
+
+/// The lifetime ended at a point where this server knows no write was sent,
+/// so there is nothing to reconcile.
+pub(crate) fn ended_before_write() -> ErrorData {
+    ErrorData::internal_error(
+        "request cancelled or deadline exceeded; no write was sent",
+        None,
     )
 }

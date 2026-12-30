@@ -1,5 +1,7 @@
 //! MCP catalog, normalization, and dispatch for Komodo.
 
+mod container_removal;
+mod docker;
 mod errors;
 pub mod execution;
 pub mod files;
@@ -15,6 +17,7 @@ use komodo_api::{
     Action, BuildInfo, ComposeFile, DeploymentInfo, KomodoApi, Log, MutationReceipt, OperationItem,
     RepoInfo, ResourceListItem, ResourceVersion, ServerInfo, StackConfigDetail, StackConfigPatch,
     StackDetail, StackInfo, StackService, SystemCommand, inventory::InventoryRequest,
+    stacks::BasePermission,
 };
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler,
@@ -50,8 +53,8 @@ const MAX_WRITE_CONTENT_BYTES: usize = 256 * 1024;
 const MAX_WRITE_PATHS: usize = 50;
 /// Maximum byte length accepted for a single written path field.
 const MAX_WRITE_PATH_BYTES: usize = 512;
-/// Maximum services accepted by a bounded log-tail request.
-const MAX_LOG_SERVICES: usize = 50;
+/// Maximum services per log tail, stack start or stack destroy request.
+const MAX_SELECTED_SERVICES: usize = 50;
 /// Inclusive line bounds for a bounded log-tail request.
 const MIN_LOG_TAIL: u64 = 1;
 const MAX_LOG_TAIL: u64 = 5_000;
@@ -97,7 +100,10 @@ impl ToolProfile {
                         spec.kind,
                         ToolKind::StacksDeploy
                             | ToolKind::StacksRestart
+                            | ToolKind::StacksStart
+                            | ToolKind::StacksDestroy
                             | ToolKind::StacksStop
+                            | ToolKind::ServersContainersDestroy
                             | ToolKind::DeploymentsDeploy
                             | ToolKind::DeploymentsRestart
                             | ToolKind::BuildsRun
@@ -124,6 +130,10 @@ enum ToolKind {
     SystemStatus,
     ServersSearch,
     ServersStatus,
+    ServersContainersSearch,
+    ServersContainersInspect,
+    ServersVolumesSearch,
+    ServersVolumesRead,
     ServersNetworksSearch,
     ServersNetworksRead,
     StacksSearch,
@@ -147,7 +157,10 @@ enum ToolKind {
     OperationsLogsRead,
     StacksDeploy,
     StacksRestart,
+    StacksStart,
+    StacksDestroy,
     StacksStop,
+    ServersContainersDestroy,
     DeploymentsDeploy,
     DeploymentsRestart,
     BuildsRun,
@@ -236,6 +249,26 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         "Get one server's normalized health and typed Core list facts, including addresses, public keys, and alert metadata.",
     ),
     read_spec(
+        ToolKind::ServersContainersSearch,
+        "servers_containers_search",
+        "Search cached Docker containers including stopped containers. Project filtering inspects missing labels for up to eight candidates per page. Follow itemsPage.nextOffset over candidates even on empty pages and check unresolved identities. An empty cache cannot prove absence.",
+    ),
+    read_spec(
+        ToolKind::ServersContainersInspect,
+        "servers_containers_inspect",
+        "Inspect a container directly by name or ID, including restart policy, mounts, labels and networking.",
+    ),
+    read_spec(
+        ToolKind::ServersVolumesSearch,
+        "servers_volumes_search",
+        "Search cached Docker volumes on a server including unused volumes. An empty cache cannot prove absence.",
+    ),
+    read_spec(
+        ToolKind::ServersVolumesRead,
+        "servers_volumes_read",
+        "Inspect one Docker volume, including driver options and storage metadata. Literal driver credentials transfer through native files.",
+    ),
+    read_spec(
         ToolKind::ServersNetworksSearch,
         "servers_networks_search",
         "Search a server's Docker network inventory, retaining names, identifiers, drivers, IPAM subnets and gateways, and attachment flags reported by Core. Results use bounded collection pages.",
@@ -268,7 +301,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
     read_spec(
         ToolKind::StacksComposeRead,
         "stacks_compose_read",
-        "Read one stack's Compose file contents for a chosen source: configured, latest, or deployed. Returns file paths and full contents; excludes environment and the webhook secret.",
+        "Read one stack's Compose file contents for a chosen source: configured, latest, or deployed. Returns file paths and full contents, plus provenance. For every source, provenance includes the resolved deployed Compose configuration when Core reports it; that text can contain substituted environment values, including credentials. Excludes the webhook secret field.",
     ),
     read_spec(
         ToolKind::StacksEnvironmentRead,
@@ -353,10 +386,28 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         ToolBehavior::mutation(),
     ),
     write_spec(
+        ToolKind::StacksStart,
+        "stacks_start",
+        "Start existing stack containers, optionally selecting services. Never retried. Reconcile uncertain submissions through operations_search and operations_status.",
+        ToolBehavior::mutation().idempotent(),
+    ),
+    write_spec(
+        ToolKind::StacksDestroy,
+        "stacks_destroy",
+        "Take down a stack at its current placement. Compose removes containers and managed networks, preserving named volumes and the Komodo definition. On Swarm this removes the stack. Never retried. Reconcile with operations_search and operations_status.",
+        ToolBehavior::mutation().destructive(),
+    ),
+    write_spec(
         ToolKind::StacksStop,
         "stacks_stop",
         "Stop all services of one existing stack by exact name or id using Komodo's default termination timeout, preserving its containers. Never retried. For ambiguous outcomes, use operations_search to find the operation id, then operations_status to inspect it before deciding whether to submit again.",
         ToolBehavior::mutation().destructive().idempotent(),
+    ),
+    write_spec(
+        ToolKind::ServersContainersDestroy,
+        "servers_containers_destroy",
+        "Inspect, stop and remove one container on one server, preserving volumes. Requires read-side inspect permission. Can stop running containers. Prefer a full Docker ID to avoid name reuse. Receipt target is the server. Reconcile uncertain outcomes with operations_search and operations_status before inspecting the original container ID.",
+        ToolBehavior::mutation().destructive(),
     ),
     write_spec(
         ToolKind::DeploymentsDeploy,
@@ -515,6 +566,42 @@ struct SelectorInput {
     selector: String,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct StartInput {
+    /// Exact stack name or id.
+    /// Must be 1 to 128 UTF-8 bytes with no control characters.
+    #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    selector: String,
+    /// Select up to 50 Compose service names. Empty starts all services.
+    #[serde(default)]
+    #[schemars(length(max = MAX_SELECTED_SERVICES), inner(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[a-zA-Z0-9._][a-zA-Z0-9._-]*$")))]
+    services: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DestroyInput {
+    /// Exact stack name or id.
+    /// Must be 1 to 128 UTF-8 bytes with no control characters.
+    #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    selector: String,
+    /// Select up to 50 Compose service names. Empty takes down the entire stack.
+    #[serde(default)]
+    #[schemars(length(max = MAX_SELECTED_SERVICES), inner(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[a-zA-Z0-9._][a-zA-Z0-9._-]*$")))]
+    services: Vec<String>,
+    /// Also remove containers for services missing from the current Compose file.
+    #[serde(default)]
+    remove_orphans: bool,
+    /// Termination timeout in seconds. Omit to keep Komodo's default.
+    #[schemars(range(min = 0))]
+    stop_time: Option<i32>,
+    /// Exact server name or id checked before submission. This does not lock placement.
+    /// Must be 1 to 128 UTF-8 bytes with no control characters.
+    #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    expected_server: Option<String>,
+}
+
 /// Which revision of a stack's Compose files to read.
 #[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -605,7 +692,7 @@ struct LogTailInput {
     /// Restrict logs to these services; empty includes all services.
     #[serde(default)]
     /// At most 50 names, each 1 to 128 UTF-8 bytes with no control characters.
-    #[schemars(length(max = MAX_LOG_SERVICES), inner(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$")))]
+    #[schemars(length(max = MAX_SELECTED_SERVICES), inner(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$")))]
     services: Vec<String>,
     /// Number of trailing log lines to return; accepted range is 1 through 5000.
     #[serde(default = "default_log_tail")]
@@ -923,7 +1010,7 @@ struct ServerStatus {
     name: String,
     /// Normalized Komodo server state.
     state: String,
-    /// Derived health category: healthy, unhealthy, or disabled.
+    /// Derived health category: healthy, unhealthy, disabled, or unknown.
     health: String,
     /// Periphery version when Komodo reports one.
     version: Option<String>,
@@ -941,7 +1028,7 @@ struct StackStatus {
     name: String,
     /// Normalized stack state.
     state: String,
-    /// Derived health category: healthy, unhealthy, or down.
+    /// Derived health category: healthy, unhealthy, down, or unknown.
     health: String,
     /// Number of services reported for the stack.
     service_count: usize,
@@ -963,7 +1050,7 @@ struct DeploymentStatus {
     name: String,
     /// Normalized deployment state.
     state: String,
-    /// Derived health category: healthy, unhealthy, or down.
+    /// Derived health category: healthy, unhealthy, down, or unknown.
     health: String,
     /// Whether Komodo reports a newer image for the configured tag.
     update_available: bool,
@@ -1081,7 +1168,7 @@ struct StackDiagnostics {
     name: String,
     /// Normalized stack state.
     state: String,
-    /// Derived health category: healthy, unhealthy, or down.
+    /// Derived health category: healthy, unhealthy, down, or unknown.
     health: String,
     /// Short Docker-provided status text, when Komodo reports one.
     status_message: Option<String>,
@@ -1143,6 +1230,11 @@ struct ServiceDiagnostic {
     service: String,
     /// Image reference Komodo resolved for the service.
     image: String,
+    /// Image named in the stack's latest Compose source; null when it equals
+    /// `image` or Komodo does not report it. Komodo compares the text only, and
+    /// `image` can be a local image ID, so a value here does not mean an update
+    /// exists. Use `updateAvailable` for that.
+    latest_image: Option<String>,
     /// Whether a newer image is available for the service.
     update_available: bool,
 }
@@ -1159,6 +1251,13 @@ struct StackConfigView {
     configuration: StackConfigDetail,
     /// Stack name.
     name: String,
+    /// Stack description; empty when none is set and null when not reported.
+    description: Option<String>,
+    /// Access every user has to the stack: a level, or a level with specific permissions.
+    base_permission: Option<BasePermission>,
+    /// Unix timestamp in milliseconds from Komodo's `updated_at`. Komodo sets it
+    /// when the stack is created or renamed, not when its configuration changes.
+    updated_at: Option<i64>,
     /// Whether the stack sources its files from the host rather than the UI.
     files_on_host: bool,
     /// Working directory used before running Compose.
@@ -1263,6 +1362,8 @@ struct WebhookSecretView {
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct LogTailView {
+    /// Label for the log read.
+    stage: String,
     /// The log command Komodo executed.
     command: String,
     /// Combined stdout for the tailed lines.
@@ -1271,6 +1372,10 @@ struct LogTailView {
     stderr: String,
     /// Whether Komodo reported the log read as successful.
     success: bool,
+    /// Unix timestamp in milliseconds when the log read began.
+    start_ts: i64,
+    /// Unix timestamp in milliseconds when the log read finished.
+    end_ts: i64,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
@@ -1390,6 +1495,9 @@ pub struct KomodoMcp {
     admin: Option<Arc<dyn KomodoApi>>,
     budget: Option<execution::ExecutionBudget>,
     rpc_cancellation: Option<tokio_util::sync::CancellationToken>,
+    /// Set once this invocation has handed out the administrative client, so
+    /// a write may have been submitted from then on.
+    write_started: Option<Arc<std::sync::atomic::AtomicBool>>,
     profile: ToolProfile,
     credential_files: Option<(String, Arc<dyn files::CredentialFiles>)>,
 }
@@ -1403,6 +1511,7 @@ impl KomodoMcp {
             admin: Some(admin),
             budget: None,
             rpc_cancellation: None,
+            write_started: None,
             profile: ToolProfile::Full,
             credential_files: None,
         }
@@ -1416,6 +1525,7 @@ impl KomodoMcp {
             admin: None,
             budget: None,
             rpc_cancellation: None,
+            write_started: None,
             profile: ToolProfile::Status,
             credential_files: None,
         }
@@ -1477,8 +1587,18 @@ impl KomodoMcp {
             .as_ref()
             .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
         {
-            return Err(execution::ended());
+            return Err(execution::ended_before_write());
         }
+        let admin = self.admin_client()?;
+        if let Some(started) = &self.write_started {
+            started.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(admin)
+    }
+
+    /// Confirm administrative credentials exist without handing out the client,
+    /// so no write is recorded as started.
+    fn admin_client(&self) -> Result<&dyn KomodoApi, McpError> {
         self.admin.as_deref().ok_or_else(|| {
             McpError::invalid_request("administrative upstream credentials unavailable", None)
         })
@@ -1525,6 +1645,10 @@ impl KomodoMcp {
             ToolKind::SystemStatus => self.system_status(params).await,
             ToolKind::ServersSearch => self.search_servers(params).await,
             ToolKind::ServersStatus => self.server_status(params).await,
+            ToolKind::ServersContainersSearch => self.search_containers(params).await,
+            ToolKind::ServersContainersInspect => self.inspect_container(params).await,
+            ToolKind::ServersVolumesSearch => self.search_volumes(params).await,
+            ToolKind::ServersVolumesRead => self.read_volume(params).await,
             ToolKind::ServersNetworksSearch => self.search_networks(params).await,
             ToolKind::ServersNetworksRead => self.read_network(params).await,
             ToolKind::StacksSearch => self.search_stacks(params).await,
@@ -1548,6 +1672,37 @@ impl KomodoMcp {
             ToolKind::OperationsLogsRead => self.operation_logs_read(params).await,
             ToolKind::StacksDeploy => self.mutate(params, Action::DeployStack).await,
             ToolKind::StacksRestart => self.mutate(params, Action::RestartStack).await,
+            ToolKind::ServersContainersDestroy => self.destroy_container(params).await,
+            ToolKind::StacksStart => {
+                let input = parse::<StartInput>(params)?;
+                self.stack_lifecycle(
+                    input.selector,
+                    None,
+                    Action::StartStack {
+                        services: input.services,
+                    },
+                )
+                .await
+            }
+            ToolKind::StacksDestroy => {
+                let input = parse::<DestroyInput>(params)?;
+                if input.stop_time.is_some_and(|time| time < 0) {
+                    return Err(McpError::invalid_params(
+                        "stop_time must be nonnegative",
+                        None,
+                    ));
+                }
+                self.stack_lifecycle(
+                    input.selector,
+                    input.expected_server,
+                    Action::DestroyStack {
+                        services: input.services,
+                        remove_orphans: input.remove_orphans,
+                        stop_time: input.stop_time,
+                    },
+                )
+                .await
+            }
             ToolKind::StacksStop => self.mutate(params, Action::StopStack).await,
             ToolKind::DeploymentsDeploy => self.mutate(params, Action::DeployDeployment).await,
             ToolKind::DeploymentsRestart => self.mutate(params, Action::RestartDeployment).await,
@@ -1714,11 +1869,7 @@ impl KomodoMcp {
             .stack_detail(&item.id)
             .await
             .map_err(|error| self.api_error(error))?;
-        structured(normalize_stack_config(
-            item.name,
-            detail.config,
-            input.window,
-        ))
+        structured(normalize_stack_config(item.name, detail, input.window))
     }
 
     async fn stack_compose_read(
@@ -1857,10 +2008,13 @@ impl KomodoMcp {
             .await
             .map_err(|error| self.api_error(error))?;
         structured(LogTailView {
+            stage: log.stage,
             command: log.command,
             stdout: log.stdout,
             stderr: log.stderr,
             success: log.success,
+            start_ts: log.start_ts,
+            end_ts: log.end_ts,
         })
     }
 
@@ -2092,6 +2246,58 @@ impl KomodoMcp {
         structured(normalize_operation_logs(logs, input.window))
     }
 
+    async fn stack_lifecycle(
+        &self,
+        selector: String,
+        expected_server: Option<String>,
+        action: Action,
+    ) -> Result<CallToolResult, McpError> {
+        validate_selector(&selector)?;
+        if let Some(expected) = &expected_server {
+            validate_selector(expected)?;
+        }
+        // Core passes the service list to Compose. A leading dash would select an option.
+        let services = match &action {
+            Action::StartStack { services } | Action::DestroyStack { services, .. } => {
+                services.as_slice()
+            }
+            _ => &[],
+        };
+        if services.len() > MAX_SELECTED_SERVICES
+            || services.iter().any(|name| {
+                name.is_empty()
+                    || name.len() > MAX_SELECTOR_BYTES
+                    || name.starts_with('-')
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            })
+        {
+            return Err(McpError::invalid_params(
+                "expected up to 50 Compose service names of 1 to 128 bytes without leading dashes",
+                None,
+            ));
+        }
+        let stack = select(
+            self.read
+                .stacks_inventory(InventoryRequest::Selector(&selector))
+                .await
+                .map_err(|error| self.api_error(error))?
+                .items,
+            &selector,
+        )?;
+        if let Some(expected) = expected_server
+            && stack.info.server_id.as_ref() != Some(&expected)
+            && stack.info.server_name.as_ref() != Some(&expected)
+        {
+            return Err(McpError::invalid_params(
+                "stack placement does not match expected_server",
+                None,
+            ));
+        }
+        self.execute_action(action, stack.id).await
+    }
+
     async fn mutate(
         &self,
         params: &CallToolRequestParams,
@@ -2100,16 +2306,12 @@ impl KomodoMcp {
         let input = parse::<SelectorInput>(params)?;
         validate_selector(&input.selector)?;
         let target_id = match action {
-            Action::DeployStack | Action::RestartStack | Action::StopStack => {
-                select(
-                    self.read
-                        .stacks_inventory(InventoryRequest::Selector(&input.selector))
-                        .await
-                        .map_err(|error| self.api_error(error))?
-                        .items,
-                    &input.selector,
-                )?
-                .id
+            Action::DeployStack
+            | Action::RestartStack
+            | Action::StopStack
+            | Action::StartStack { .. }
+            | Action::DestroyStack { .. } => {
+                return self.stack_lifecycle(input.selector, None, action).await;
             }
             Action::DeployDeployment | Action::RestartDeployment => {
                 select(
@@ -2145,6 +2347,14 @@ impl KomodoMcp {
                 .id
             }
         };
+        self.execute_action(action, target_id).await
+    }
+
+    async fn execute_action(
+        &self,
+        action: Action,
+        target_id: String,
+    ) -> Result<CallToolResult, McpError> {
         let receipt = self
             .admin()?
             .execute(action, &target_id)
@@ -2348,7 +2558,7 @@ impl KomodoMcp {
     ) -> Result<CallToolResult, McpError> {
         let input = parse::<WebhookSecretWriteInput>(params)?;
         validate_selector(&input.selector)?;
-        self.admin()?;
+        self.admin_client()?;
         let secret = match input.secret {
             WebhookSecretInput::Inherited => Zeroizing::new(String::new()),
             WebhookSecretInput::Custom { file } => {
@@ -2421,20 +2631,42 @@ impl ServerHandler for KomodoMcp {
         params: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        self.invoke(params, context.ct).await
+    }
+}
+
+impl KomodoMcp {
+    async fn invoke(
+        &self,
+        params: CallToolRequestParams,
+        cancellation: tokio_util::sync::CancellationToken,
+    ) -> Result<CallToolResponse, McpError> {
         let mut invocation = self.clone();
-        invocation.rpc_cancellation = Some(context.ct.clone());
+        invocation.rpc_cancellation = Some(cancellation.clone());
+        // Every write goes through `admin()`, which records when it hands out
+        // the administrative client. Until then no write can have been sent,
+        // whatever the tool is.
+        let write_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        invocation.write_started = Some(Arc::clone(&write_started));
+        let ended = || {
+            if write_started.load(std::sync::atomic::Ordering::SeqCst) {
+                execution::ended()
+            } else {
+                execution::ended_before_write()
+            }
+        };
         let result = if let Some(budget) = &invocation.budget {
             budget.check()?;
             tokio::select! {
                 biased;
-                () = context.ct.cancelled() => Err(execution::ended()),
-                () = budget.ended() => Err(execution::ended()),
+                () = cancellation.cancelled() => Err(ended()),
+                () = budget.ended() => Err(ended()),
                 result = invocation.dispatch(&params) => result,
             }
         } else {
             tokio::select! {
                 biased;
-                () = context.ct.cancelled() => Err(execution::ended()),
+                () = cancellation.cancelled() => Err(ended()),
                 result = invocation.dispatch(&params) => result,
             }
         };
@@ -2467,6 +2699,14 @@ impl ToolSpec {
             ToolKind::SystemStatus => tool::<EmptyInput, SystemStatusOutput>(self),
             ToolKind::ServersSearch => tool::<SearchInput, ServerSearchOutput>(self),
             ToolKind::ServersStatus => tool::<StatusInput, ServerStatus>(self),
+            ToolKind::ServersContainersSearch => {
+                tool::<docker::ContainerSearch, docker::Containers>(self)
+            }
+            ToolKind::ServersContainersInspect => {
+                tool::<docker::ContainerInspect, docker::ContainerOutput>(self)
+            }
+            ToolKind::ServersVolumesSearch => tool::<docker::VolumeSearch, docker::Volumes>(self),
+            ToolKind::ServersVolumesRead => tool::<docker::VolumeRead, docker::VolumeOutput>(self),
             ToolKind::ServersNetworksSearch => {
                 tool::<networks::SearchInput, networks::SearchOutput>(self)
             }
@@ -2494,6 +2734,8 @@ impl ToolSpec {
             }
             ToolKind::OperationsStatus => tool::<OperationStatusInput, OperationStatus>(self),
             ToolKind::OperationsLogsRead => tool::<OperationLogsInput, OperationLogsView>(self),
+            ToolKind::StacksStart => tool::<StartInput, MutationOutput>(self),
+            ToolKind::StacksDestroy => tool::<DestroyInput, MutationOutput>(self),
             ToolKind::StacksDeploy
             | ToolKind::StacksRestart
             | ToolKind::StacksStop
@@ -2502,6 +2744,9 @@ impl ToolSpec {
             | ToolKind::BuildsRun
             | ToolKind::BuildsCancel
             | ToolKind::ReposPull => tool::<SelectorInput, MutationOutput>(self),
+            ToolKind::ServersContainersDestroy => {
+                tool::<container_removal::Input, MutationOutput>(self)
+            }
             ToolKind::StacksConfigPatch => tool::<ConfigPatchInput, ConfigWriteResult>(self),
             ToolKind::StacksComposeWrite => tool::<ComposeWriteInput, ConfigWriteResult>(self),
             ToolKind::StacksEnvironmentWrite => {
@@ -2674,8 +2919,10 @@ fn parse<T: DeserializeOwned>(params: &CallToolRequestParams) -> Result<T, McpEr
         .arguments
         .clone()
         .map_or_else(|| Value::Object(Map::new()), Value::Object);
-    serde_json::from_value(value)
-        .map_err(|_| McpError::invalid_params("arguments do not match the advertised schema", None))
+    komodo_api::errors::decode(value).map_err(|reason| {
+        let message = format!("arguments do not match the advertised schema: {reason}");
+        McpError::invalid_params(message, None)
+    })
 }
 
 fn structured<T: Serialize>(output: T) -> Result<CallToolResult, McpError> {
@@ -2827,7 +3074,7 @@ fn validate_log_tail(input: &LogTailInput) -> Result<(), McpError> {
             None,
         ));
     }
-    if input.services.len() > MAX_LOG_SERVICES {
+    if input.services.len() > MAX_SELECTED_SERVICES {
         return Err(McpError::invalid_params(
             "at most 50 services may be selected",
             None,
@@ -2870,9 +3117,12 @@ fn select<I>(
     let mut matches = resources
         .into_iter()
         .filter(|item| item.name.eq_ignore_ascii_case(selector));
-    let item = matches
-        .next()
-        .ok_or_else(|| McpError::invalid_params("resource not found", None))?;
+    let item = matches.next().ok_or_else(|| {
+        McpError::invalid_params(
+            "no matching resource is visible to the read credentials",
+            None,
+        )
+    })?;
     if matches.next().is_some() {
         return Err(McpError::invalid_params(
             "selector is ambiguous; use the exact resource id",
@@ -2886,6 +3136,7 @@ fn normalize_server(item: ResourceListItem<ServerInfo>) -> ServerStatus {
     let health = match item.info.state.to_ascii_lowercase().as_str() {
         "ok" => "healthy",
         "disabled" => "disabled",
+        "unknown" => "unknown",
         _ => "unhealthy",
     };
     ServerStatus {
@@ -2902,6 +3153,7 @@ fn stack_health(state: &str, project_missing: bool) -> &'static str {
     match state.to_ascii_lowercase().as_str() {
         "running" if !project_missing => "healthy",
         "down" => "down",
+        "unknown" => "unknown",
         _ => "unhealthy",
     }
 }
@@ -2946,6 +3198,7 @@ fn normalize_stack_diagnostics(
         .map(|service| ServiceDiagnostic {
             service: service.service,
             image: service.image,
+            latest_image: service.latest_image,
             update_available: service.update_available,
         })
         .collect();
@@ -2984,12 +3237,16 @@ fn compose_source_label(source: ComposeSource) -> &'static str {
 
 fn normalize_stack_config(
     name: String,
-    config: StackConfigDetail,
+    detail: StackDetail,
     window: CollectionWindow,
 ) -> StackConfigView {
+    let config = detail.config;
     let (file_paths, file_paths_page) = collection_page(Some(config.file_paths.clone()), window);
     StackConfigView {
         name,
+        description: detail.description,
+        base_permission: detail.base_permission,
+        updated_at: detail.updated_at,
         files_on_host: config.files_on_host,
         run_directory: config.run_directory.clone(),
         file_paths,
@@ -3135,6 +3392,7 @@ fn normalize_deployment(item: ResourceListItem<DeploymentInfo>) -> DeploymentSta
     let health = match item.info.state.to_ascii_lowercase().as_str() {
         "running" => "healthy",
         "not_deployed" => "down",
+        "unknown" => "unknown",
         _ => "unhealthy",
     };
     DeploymentStatus {
@@ -3463,6 +3721,12 @@ mod tests {
         /// be asserted; the fake would otherwise discard the argument.
         recorded: std::sync::Arc<std::sync::Mutex<Vec<StackConfigPatch>>>,
         cancel_on_resolution: Option<tokio_util::sync::CancellationToken>,
+        /// Never answers the resolution read after cancelling, so the caller's
+        /// cancellation wins while resolution is still pending.
+        hang_on_resolution: bool,
+        /// Cancels this token once an action is submitted, then never answers,
+        /// so the caller's lifetime ends after the write was sent.
+        cancel_on_submission: Option<tokio_util::sync::CancellationToken>,
         collection_reads: std::sync::atomic::AtomicUsize,
     }
 
@@ -3535,6 +3799,101 @@ mod tests {
             })
         }
 
+        fn containers<'a>(
+            &'a self,
+            server: &'a str,
+        ) -> ApiFuture<'a, Vec<komodo_api::docker::ContainerListItem>> {
+            Box::pin(async move {
+                self.before_read()?;
+                assert_eq!(server, "server-1");
+                Ok(serde_json::from_value(json!([
+                    {"name":"db","id":"c".repeat(64),"state":"exited"},
+                    {"id":"a".repeat(64),"name":"app","state":"running"},
+                    {"id":"c3","name":"db2","state":"running","labels":{"com.docker.compose.project":"demo2"}},
+                    {"name":"older","state":"exited"}
+                ])).unwrap())
+            })
+        }
+        fn container<'a>(
+            &'a self,
+            server: &'a str,
+            container: &'a str,
+        ) -> ApiFuture<'a, komodo_api::docker::Container> {
+            Box::pin(async move {
+                self.before_read()?;
+                assert_eq!(server, "server-1");
+                if container == "gone" {
+                    return Err(ApiError::NotFound);
+                }
+                if container == "e".repeat(64) {
+                    return Ok(serde_json::from_value(json!({
+                        "Name":format!("/{container}"),"Id":"b".repeat(64)
+                    }))
+                    .unwrap());
+                }
+                if container == "short-id" {
+                    return Ok(serde_json::from_value(json!({"Id":"abc"})).unwrap());
+                }
+                if container == "older" {
+                    return Ok(serde_json::from_value(
+                        json!({"Name":"/older","Id":"d".repeat(64)}),
+                    )
+                    .unwrap());
+                }
+                if container == "a".repeat(64) {
+                    return Ok(serde_json::from_value(json!({
+                        "Name":"/app","Id":"a".repeat(64),"Config":{"Labels":{"com.docker.compose.project":"demo"}}
+                    })).unwrap());
+                }
+                assert!(matches!(container, "db" | "cccccccccccc") || container == "c".repeat(64));
+                Ok(serde_json::from_value(json!({
+                    "Id":"c".repeat(64), "Name":"/db", "State":{"Status":"exited"},
+                    "HostConfig":{
+                        "RestartPolicy":{"Name":"always"},
+                        "LogConfig":{"Config":{"splunk-token":"synthetic-token","tag":"production"}},
+                        "Mounts":[{"VolumeOptions":{"DriverConfig":{
+                            "Options":{"o":"user=reader,password=synthetic-pass,ro"}
+                        }}}]
+                    },
+                    "Mounts":[{"Name":"pg","RW":true}],
+                    "Config":{"Labels":{"com.docker.compose.project":"demo"},"Env":["TZ=UTC","KOMODO_MCP_READ_API_KEY=synthetic-key=","KOMODO_MCP_READ_API_KEY=","KOMODO_MCP_READ_API_KEY=synthetic-repeat","MY_PASSWORD=ordinary-text"]},
+                    "NetworkSettings":{"Networks":{"app":{"DriverOpts":{"token":"synthetic-net"}}}}
+                })).unwrap())
+            })
+        }
+        fn volumes<'a>(
+            &'a self,
+            server: &'a str,
+        ) -> ApiFuture<'a, Vec<komodo_api::docker::VolumeListItem>> {
+            Box::pin(async move {
+                self.before_read()?;
+                assert_eq!(server, "server-1");
+                Ok(serde_json::from_value(
+                    json!([{"name":"pg","in_use":true},{"name":"cache","in_use":false}]),
+                )
+                .unwrap())
+            })
+        }
+        fn volume<'a>(
+            &'a self,
+            server: &'a str,
+            volume: &'a str,
+        ) -> ApiFuture<'a, komodo_api::docker::Volume> {
+            Box::pin(async move {
+                self.before_read()?;
+                assert_eq!(server, "server-1");
+                if volume == "share" {
+                    return Ok(serde_json::from_value(json!({
+                        "Name":"share","Options":{"type":"cifs","o":"user=x,pass=synthetic-pass,api_secret=synthetic-secret,rw","password":"synthetic-pass","apiKey":"synthetic-key","api-token":"synthetic-api-token"}
+                    })).unwrap());
+                }
+                assert_eq!(volume, "pg");
+                Ok(serde_json::from_value(
+                    json!({"Name":"pg","Driver":"local","Options":{"type":"nfs","device":":/db"}}),
+                )
+                .unwrap())
+            })
+        }
         fn networks<'a>(
             &'a self,
             server: &'a str,
@@ -3574,6 +3933,9 @@ mod tests {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if let Some(cancellation) = &self.cancel_on_resolution {
                     cancellation.cancel();
+                    if self.hang_on_resolution {
+                        std::future::pending::<()>().await;
+                    }
                 }
                 Ok(vec![
                     ResourceListItem {
@@ -3592,11 +3954,13 @@ mod tests {
                                 StackService {
                                     service: "api".into(),
                                     image: "ghcr.io/example/api:1.2.3".into(),
+                                    latest_image: None,
                                     update_available: true,
                                 },
                                 StackService {
                                     service: "db".into(),
                                     image: "postgres:16".into(),
+                                    latest_image: None,
                                     update_available: false,
                                 },
                             ],
@@ -3910,6 +4274,7 @@ mod tests {
                                 "latest_hash":"latest-hash", "latest_message":"latest message"
                             })).expect("compose provenance"),
                         },
+                        ..StackDetail::default()
                     })
                 } else if selector == "stack-2" {
                     Ok(StackDetail {
@@ -3918,7 +4283,7 @@ mod tests {
                             webhook_secret: String::new(),
                             ..StackConfigDetail::default()
                         },
-                        info: StackComposeInfo::default(),
+                        ..StackDetail::default()
                     })
                 } else {
                     Err(ApiError::NotFound)
@@ -4018,6 +4383,29 @@ mod tests {
             })
         }
 
+        fn destroy_container<'a>(
+            &'a self,
+            server: &'a str,
+            container: &'a str,
+            signal: Option<komodo_api::TerminationSignal>,
+            time: Option<u32>,
+        ) -> ApiFuture<'a, MutationReceipt> {
+            Box::pin(async move {
+                self.attempts
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(error) = &self.failure {
+                    return Err(error.clone());
+                }
+                Ok(MutationReceipt {
+                    operation_id: "container-op".into(),
+                    operation: format!("{}:{server}:{container}:{signal:?}:{time:?}", self.label),
+                    start_ts: 1,
+                    success: false,
+                    status: "InProgress".into(),
+                })
+            })
+        }
+
         fn execute<'a>(
             &'a self,
             action: Action,
@@ -4026,6 +4414,10 @@ mod tests {
             Box::pin(async move {
                 self.attempts
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(cancellation) = &self.cancel_on_submission {
+                    cancellation.cancel();
+                    std::future::pending::<()>().await;
+                }
                 if let Some(error) = &self.failure {
                     return Err(error.clone());
                 }
@@ -4132,6 +4524,8 @@ mod tests {
     #[tokio::test]
     async fn administrative_submission_rechecks_cancellation_after_resolution() {
         for (tool, input) in [
+            ("stacks_start", json!({"selector":"stack-1"})),
+            ("stacks_destroy", json!({"selector":"stack-1"})),
             ("stacks_stop", json!({"selector":"stack-1"})),
             (
                 "stacks_environment_write",
@@ -4160,9 +4554,152 @@ mod tests {
                 .dispatch(&CallToolRequestParams::new(tool).with_arguments(arguments(&input)))
                 .await
                 .expect_err("cancelled during resolution");
-            assert!(error.message.contains("reconcile"));
+            assert_no_write_sent(&error);
             assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
         }
+    }
+
+    fn assert_no_write_sent(error: &rmcp::ErrorData) {
+        assert_eq!(
+            error.message,
+            "request cancelled or deadline exceeded; no write was sent"
+        );
+        assert!(error.data.is_none(), "no outcome or reconciliation fields");
+    }
+
+    fn assert_outcome_unknown(error: &rmcp::ErrorData) {
+        assert!(
+            error
+                .message
+                .contains("a submitted mutation may have taken effect")
+        );
+        assert_eq!(
+            error.data,
+            Some(json!({
+                "outcome": "unknown",
+                "retrySafe": false,
+                "operatorVerificationRequired": true
+            }))
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_read_only_tool_reports_that_no_write_was_sent() {
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        cancellation.cancel();
+        for tool in ["stacks_search", "system_status", "unregistered_tool"] {
+            let error = handler()
+                .invoke(CallToolRequestParams::new(tool), cancellation.clone())
+                .await
+                .expect_err("cancelled before completion");
+            assert_no_write_sent(&error);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_mutation_tool_before_submission_reports_that_no_write_was_sent() {
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        cancellation.cancel();
+        let admin = Arc::new(FakeApi::default());
+        let attempts = Arc::clone(&admin.attempts);
+        let error = KomodoMcp::new(Arc::new(FakeApi::default()), admin)
+            .invoke(
+                CallToolRequestParams::new("stacks_stop")
+                    .with_arguments(arguments(&json!({"selector":"stack-1"}))),
+                cancellation,
+            )
+            .await
+            .expect_err("cancelled before completion");
+        assert_no_write_sent(&error);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn cancellation_after_submission_keeps_the_outcome_unknown() {
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let admin = Arc::new(FakeApi {
+            cancel_on_submission: Some(cancellation.clone()),
+            ..FakeApi::default()
+        });
+        let attempts = Arc::clone(&admin.attempts);
+        let error = KomodoMcp::new(Arc::new(FakeApi::default()), admin)
+            .invoke(
+                CallToolRequestParams::new("stacks_stop")
+                    .with_arguments(arguments(&json!({"selector":"stack-1"}))),
+                cancellation,
+            )
+            .await
+            .expect_err("cancelled after submission");
+        assert_outcome_unknown(&error);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn expired_deadline_before_dispatch_reports_that_no_write_was_sent() {
+        let admin = Arc::new(FakeApi::default());
+        let attempts = Arc::clone(&admin.attempts);
+        let error = KomodoMcp::new(Arc::new(FakeApi::default()), admin)
+            .with_execution_budget(super::execution::ExecutionBudget::new(
+                tokio::time::Instant::now(),
+                tokio_util::sync::CancellationToken::new(),
+            ))
+            .invoke(
+                CallToolRequestParams::new("stacks_stop")
+                    .with_arguments(arguments(&json!({"selector":"stack-1"}))),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .expect_err("deadline already passed");
+        assert_no_write_sent(&error);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn caller_cancellation_before_submission_reports_that_no_write_was_sent() {
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let admin = Arc::new(FakeApi::default());
+        let attempts = Arc::clone(&admin.attempts);
+        let error = KomodoMcp::new(
+            Arc::new(FakeApi {
+                cancel_on_resolution: Some(cancellation.clone()),
+                ..FakeApi::default()
+            }),
+            admin,
+        )
+        .invoke(
+            CallToolRequestParams::new("stacks_stop")
+                .with_arguments(arguments(&json!({"selector":"stack-1"}))),
+            cancellation,
+        )
+        .await
+        .expect_err("cancelled during resolution");
+        assert_no_write_sent(&error);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn cancellation_while_resolving_a_webhook_secret_write_reports_that_no_write_was_sent() {
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let admin = Arc::new(FakeApi::default());
+        let attempts = Arc::clone(&admin.attempts);
+        let error = KomodoMcp::new(
+            Arc::new(FakeApi {
+                cancel_on_resolution: Some(cancellation.clone()),
+                hang_on_resolution: true,
+                ..FakeApi::default()
+            }),
+            admin,
+        )
+        .invoke(
+            CallToolRequestParams::new("stacks_webhook_secret_write").with_arguments(arguments(
+                &json!({"selector":"stack-1","secret":{"source":"inherited"}}),
+            )),
+            cancellation,
+        )
+        .await
+        .expect_err("cancelled during resolution");
+        assert_no_write_sent(&error);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     fn arguments(value: &Value) -> Map<String, Value> {
@@ -4244,6 +4781,10 @@ mod tests {
             "system_status",
             "servers_search",
             "servers_status",
+            "servers_containers_search",
+            "servers_containers_inspect",
+            "servers_volumes_search",
+            "servers_volumes_read",
             "servers_networks_search",
             "servers_networks_read",
             "stacks_search",
@@ -4271,6 +4812,9 @@ mod tests {
         let actions = [
             "stacks_deploy",
             "stacks_restart",
+            "servers_containers_destroy",
+            "stacks_start",
+            "stacks_destroy",
             "stacks_stop",
             "deployments_deploy",
             "deployments_restart",
@@ -4526,6 +5070,10 @@ mod tests {
                 "system_status",
                 "servers_search",
                 "servers_status",
+                "servers_containers_search",
+                "servers_containers_inspect",
+                "servers_volumes_search",
+                "servers_volumes_read",
                 "servers_networks_search",
                 "servers_networks_read",
                 "stacks_search",
@@ -4578,6 +5126,24 @@ mod tests {
             },
         );
         assert_behavior(
+            &["stacks_start"],
+            ToolBehavior {
+                read_only: false,
+                destructive: false,
+                idempotent: true,
+                open_world: false,
+            },
+        );
+        assert_behavior(
+            &["stacks_destroy", "servers_containers_destroy"],
+            ToolBehavior {
+                read_only: false,
+                destructive: true,
+                idempotent: false,
+                open_world: false,
+            },
+        );
+        assert_behavior(
             &["builds_cancel", "stacks_stop"],
             ToolBehavior {
                 read_only: false,
@@ -4600,6 +5166,146 @@ mod tests {
             wire["_meta"][TRUST_ANNOTATIONS_KEY],
             json!({"untrusted": true})
         );
+    }
+
+    #[tokio::test]
+    async fn docker_search_checks_project_membership_on_each_candidate_page() {
+        let tool = "servers_containers_search";
+        for (offset, name, state, next) in [
+            (0, "app", "running", json!(1)),
+            (1, "db", "exited", json!(2)),
+        ] {
+            let (out, _) = dispatch_read(
+                tool, json!({"server":"mini","compose_project":"demo","window":{"offset":offset,"limit":1}})
+            ).await;
+            assert_eq!(out["server"]["id"], "server-1");
+            assert_eq!(out["itemsPage"]["totalObserved"], 4);
+            assert_eq!(out["itemsPage"]["nextOffset"], next);
+            assert_eq!(out["items"][0]["name"], name);
+            assert_eq!(out["items"][0]["state"], state);
+            assert!(
+                out["items"][0]["id"]
+                    .as_str()
+                    .is_some_and(|id| id.len() == 64)
+            );
+            assert!(out["items"][0].get("Config").is_none());
+            assert_eq!(
+                out["items"][0]["labels"]["com.docker.compose.project"],
+                "demo"
+            );
+        }
+        let (old, _) = dispatch_read(
+            tool,
+            json!({"server":"mini","query":"older","compose_project":"demo"}),
+        )
+        .await;
+        assert_eq!(old["items"], json!([]));
+        assert_eq!(old["unresolved"][0]["inspectedId"], "d".repeat(64));
+        for (query, include, expected) in [
+            (" AAA ", true, 1),
+            (" db ", false, 1),
+            ("db", true, 2),
+            ("app", false, 1),
+            ("", false, 2),
+            ("missing", true, 0),
+        ] {
+            let (out, _) = dispatch_read(
+                tool,
+                json!({"server":"mini","query":query,"include_stopped":include}),
+            )
+            .await;
+            assert_eq!(out["itemsPage"]["totalObserved"], expected);
+            assert!(out["source"].as_str().unwrap().contains("unavailable"));
+        }
+        let (volumes, _) = dispatch_read(
+            "servers_volumes_search",
+            json!({"server":"mini","query":"ACH"}),
+        )
+        .await;
+        assert_eq!(volumes["itemsPage"]["totalObserved"], 1);
+        assert_eq!(volumes["items"][0]["in_use"], false);
+        let (detail, _) = dispatch_read(
+            "servers_volumes_read",
+            json!({"server":"mini","volume":"pg"}),
+        )
+        .await;
+        assert_eq!(
+            detail["volume"]["Options"],
+            json!({"type":"nfs","device":":/db"})
+        );
+        assert!(detail["credentials"].is_null());
+        let (share, _) = dispatch_read(
+            "servers_volumes_read",
+            json!({"server":"mini","volume":"share"}),
+        )
+        .await;
+        assert!(!share.to_string().contains("synthetic-"));
+        assert_eq!(
+            share["volume"]["Options"]["o"],
+            "user=x,pass=[credential in native file],api_secret=[credential in native file],rw"
+        );
+        assert_eq!(
+            share["credentials"]["file"]["name"],
+            "inspection-credentials.json"
+        );
+    }
+
+    #[tokio::test]
+    async fn docker_inspection_exposes_mounts_and_governs_literal_driver_credentials() {
+        let files = Arc::new(TestCredentialFiles::default());
+        let handler = KomodoMcp::read_only(Arc::new(FakeApi::default()))
+            .with_credential_files("fixture-owner".into(), files.clone());
+        let request = |id: &str| {
+            CallToolRequestParams::new("servers_containers_inspect")
+                .with_arguments(arguments(&json!({"server":"mini","container":id})))
+        };
+        assert!(handler.dispatch(&request("gone")).await.is_err());
+        let result = handler.dispatch(&request(&"c".repeat(64))).await.unwrap();
+        assert!(
+            !serde_json::to_string(&result)
+                .unwrap()
+                .contains("synthetic-")
+        );
+        let output = result.structured_content.unwrap();
+        let container = &output["container"];
+        assert_eq!(container["HostConfig"]["RestartPolicy"]["Name"], "always");
+        assert_eq!(container["Mounts"][0]["RW"], true);
+        assert_eq!(
+            container["Config"]["Env"],
+            json!([
+                "TZ=UTC",
+                "KOMODO_MCP_READ_API_KEY=[credential in native file]",
+                "KOMODO_MCP_READ_API_KEY=",
+                "KOMODO_MCP_READ_API_KEY=[credential in native file]",
+                "MY_PASSWORD=ordinary-text"
+            ])
+        );
+        assert_eq!(
+            container["HostConfig"]["LogConfig"]["Config"]["tag"],
+            "production"
+        );
+        assert_eq!(
+            output["credentials"]["file"]["uri"],
+            "mcp-file://fixture/result"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&files.published.lock().unwrap()[0]).unwrap(),
+            json!({
+                "LogConfig/splunk-token":"synthetic-token",
+                "Mounts/0/o":"user=reader,password=synthetic-pass,ro",
+                "Networks/app/token":"synthetic-net",
+                "Config/Env/1":"KOMODO_MCP_READ_API_KEY=synthetic-key=",
+                "Config/Env/3":"KOMODO_MCP_READ_API_KEY=synthetic-repeat"
+            })
+        );
+        let without_files = KomodoMcp::read_only(Arc::new(FakeApi::default()))
+            .dispatch(&request("db"))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert!(!without_files.to_string().contains("synthetic-"));
+        assert!(without_files["credentials"]["unavailable"].is_string());
     }
 
     #[tokio::test]
@@ -4704,10 +5410,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn network_input_validation_finishes_before_any_upstream_read() {
+    async fn docker_input_validation_finishes_before_any_upstream_read() {
         let api = Arc::new(FakeApi::default());
         let handler = KomodoMcp::read_only(api.clone());
         for (name, input) in [
+            (
+                "servers_containers_search",
+                json!({"server":"server-1","compose_project":""}),
+            ),
+            (
+                "servers_containers_search",
+                json!({"server":"server-1","window":{"limit":0}}),
+            ),
+            (
+                "servers_containers_inspect",
+                json!({"server":"server-1","container":""}),
+            ),
+            (
+                "servers_volumes_search",
+                json!({"server":"server-1","query":"\n"}),
+            ),
+            (
+                "servers_volumes_read",
+                json!({"server":"server-1","volume":""}),
+            ),
             ("servers_networks_search", json!({"server":"","query":null})),
             (
                 "servers_networks_search",
@@ -4836,6 +5562,192 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn container_removal_targets_full_id_and_correlates_to_server() {
+        let id = "c".repeat(64);
+        for container in ["db", id.as_str()] {
+            let read = Arc::new(FakeApi::default());
+            let handler = KomodoMcp::new(
+                read.clone(),
+                Arc::new(FakeApi {
+                    label: "admin",
+                    ..FakeApi::default()
+                }),
+            );
+            let request =
+                CallToolRequestParams::new("servers_containers_destroy").with_arguments(arguments(
+                    &json!({"server":"mini","container":container,"signal":"SIGINT","time":0}),
+                ));
+            let result = handler
+                .dispatch(&request)
+                .await
+                .unwrap()
+                .structured_content
+                .unwrap();
+            assert_eq!(
+                result["operation"],
+                format!("admin:server-1:{id}:Some(SigInt):Some(0)")
+            );
+            assert_eq!(result["target"], "server-1");
+            assert_eq!(result["operationId"], "container-op");
+            assert_eq!(result["outcome"], "running");
+            assert_eq!(result["success"], Value::Null);
+            assert_eq!(
+                read.read_attempts.load(std::sync::atomic::Ordering::SeqCst),
+                2
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_removals_never_reach_admin() {
+        let read = Arc::new(FakeApi::default());
+        let admin = Arc::new(FakeApi::default());
+        let handler = KomodoMcp::new(read.clone(), admin.clone());
+        for input in [
+            json!({"server":"mini","container":"db","volumes":true}),
+            json!({"server":"mini","container":"db","signal":"SIGKILL"}),
+            json!({"server":"mini","container":"db","signal":{"SIGTERM":null}}),
+            json!({"server":"mini","container":"db","time":-1}),
+            json!({"server":"mini","container":"db","time":2_147_483_648_u32}),
+            json!({"server":"","container":"db"}),
+            json!({"server":"mini","container":""}),
+            json!({"server":"mini","container":"db*"}),
+            json!({"server":"mini","container":"-db"}),
+            json!({"server":"mini","container":"a".repeat(129)}),
+        ] {
+            let req = CallToolRequestParams::new("servers_containers_destroy")
+                .with_arguments(arguments(&input));
+            assert_eq!(
+                handler.dispatch(&req).await.unwrap_err().code,
+                rmcp::model::ErrorCode::INVALID_PARAMS
+            );
+        }
+        assert_eq!(
+            read.read_attempts.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        for input in [
+            json!({"server":"missing","container":"db"}),
+            json!({"server":"mini","container":"cccccccccccc"}),
+            json!({"server":"mini","container":"e".repeat(64)}),
+            json!({"server":"mini","container":"gone"}),
+            json!({"server":"mini","container":"short-id"}),
+        ] {
+            let req = CallToolRequestParams::new("servers_containers_destroy")
+                .with_arguments(arguments(&input));
+            let error = handler.dispatch(&req).await.unwrap_err();
+            let names_id = error.message.contains("`Id` is not a full container ID");
+            assert_eq!(names_id, input["container"] == "short-id");
+        }
+        assert_eq!(admin.attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn uncertain_container_removal_identifies_the_server_without_retry() {
+        let admin = Arc::new(FakeApi {
+            failure: Some(ApiError::Unavailable("connection refused".into())),
+            ..FakeApi::default()
+        });
+        let handler = KomodoMcp::new(Arc::new(FakeApi::default()), admin.clone());
+        let req = CallToolRequestParams::new("servers_containers_destroy").with_arguments(
+            arguments(&json!({"server":"mini","container":"c".repeat(64)})),
+        );
+        let err = handler.dispatch(&req).await.unwrap_err().data.unwrap();
+        assert_eq!(err["target"], "server-1");
+        assert_eq!(err["reconcileWith"], "operations_search");
+        assert_eq!(err["retrySafe"], false);
+        assert_eq!(admin.attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_checks_placement_and_passes_options_to_admin() {
+        for (name, input, expected) in [
+            (
+                "stacks_start",
+                json!({"selector":"stack-1","services":["api"]}),
+                r#"admin:StartStack { services: ["api"] }:stack-1"#,
+            ),
+            (
+                "stacks_destroy",
+                json!({"selector":"stack-1","expected_server":"mini"}),
+                "admin:DestroyStack { services: [], remove_orphans: false, stop_time: None }:stack-1",
+            ),
+            (
+                "stacks_destroy",
+                json!({"selector":"stack-1","expected_server":"server-1","services":["api"],"remove_orphans":true,"stop_time":0}),
+                r#"admin:DestroyStack { services: ["api"], remove_orphans: true, stop_time: Some(0) }:stack-1"#,
+            ),
+        ] {
+            let request = CallToolRequestParams::new(name).with_arguments(arguments(&input));
+            let result = handler()
+                .dispatch(&request)
+                .await
+                .unwrap()
+                .structured_content
+                .unwrap();
+            assert_eq!(result["operation"], expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn lifecycle_accepts_service_count_and_length_boundaries() {
+        let mut services: Vec<_> = (0..50).map(|i| format!("app-web_{i}.v2")).collect();
+        services[0] = "a".repeat(128);
+        let request = CallToolRequestParams::new("stacks_destroy").with_arguments(arguments(
+            &json!({"selector":"stack-1","services":services}),
+        ));
+        handler().dispatch(&request).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lifecycle_invalid_arguments_never_submit() {
+        let admin = Arc::new(FakeApi::default());
+        let handler = KomodoMcp::new(Arc::new(FakeApi::default()), admin.clone());
+        for (name, input) in [
+            (
+                "stacks_start",
+                json!({"selector":"stack-1","services":["--all"]}),
+            ),
+            (
+                "stacks_start",
+                json!({"selector":"stack-1","services":["a b"]}),
+            ),
+            (
+                "stacks_start",
+                json!({"selector":"stack-1","services":[""]}),
+            ),
+            (
+                "stacks_start",
+                json!({"selector":"stack-1","services":["a".repeat(129)]}),
+            ),
+            (
+                "stacks_destroy",
+                json!({"selector":"stack-1","services":vec!["api";51]}),
+            ),
+            (
+                "stacks_destroy",
+                json!({"selector":"stack-1","expected_server":"wrong"}),
+            ),
+            (
+                "stacks_destroy",
+                json!({"selector":"stack-1","expected_server":""}),
+            ),
+            (
+                "stacks_destroy",
+                json!({"selector":"stack-1","stop_time":-1}),
+            ),
+            (
+                "stacks_destroy",
+                json!({"selector":"stack-1","volumes":true}),
+            ),
+        ] {
+            let request = CallToolRequestParams::new(name).with_arguments(arguments(&input));
+            assert!(handler.dispatch(&request).await.is_err(), "{input}");
+        }
+        assert_eq!(admin.attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn stack_stop_is_discoverable_and_uses_the_admin_client() {
         let catalog = KomodoMcp::list_tools_payload();
         let stop = catalog
@@ -4893,9 +5805,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejected_arguments_are_named_without_their_values() {
+        for (name, input, reason) in [
+            (
+                "stacks_environment_write",
+                json!({"environment":"private-sentinel"}),
+                "missing field `selector` (path `.`)",
+            ),
+            (
+                "stacks_status",
+                json!({"selector":"stack-1","window":"private-sentinel"}),
+                "unknown field `window`, expected `selector` or `projection` (path `window`)",
+            ),
+            (
+                "stacks_config_patch",
+                json!({"selector":"stack-1","files_on_host":"private-sentinel"}),
+                "wrong type or value (path `files_on_host`)",
+            ),
+            (
+                "stacks_compose_read",
+                json!({"selector":"stack-1","source":"private-sentinel"}),
+                "wrong type or value (path `source`)",
+            ),
+            (
+                "stacks_compose_read",
+                json!({"selector":"stack-1","window":{"offset":"private-sentinel"}}),
+                "wrong type or value (path `window.offset`)",
+            ),
+            (
+                "stacks_webhook_secret_write",
+                json!({"selector":"stack-1","secret":{"source":"private-sentinel"}}),
+                "wrong type or value (path `secret.source`)",
+            ),
+        ] {
+            let request = CallToolRequestParams::new(name).with_arguments(arguments(&input));
+            let error = handler().dispatch(&request).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+            assert_eq!(
+                error.message,
+                format!("arguments do not match the advertised schema: {reason}")
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn invalid_reads_fail_before_any_upstream_request_even_during_an_outage() {
         let read = Arc::new(FakeApi {
-            read_failure: Some(ApiError::Unavailable),
+            read_failure: Some(ApiError::Unavailable("connection refused".into())),
             ..FakeApi::default()
         });
         let handler = KomodoMcp::new(read.clone(), Arc::new(FakeApi::default()));
@@ -4972,10 +5928,9 @@ mod tests {
         let valid = CallToolRequestParams::new("servers_search").with_arguments(arguments(
             &json!({"query":"é".repeat(64), "limit":50, "offset":10000}),
         ));
-        assert_eq!(
-            handler.dispatch(&valid).await.unwrap_err().code,
-            ErrorCode::INTERNAL_ERROR
-        );
+        let error = handler.dispatch(&valid).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::INTERNAL_ERROR);
+        assert!(error.message.contains("connection refused"));
         assert_eq!(
             read.read_attempts.load(std::sync::atomic::Ordering::SeqCst),
             1,
@@ -5528,6 +6483,8 @@ mod tests {
             ("repos_status", "repo-1"),
             ("stacks_deploy", "stack-1"),
             ("stacks_restart", "stack-1"),
+            ("stacks_start", "stack-1"),
+            ("stacks_destroy", "stack-1"),
             ("stacks_stop", "stack-1"),
             ("deployments_deploy", "deployment-1"),
             ("deployments_restart", "deployment-1"),
@@ -5537,7 +6494,21 @@ mod tests {
         ];
         let mut cases = vec![
             ("system_status", json!({})),
+            (
+                "servers_containers_destroy",
+                json!({"server":"server-1","container":"db"}),
+            ),
             ("servers_search", search.clone()),
+            ("servers_containers_search", json!({"server":"server-1"})),
+            (
+                "servers_containers_inspect",
+                json!({"server":"server-1","container":"db"}),
+            ),
+            ("servers_volumes_search", json!({"server":"server-1"})),
+            (
+                "servers_volumes_read",
+                json!({"server":"server-1","volume":"pg"}),
+            ),
             ("servers_networks_search", json!({"server":"server-1"})),
             (
                 "servers_networks_read",
@@ -5647,6 +6618,7 @@ mod tests {
             ("Ok", "healthy"),
             ("Disabled", "disabled"),
             ("Unreachable", "unhealthy"),
+            ("Unknown", "unknown"),
         ] {
             assert_eq!(
                 normalize_server(resource(
@@ -5682,6 +6654,8 @@ mod tests {
             ("Running", true, "unhealthy"),
             ("Down", false, "down"),
             ("Deploying", false, "unhealthy"),
+            ("Stopped", false, "unhealthy"),
+            ("Unknown", false, "unknown"),
         ] {
             let normalized = normalize_stack(resource(
                 "stack",
@@ -5693,11 +6667,13 @@ mod tests {
                         StackService {
                             service: "api".into(),
                             image: "example:1".into(),
+                            latest_image: None,
                             update_available: true,
                         },
                         StackService {
                             service: "db".into(),
                             image: "example:2".into(),
+                            latest_image: None,
                             update_available: false,
                         },
                     ],
@@ -5721,6 +6697,9 @@ mod tests {
             ("Running", "healthy"),
             ("Not_Deployed", "down"),
             ("Restarting", "unhealthy"),
+            ("Exited", "unhealthy"),
+            ("Paused", "unhealthy"),
+            ("unknown", "unknown"),
         ] {
             let normalized = normalize_deployment(resource(
                 "deployment",
@@ -5890,6 +6869,16 @@ mod tests {
     async fn uncertain_writes_return_specific_safe_reconciliation_without_retry() {
         for (name, input, read) in [
             (
+                "stacks_start",
+                json!({"selector":"stack-1"}),
+                "operations_search",
+            ),
+            (
+                "stacks_destroy",
+                json!({"selector":"stack-1"}),
+                "operations_search",
+            ),
+            (
                 "stacks_stop",
                 json!({"selector":"stack-1"}),
                 "operations_search",
@@ -5931,7 +6920,7 @@ mod tests {
             ),
         ] {
             let admin = Arc::new(FakeApi {
-                failure: Some(ApiError::Unavailable),
+                failure: Some(ApiError::Unavailable("connection refused".into())),
                 ..FakeApi::default()
             });
             let handler = KomodoMcp::new(Arc::new(FakeApi::default()), admin.clone())
@@ -5946,6 +6935,7 @@ mod tests {
             assert_eq!(encoded["data"]["reconcileWith"], read, "{name}");
             assert_eq!(encoded["data"]["target"], "stack-1");
             assert_eq!(encoded["data"]["retrySafe"], false);
+            assert!(error.message.contains("connection refused"));
             assert!(!encoded.to_string().contains("private-sentinel"));
             assert_eq!(admin.attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
         }
@@ -6028,11 +7018,11 @@ mod tests {
         .expect("id match");
         assert_eq!(id_match.items, ["Zulu"]);
 
+        let miss = select(resources.clone(), "RESOURCE-Z").expect_err("ids are exact");
+        assert_eq!(miss.code, rmcp::model::ErrorCode::INVALID_PARAMS);
         assert_eq!(
-            select(resources.clone(), "RESOURCE-Z")
-                .expect_err("ids are exact")
-                .message,
-            "resource not found"
+            miss.message,
+            "no matching resource is visible to the read credentials"
         );
         assert_eq!(
             select(resources.clone(), "zULu").expect("name").id,
@@ -6180,6 +7170,7 @@ mod tests {
             services.push(StackService {
                 service: format!("svc-{index}"),
                 image: format!("example/image:{index}"),
+                latest_image: None,
                 update_available: index % 2 == 0,
             });
             missing.push(format!("compose.{index}.yaml"));
@@ -6293,9 +7284,12 @@ mod tests {
         let paths: Vec<_> = (0..251).map(|i| format!("compose-{i}.yaml")).collect();
         let config = normalize_stack_config(
             "stack".into(),
-            StackConfigDetail {
-                file_paths: paths.clone(),
-                ..StackConfigDetail::default()
+            StackDetail {
+                config: StackConfigDetail {
+                    file_paths: paths.clone(),
+                    ..StackConfigDetail::default()
+                },
+                ..StackDetail::default()
             },
             next,
         );
@@ -6313,12 +7307,12 @@ mod tests {
         let compose = normalize_compose(
             ComposeSource::Deployed,
             StackDetail {
-                config: StackConfigDetail::default(),
                 info: StackComposeInfo {
                     deployed_contents: Some(files),
                     remote_contents: None,
                     ..StackComposeInfo::default()
                 },
+                ..StackDetail::default()
             },
             next,
         );
@@ -6790,6 +7784,12 @@ mod tests {
 
     #[tokio::test]
     async fn compose_read_selects_the_requested_source() {
+        assert!(TOOL_REGISTRY.iter().any(|spec| {
+            spec.name == "stacks_compose_read"
+                && spec
+                    .description
+                    .contains("substituted environment values, including credentials")
+        }));
         let (configured, _) = dispatch_read(
             "stacks_compose_read",
             json!({ "selector": "stack-1", "source": "configured" }),
@@ -6920,6 +7920,11 @@ mod tests {
             );
         }
         let services: Vec<String> = (0..51).map(|index| format!("svc-{index}")).collect();
+        dispatch_read(
+            "stacks_logs_tail",
+            json!({"selector":"stack-1", "services":&services[..50]}),
+        )
+        .await;
         let request = CallToolRequestParams::new("stacks_logs_tail").with_arguments(arguments(
             &json!({ "selector": "stack-1", "services": services }),
         ));

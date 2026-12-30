@@ -30,7 +30,6 @@ class PublicationTests(unittest.TestCase):
             "GITHUB_EVENT_NAME": "push",
             "GITHUB_REPOSITORY": "chrisbennight/mcp-komodo-rs",
             "GITHUB_SHA": "a" * 40,
-            "PUBLICATION_MAIN_SHA": "a" * 40,
             "GITHUB_REF": "refs/heads/main",
             "GITHUB_ACTOR": "release-bot[bot]",
             "GITHUB_TOKEN": "test-only-workflow-token",
@@ -39,33 +38,25 @@ class PublicationTests(unittest.TestCase):
             **overrides,
         }
 
-    def test_main_and_version_tags_have_separate_aliases(self) -> None:
-        image = "ghcr.io/chrisbennight/mcp-komodo-rs"
-        for ref, expected in [
-            ("refs/heads/main", "latest"),
-            ("refs/tags/v0.2.0", "v0.2.0"),
-            ("refs/tags/v0.2.0-rc.1", "v0.2.0-rc.1"),
-        ]:
-            with self.subTest(ref=ref):
-                tags = publish_image.publication_tags(self.environment(GITHUB_REF=ref))
-                self.assertEqual(tags, [f"{image}:sha-{'a' * 40}", f"{image}:{expected}"])
+    def test_each_attempt_has_its_own_temporary_tag(self) -> None:
+        self.assertEqual(
+            publish_image.candidate_tag(self.environment()),
+            "ghcr.io/chrisbennight/mcp-komodo-rs:candidate-123-2",
+        )
 
     def test_invalid_context_is_rejected_before_any_docker_call(self) -> None:
         cases = [
             {"GITHUB_EVENT_NAME": event}
-            for event in ["pull_request", "pull_request_target", "workflow_dispatch", "workflow_run", ""]
+            for event in ["pull_request", "pull_request_target", "workflow_run", ""]
         ] + [
             {"GITHUB_REPOSITORY": "contributor/mcp-komodo-rs"},
             {"GITHUB_SHA": "short"},
             {"GITHUB_SHA": "$(command)"},
             {"GITHUB_REF": "refs/heads/feature"},
-            {"GITHUB_REF": "refs/tags/latest"},
-            {"GITHUB_REF": "refs/tags/v01.2.3"},
-            {"GITHUB_REF": "refs/tags/v1.2.3+metadata"},
-            {"GITHUB_REF": "refs/tags/v1.2.3-" + "x" * 128},
+            {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/feature"},
+            {"GITHUB_REF": "refs/tags/v1.2.3"},
             {"GITHUB_ACTOR": "--username=other"},
             {"GITHUB_TOKEN": ""},
-            {"PUBLICATION_MAIN_SHA": ""},
             {"GITHUB_RUN_ID": ""}, {"GITHUB_RUN_ID": "1\n"},
             {"GITHUB_RUN_ATTEMPT": "0"}, {"GITHUB_RUN_ATTEMPT": "1.5"},
             {"GITHUB_WORKFLOW_REF": "someone/fork/.github/workflows/ci.yml@refs/heads/main"},
@@ -99,10 +90,23 @@ class PublicationTests(unittest.TestCase):
             digest = publish_image.publish(self.environment(), self.local_id)
         self.assertEqual(digest, self.registry_digest)
         self.assertNotEqual(digest, self.local_id)
-        self.assertEqual([command[1] for command, _ in calls], ["image", "tag", "tag", "login", "push", "push", "buildx", "buildx", "buildx", "buildx"])
+        self.assertEqual([command[1] for command, _ in calls], ["image", "tag", "login", "push", "buildx", "buildx"])
         pinned = [command[4] for command, _ in calls if command[-1] == "--raw"]
-        self.assertEqual(pinned, [f"{publish_image.IMAGE}@{self.registry_digest}"] * 2)
+        self.assertEqual(pinned, [f"{publish_image.IMAGE}@{self.registry_digest}"])
         self.assertTrue(all(not config.exists() for config in configs))
+
+    def test_a_manual_run_on_main_pushes_only_the_temporary_tag(self) -> None:
+        pushed = []
+
+        def docker(command, **kwargs):
+            if command[1] == "push":
+                pushed.append(command[-1])
+            return subprocess.CompletedProcess(command, 0, stdout=self.metadata(command))
+
+        environment = self.environment(GITHUB_EVENT_NAME="workflow_dispatch")
+        with patch.object(publish_image.subprocess, "run", side_effect=docker):
+            self.assertEqual(publish_image.publish(environment, self.local_id), self.registry_digest)
+        self.assertEqual(pushed, [f"{publish_image.IMAGE}:candidate-123-2"])
 
     def test_failed_push_is_not_retried_and_credentials_are_cleaned(self) -> None:
         pushed = []
@@ -121,46 +125,29 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(len(pushed), 1)
         self.assertTrue(all(not config.exists() for config in configs))
 
-    def test_older_main_publishes_only_its_immutable_tag(self) -> None:
-        pushed = []
-
-        def docker(command, **kwargs):
-            if command[1] == "push":
-                pushed.append(command[-1])
-            return subprocess.CompletedProcess(command, 0, stdout=self.metadata(command))
-
-        with patch.object(publish_image.subprocess, "run", side_effect=docker):
-            publish_image.publish(self.environment(PUBLICATION_MAIN_SHA="d" * 40), self.local_id)
-        self.assertEqual(pushed, [f"{publish_image.IMAGE}:sha-{'a' * 40}"])
-
-    def test_registry_verification_rejects_wrong_image_and_inconsistent_tags(self) -> None:
-        for defect in ("wrong-config", "invalid-digest", "different-tags", "invalid-json", "oversized"):
+    def test_registry_verification_rejects_a_wrong_image(self) -> None:
+        for defect in ("wrong-config", "invalid-digest", "invalid-json", "oversized"):
             calls = []
-            descriptors = 0
 
             def docker(command, **kwargs):
-                nonlocal descriptors
                 calls.append(command)
                 output = self.metadata(command)
                 if command[1] == "buildx":
                     if command[-1] == "--raw" and defect == "wrong-config":
                         output = json.dumps({"config": {"digest": "sha256:" + "d" * 64}}).encode()
                     elif command[-1] != "--raw":
-                        descriptors += 1
                         if defect == "invalid-digest":
                             output = b'{"digest":"unexpected"}'
                         elif defect == "invalid-json":
                             output = b'bad metadata'
                         elif defect == "oversized":
                             output = b' ' * 65537
-                        elif defect == "different-tags" and descriptors == 2:
-                            output = json.dumps({"digest": "sha256:" + "e" * 64}).encode()
                 return subprocess.CompletedProcess(command, 0, stdout=output)
 
             with self.subTest(defect=defect), patch.object(publish_image.subprocess, "run", side_effect=docker):
                 with self.assertRaises(ValueError):
                     publish_image.publish(self.environment(), self.local_id)
-                self.assertEqual(sum(command[1] == "push" for command in calls), 2)
+                self.assertEqual(sum(command[1] == "push" for command in calls), 1)
 
     def test_invalid_local_digest_fails_before_tagging_or_pushing(self) -> None:
         with patch.object(publish_image.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=b'"bad"')) as run:

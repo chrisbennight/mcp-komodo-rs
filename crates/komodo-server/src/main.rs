@@ -87,7 +87,8 @@ async fn run() -> Result<()> {
         ToolProfile::Operations | ToolProfile::Full => Settings::from_env(),
     }
     .context("invalid server configuration")?;
-    diagnostics::init(&settings.log_level).map_err(|_| anyhow::anyhow!("invalid log filter"))?;
+    diagnostics::init(&settings.log_level)
+        .map_err(|_| anyhow::anyhow!("invalid log filter in KOMODO_MCP_LOG_LEVEL"))?;
 
     let read: Arc<dyn KomodoApi> = Arc::new(Client::new(
         settings.upstream_url.clone(),

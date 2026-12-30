@@ -18,10 +18,11 @@ not change stdio limits.
 
 | Capability | Local stdio | HTTP gateway | Access boundary |
 | --- | --- | --- | --- |
+| Server container and volume inventory and inspection | Available with read credentials | Available with read credentials | Core requires inspect permission on the server for container inspection. |
 | Ordinary status and search | Available | Available when admitted by the gateway | Restrict the read service user to the intended resources. |
 | Diagnostics, logs, configuration, Compose, environment, and commands | Available with read credentials | Available with read credentials | The operator chooses disclosure and authorization policy outside this library. |
 | Literal credential values | Require a native file-transfer adapter | Native file-transfer capability | Passwords and tokens stay outside model context; source/presence metadata remains ordinary data. |
-| Deploy, restart, stop, build, cancel, and repository pull | Available in a mutating profile with an admin credential pair | Named mutation tools when admin credentials are supplied | Administrative upstream identity and operator authorization and approval policy. |
+| Deploy, restart, stack start, stack stop, stack destroy, container removal, build, cancel, and repository pull | Available in a mutating profile with an admin credential pair | Named mutation tools when admin credentials are supplied | Administrative upstream identity and operator authorization and approval policy. |
 | Configuration, content, file, and webhook writes | Available in the full profile with admin credentials; credential writes also require file transfer | Typed partial intents when admin credentials are supplied | Administrative upstream identity and operator authorization and approval policy. |
 
 Both transports default to the full capability profile. Select a smaller process-wide catalog with
@@ -30,9 +31,12 @@ Both transports default to the full capability profile. Select a smaller process
 | Tool profile | Included capabilities |
 | --- | --- |
 | `status` | Compatibility alias for the complete read-only profile. |
-| `read-only` | All reads, including logs, configuration, and credential file-transfer operations. |
-| `operations` | All reads plus deploy, restart, stop, build, cancel, and repository pull. |
+| `read-only` | All reads, including server container and volume inspection, logs, configuration, and credential file-transfer operations. |
+| `operations` | All reads plus deploy, restart, stack start, stack stop, stack destroy, container removal, build, cancel, and repository pull. |
 | `full` | Every typed read, action, and configuration write. |
+
+Stack destroy removes containers and their writable layers. See the
+[tool descriptions](tool-surface.md) before enabling this capability.
 
 Excluded tools are hidden from discovery and rejected when called directly.
 Profiles limit the whole process; they do not replace user authorization or
@@ -41,8 +45,7 @@ Other profiles load an optional admin credential pair: without it, every read
 remains available and all mutations are excluded. Supplying only one member of
 the pair is a configuration error. Stdio supports the same profile selection.
 HTTP always requires both the rotating gateway bearer and a verified identity
-JWT, or, when [Authentik tokens](#authentik-tokens-optional) are enabled, a
-verified Authentik access token in place of both. A visible tool or an MCP annotation does not itself grant permission.
+JWT, or an optional [Authentik token](#authentik-tokens). A visible tool or an MCP annotation does not itself grant permission.
 For a configuration task, select the intended [write consequence](tool-surface.md#choose-the-intended-configuration-effect)
 before changing values or deciding to deploy.
 
@@ -84,44 +87,20 @@ valid until removed from configuration and the process restarted. Generate
 bearers with a trusted secret manager or platform cryptographic random generator.
 The example placeholders are not credentials to deploy.
 
-## Authentik tokens (optional)
+## Authentik tokens
 
-A gateway such as Tyk can exchange the caller's token at Authentik and send the
-resulting access token as the bearer, with no `X-MCP-Identity` header. Set all
-four variables to accept such tokens, or none of them to keep only the gateway
-bearer and identity JWT path. A partial set stops the server at startup.
+Set all four variables to also accept an Authentik access token as the bearer,
+sent without `X-MCP-Identity`. Setting only some of them stops startup.
 
-| Variable | Default | Contract |
-| --- | --- | --- |
-| `KOMODO_MCP_AUTHENTIK_ISSUER` | Absent | Exact `iss`, including any trailing slash |
-| `KOMODO_MCP_AUTHENTIK_JWKS_URL` | Absent | Authentik provider JWKS URL, same URL rules as the identity JWKS URL |
-| `KOMODO_MCP_AUTHENTIK_AUDIENCE` | Absent | Value the token's `aud` must contain: the Authentik provider's client ID, which the intended setup sets to this server's canonical MCP URL; never trimmed |
-| `KOMODO_MCP_AUTHENTIK_ACTOR` | Absent | Exact outermost `act.sub`, same rules as the identity actor; never trimmed |
+| Variable | Contract |
+| --- | --- |
+| `KOMODO_MCP_AUTHENTIK_ISSUER` | Exact `iss`, including any trailing slash |
+| `KOMODO_MCP_AUTHENTIK_JWKS_URL` | The provider's key set; same URL rules and caching as the identity JWKS |
+| `KOMODO_MCP_AUTHENTIK_AUDIENCE` | Value `aud` must contain |
+| `KOMODO_MCP_AUTHENTIK_ACTOR` | Exact outermost `act.sub`; same rules as the identity actor |
 
-A bearer that exactly matches a configured gateway bearer always takes the
-existing path. Any other bearer is accepted only when it is an RS256 token
-signed by an RSA key from the Authentik JWKS, has the exact issuer, an audience
-containing the configured value, an unexpired `exp` (with thirty seconds of
-clock allowance; `nbf` is checked when present), a nonempty `sub`, and the
-configured outermost `act.sub`. A request that also sends `X-MCP-Identity` is
-refused. The verified `sub` becomes the caller, as the identity JWT's `sub`
-does on the existing path, so the same subject owns the same native files on
-either path. Enable these settings only when Authentik's `sub` for a user is the
-same value the gateway identity JWT carries for that user, as it is when both
-come from one Authentik with the same subject mode.
-
-Requests never fetch Authentik keys. When the four settings are present, a
-background task loads the Authentik JWKS at startup and refreshes it every five
-minutes, using the same three-second timeout and 64 KiB limit as the identity
-JWKS. If a fetch fails, the server keeps running with the last key set it has
-(none before the first success), retries with delays doubling from one second
-up to five minutes, and the static bearer path is unaffected. A key set that
-has not been refreshed for fifteen minutes is no longer trusted, so Authentik
-tokens are refused until a refresh succeeds. While fetches fail, unknown keys
-do not shorten the backoff. The server logs when the key set is first loaded
-and each time a fetch fails. A token that
-names an unknown key is refused and asks for one early refresh; early refreshes
-start at least thirty seconds after the previous fetch attempt.
+Tokens must be RS256. The verified `sub` is the caller. The `identity …` reasons
+under [rejected gateway logins](#rejected-gateway-logins) then refer to these settings.
 
 ## Listener and request limits
 
@@ -144,12 +123,14 @@ normalized list. List values are not wildcards. Optional numeric values use
 their defaults when absent or blank. Most ordinary string settings are trimmed;
 credential values and the identity actor are not.
 
-HTTP diagnostics are JSON on stderr. At `info`, they report listener startup;
+HTTP diagnostics are JSON on stderr. At `info`, they report listener startup and
+[rejected gateway logins](#rejected-gateway-logins);
 `debug` and `trace` additionally report HTTP completion status and duration.
 Only the dedicated diagnostic target is eligible for output. Filter directives
 such as `rmcp=trace` cannot enable SDK messages, request URLs or headers, tool
 arguments, or upstream/result content. `off` disables diagnostics. Stdio installs
-no diagnostic subscriber and reserves stdout for protocol responses.
+no diagnostic subscriber and reserves stdout for protocol responses. An
+invalid filter expression stops startup with an error naming `KOMODO_MCP_LOG_LEVEL`.
 
 The HTTP request deadline starts at admission, before identity verification and
 body parsing, and covers resource resolution, read retries, and tool execution.
@@ -172,6 +153,27 @@ whether Komodo is healthy.
 Listener addresses accept IPv4 and IPv6 IP literals without brackets. Health
 checks use the configured listener address, substituting the same address
 family's loopback address for an unspecified bind address.
+
+## Rejected gateway logins
+
+Each `/mcp` request that fails authentication, including a native file-transfer
+authorization, writes one warning: `gateway login rejected:` followed by a reason
+below, for the first check that failed. The event contains no request values. The
+HTTP response gives no reason beyond the separate 403 for an unapproved Origin.
+
+| Reason | What to check |
+| --- | --- |
+| `host is not allowed` | `KOMODO_MCP_ALLOWED_HOSTS` |
+| `origin is not allowed` | `KOMODO_MCP_ALLOWED_ORIGINS` |
+| `gateway bearer is missing or wrong` | `KOMODO_MCP_GATEWAY_BEARER_CURRENT` and the bearer the gateway sends |
+| `identity token is missing` | The gateway sends `X-MCP-Identity` |
+| `identity key server is unavailable` | `KOMODO_MCP_IDENTITY_JWKS_URL` is reachable and returns a valid key set |
+| `identity signing key is unavailable` | The key set contains the gateway's signing key. This also appears for up to thirty seconds after a failed key fetch |
+| `identity token has expired` | Clocks on both hosts, and the gateway's token lifetime |
+| `identity token has the wrong issuer` | `KOMODO_MCP_IDENTITY_ISSUER` |
+| `identity token has the wrong audience` | The gateway issues tokens for `komodo` |
+| `identity token has the wrong actor` | `KOMODO_MCP_IDENTITY_ACTOR` |
+| `identity token is invalid` | Token format, signature, and [claim and timing limits](architecture.md#request-path) |
 
 ## Command-line modes
 

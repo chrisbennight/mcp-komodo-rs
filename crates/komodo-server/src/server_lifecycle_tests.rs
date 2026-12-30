@@ -21,6 +21,9 @@ use wiremock::{
 
 use super::{build_router, tests::settings};
 
+#[path = "migration_tests.rs"]
+mod migration;
+
 struct Fixture {
     upstream: MockServer,
     router: Router,
@@ -524,11 +527,16 @@ async fn timeout_during_resolution_never_submits_an_action_configuration_or_file
             .oneshot(fixture.request(tool, &arguments))
             .await
             .unwrap();
-        assert!(
-            response.status() == StatusCode::REQUEST_TIMEOUT || response.status() == StatusCode::OK
-        );
+        let status = response.status();
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
-        assert!(std::str::from_utf8(&body).unwrap().contains("reconcile"));
+        let body = std::str::from_utf8(&body).unwrap();
+        // The HTTP layer cannot see which tool ran, so its timeout always
+        // mentions reconciliation; the handler knows no write was sent.
+        match status {
+            StatusCode::REQUEST_TIMEOUT => assert!(body.contains("reconcile"), "{body}"),
+            StatusCode::OK => assert!(body.contains("no write was sent"), "{body}"),
+            other => panic!("unexpected status {other}"),
+        }
         tokio::time::sleep(Duration::from_millis(600)).await;
         let requests = fixture.requests().await;
         assert_eq!(
@@ -647,4 +655,321 @@ async fn shutdown_cancels_work_and_readiness_without_disabling_liveness() {
     assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
     tokio::time::sleep(Duration::from_millis(1100)).await;
     assert_eq!(fixture.requests().await.len(), 2);
+}
+
+#[tokio::test]
+async fn stack_facts_reach_tool_results_and_omitted_facts_are_null() {
+    let log = json!({"stage":"get log","start_ts":10,"end_ts":20});
+    for (service, detail) in [
+        (
+            json!({"service":"api","latest_image":"api:2"}),
+            json!({"description":"Public API","updated_at":30,
+                "base_permission":{"level":"Read","specific":["Logs"]}}),
+        ),
+        (json!({}), json!({"base_permission":"Read"})),
+        (json!({}), json!({})),
+    ] {
+        let fixture = Fixture::new(Duration::from_secs(3)).await;
+        let stacks = json!([{"id":"stack-1","name":"stack","type":"Stack",
+            "info":{"state":"running","services":[service]}}]);
+        for (kind, body) in [
+            ("ListStacks", &stacks),
+            ("GetStack", &detail),
+            ("GetStackLog", &log),
+        ] {
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"type":kind})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&fixture.upstream)
+                .await;
+        }
+        let image = &service["latest_image"];
+        let in_list = "/items/0/resource/info/services/0/latest_image";
+        for (tool, pointer, expected) in [
+            ("stacks_search", in_list, image),
+            ("stacks_status", &in_list["/items/0".len()..], image),
+            ("stacks_diagnostics", "/services/0/latestImage", image),
+            ("stacks_config_read", "/description", &detail["description"]),
+            (
+                "stacks_config_read",
+                "/basePermission",
+                &detail["base_permission"],
+            ),
+            ("stacks_config_read", "/updatedAt", &detail["updated_at"]),
+            ("stacks_logs_tail", "/stage", &log["stage"]),
+            ("stacks_logs_tail", "/startTs", &log["start_ts"]),
+            ("stacks_logs_tail", "/endTs", &log["end_ts"]),
+        ] {
+            let arguments = if tool == "stacks_search" {
+                json!({})
+            } else {
+                json!({"selector":"stack"})
+            };
+            let request = fixture.request(tool, &arguments);
+            let response = fixture.json_response(request).await;
+            let result = &response["result"]["structuredContent"];
+            assert_eq!(
+                result.pointer(pointer),
+                Some(expected),
+                "{tool}{pointer}: {response}"
+            );
+        }
+    }
+}
+
+async fn mock_docker_reads(fixture: &Fixture) {
+    for (request, status, response) in [
+        (
+            json!({"type":"ListServers"}),
+            200,
+            json!([
+                {"id":"s","name":"source","type":"Server","info":{"state":"Ok"}},
+                {"id":"t","name":"other","type":"Server","info":{"state":"Disabled"}}
+            ]),
+        ),
+        (
+            json!({"type":"ListContainers","params":{"server":"s"}}),
+            200,
+            json!([
+                {"name":"app","id":"a".repeat(64),"state":"running"},
+                {"name":"db","id":"b".repeat(64),"state":"exited"},
+                {"name":"old","image":"old-image","state":"exited"},
+                {"name":"gone","state":"exited"}
+            ]),
+        ),
+        (
+            json!({"type":"ListContainers","params":{"server":"t"}}),
+            200,
+            json!([]),
+        ),
+        (
+            json!({"type":"InspectContainer","params":{"server":"s","container":"a".repeat(64)}}),
+            200,
+            json!({"Id":"a".repeat(64),"Config":{"Labels":{"com.docker.compose.project":"demo"}}}),
+        ),
+        (
+            json!({"type":"InspectContainer","params":{"server":"s","container":"b".repeat(64)}}),
+            200,
+            json!({"Id":"b".repeat(64),"Config":{"Labels":{"com.docker.compose.project":"demo"}}}),
+        ),
+        (
+            json!({"type":"InspectContainer","params":{"server":"s","container":"old"}}),
+            200,
+            json!({"Name":"/old","Id":"d".repeat(64),"State":{"Status":"running"},"Config":{"Labels":{"com.docker.compose.project":"demo"}}}),
+        ),
+        (
+            json!({"type":"InspectContainer","params":{"server":"s","container":"gone"}}),
+            404,
+            json!({"error":"No such container: gone"}),
+        ),
+        (
+            json!({"type":"InspectContainer","params":{"server":"s","container":"db"}}),
+            200,
+            json!({
+                "Name":"/db","Id":"b".repeat(64),
+                "Config":{"Labels":{"owner":"team","com.docker.compose.project":"demo"},"Env":["KOMODO_MCP_GATEWAY_BEARER_CURRENT=synthetic-bearer"]},
+                "NetworkSettings":{"Networks":{"app":{"IPAddress":"10.0.0.1","DriverOpts":{"api-key":"synthetic-key"}}}}
+            }),
+        ),
+        (
+            json!({"type":"InspectVolume","params":{"server":"s","volume":"pg"}}),
+            200,
+            json!({
+                "Name":"pg","Options":{"type":"nfs","o":"rw,token=synthetic-token,api_key=synthetic-key"}
+            }),
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(body_partial_json(request))
+            .respond_with(ResponseTemplate::new(status).set_body_json(response))
+            .mount(&fixture.upstream)
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn docker_cache_evidence_and_inspection_survive_the_http_boundary() {
+    let fixture = Fixture::with_administrative_credentials(Duration::from_secs(3), false).await;
+    mock_docker_reads(&fixture).await;
+    for (server, project, offset, count, state, next) in [
+        ("source", "demo", 0, 4, json!("running"), json!(1)),
+        ("source", "demo", 1, 4, json!("exited"), json!(2)),
+        ("source", "absent", 0, 4, Value::Null, json!(1)),
+        ("source", "demo", 2, 4, Value::Null, json!(3)),
+        ("source", "demo", 3, 4, Value::Null, Value::Null),
+        ("other", "demo", 0, 0, Value::Null, Value::Null),
+    ] {
+        let page = fixture
+            .json_response(fixture.request(
+                "servers_containers_search",
+                &json!({
+                    "server":server,"compose_project":project,"window":{"limit":1,"offset":offset}
+                }),
+            ))
+            .await;
+        let out = &page["result"]["structuredContent"];
+        assert!(!page.to_string().contains("synthetic-"));
+        assert_eq!(out["observedBeforeFilter"], count);
+        if offset == 1 {
+            assert_eq!(out["items"][0]["id"], "b".repeat(64));
+        }
+        if offset == 2 {
+            assert_eq!(out["unresolved"][0]["name"], "gone");
+        } else if offset == 3 {
+            assert_eq!(out["items"], json!([]));
+            assert!(out["unresolved"][0]["id"].is_null());
+            assert_eq!(out["unresolved"][0]["inspectedId"], "d".repeat(64));
+        } else {
+            assert_eq!(out["unresolved"], json!([]));
+        }
+        assert_eq!(out["items"][0]["state"], state);
+        assert_eq!(out["itemsPage"]["nextOffset"], next);
+    }
+    let missing = fixture
+        .json_response(fixture.request(
+            "servers_containers_inspect",
+            &json!({"server":"source","container":"gone"}),
+        ))
+        .await;
+    assert!(missing.to_string().contains("No such container: gone"));
+    for (tool, args) in [
+        (
+            "servers_containers_inspect",
+            json!({"server":"source","container":"db"}),
+        ),
+        (
+            "servers_volumes_read",
+            json!({"server":"source","volume":"pg"}),
+        ),
+    ] {
+        let response = fixture.json_response(fixture.request(tool, &args)).await;
+        assert!(!response.to_string().contains("synthetic-"));
+        let out = &response["result"]["structuredContent"];
+        if tool == "servers_containers_inspect" {
+            assert_eq!(out["container"]["Config"]["Labels"]["owner"], "team");
+            assert_eq!(
+                out["container"]["NetworkSettings"]["Networks"]["app"]["IPAddress"],
+                "10.0.0.1"
+            );
+        } else {
+            assert_eq!(out["volume"]["Options"]["type"], "nfs");
+        }
+        let uri = &out["credentials"]["file"]["uri"];
+        let authorized = fixture
+            .json_response(fixture.file_request("files/authorizeDownload", json!({"uri":uri})))
+            .await;
+        assert_eq!(authorized["result"]["sensitivity"], "secret");
+    }
+}
+
+/// Komodo Core 2.3.4 reports refusals and missing resources as HTTP 500.
+#[tokio::test]
+async fn komodo_refusals_reach_the_caller_with_their_reason_and_outcome() {
+    const REFUSED: &str = "User does not have required permissions on this Server. Must have at least Read permissions, as well as these specific permissions: [Inspect]";
+    let fixture = Fixture::new(Duration::from_secs(2)).await;
+    let id = "c".repeat(64);
+    for (kind, result) in [
+        (
+            "ListStacks",
+            json!([{"id":"stack-1","name":"stack","type":"Stack",
+                "info":{"state":"running","services":[]}}]),
+        ),
+        (
+            "ListServers",
+            json!([{"id":"server-1","name":"host","type":"Server","info":{"state":"ok"}}]),
+        ),
+        (
+            "ListContainers",
+            json!([{"name":"web","id":id,"state":"running"}]),
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"type":kind})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(result))
+            .mount(&fixture.upstream)
+            .await;
+    }
+    for (kind, text, calls) in [
+        ("InspectContainer", REFUSED, 2),
+        ("GetUpdate", "no update exists with given id", 1),
+        ("RestartStack", "Did not find any Stack matching stack-1", 1),
+        ("StopStack", "Stack busy", 1),
+    ] {
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"type":kind})))
+            .respond_with(
+                ResponseTemplate::new(500).set_body_json(json!({"error":text,"trace":[]})),
+            )
+            .expect(calls)
+            .mount(&fixture.upstream)
+            .await;
+    }
+
+    let inspect = fixture
+        .json_response(fixture.request(
+            "servers_containers_inspect",
+            &json!({"server":"host","container":"web"}),
+        ))
+        .await;
+    let message = inspect["error"]["message"].as_str().unwrap();
+    assert_eq!(
+        message,
+        format!(
+            "Komodo returned HTTP 500 to InspectContainer; Komodo refused: permission denied; Komodo reported: {REFUSED}"
+        )
+    );
+    assert_eq!(
+        inspect["error"]["data"],
+        json!({"upstream":{"httpStatus":500,"request":"InspectContainer",
+            "diagnostic":{"error":REFUSED,"trace":[]},"diagnosticUnavailable":null,
+            "credentialValuesPresent":false,"untrusted":true}})
+    );
+
+    // A failed label inspection keeps the same status, request and reason.
+    let search = fixture
+        .json_response(fixture.request(
+            "servers_containers_search",
+            &json!({"server":"host","compose_project":"app"}),
+        ))
+        .await;
+    let unresolved = &search["result"]["structuredContent"]["unresolved"][0];
+    assert_eq!(unresolved["reason"], message, "{search}");
+    assert_eq!(unresolved["upstream"]["httpStatus"], 500);
+    assert_eq!(unresolved["upstream"]["request"], "InspectContainer");
+    assert_eq!(unresolved["upstream"]["diagnostic"]["error"], REFUSED);
+
+    let lookup = fixture
+        .json_response(fixture.request(
+            "operations_status",
+            &json!({"operation_id":"operation-absent"}),
+        ))
+        .await;
+    assert_eq!(
+        lookup["error"]["message"], "operation not found",
+        "{lookup}"
+    );
+    assert_eq!(lookup["error"]["code"], -32602);
+
+    // Core resolves an execution's target before recording it, so a missing
+    // stack establishes that nothing happened; an unrecognized failure does not.
+    let refused = fixture
+        .json_response(fixture.request("stacks_restart", &json!({"selector":"stack"})))
+        .await;
+    assert!(
+        refused["error"]["data"].get("outcome").is_none(),
+        "{refused}"
+    );
+    assert!(
+        refused["error"]["message"].as_str().unwrap().starts_with(
+            "Komodo returned HTTP 500 to RestartStack; Komodo reports the resource does not exist"
+        ),
+        "{refused}"
+    );
+    let uncertain = fixture
+        .json_response(fixture.request("stacks_stop", &json!({"selector":"stack"})))
+        .await;
+    assert_eq!(
+        uncertain["error"]["data"]["outcome"], "unknown",
+        "{uncertain}"
+    );
 }

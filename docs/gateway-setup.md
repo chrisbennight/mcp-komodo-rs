@@ -13,7 +13,8 @@ API credentials for reads and writes. Restrict each user to the resources it
 needs. The read identity needs access to the reads selected by the operator.
 It must have no execution or configuration-write
 permissions. The write identity needs only the resource permissions for enabled
-deploy/restart/stop/build/pull or configuration intents; it must not be a global
+deploy/start/restart/stop/destroy/build/pull, individual container removal or
+configuration intents. It must not be a global
 administrator merely to simplify setup. Resource permissions and API-key scopes
 must both permit the operation.
 
@@ -32,11 +33,12 @@ the authentication requirements are not.
 The gateway sends both `Authorization: Bearer …` and `X-MCP-Identity` on every
 `/mcp` request. The latter is an Ed25519 JWT with a recognized `kid`, the configured
 issuer and actor, audience `komodo`, and bounded timestamps. The Host header must
-match the server's allowlist. A gateway that exchanges the caller's token at
-Authentik instead sends only `Authorization: Bearer <Authentik access token>`;
-see [Authentik tokens](configuration.md#authentik-tokens-optional). The gateway owns user authentication, tool-level
+match the server's allowlist. The gateway owns user authentication, tool-level
 authorization, approval, and safe audit storage. Membership in a network is not
 authorization.
+
+A gateway that exchanges the caller's token at Authentik sends that token as the
+bearer instead, without `X-MCP-Identity`. See [Authentik tokens](configuration.md#authentik-tokens).
 
 Export the standard MCP catalog for a gateway that consumes tool schemas and
 annotations:
@@ -115,7 +117,8 @@ use. Test mutations only against disposable resources. Follow
 never automatically repeat a timed-out write.
 
 An HTTP 403 from `/mcp` indicates a rejected Origin. An HTTP 401 can indicate a Host mismatch, bearer mismatch,
-unverifiable identity token, stale timestamps, or JWKS failure. Inspect the
+unverifiable identity token, stale timestamps, or JWKS failure. The server log
+[names the reason](configuration.md#rejected-gateway-logins). Inspect the
 configuration names and clock synchronization without logging tokens. A Komodo
 authentication/permission error after a valid MCP call concerns the upstream
 service user. A healthy process does not rule out either problem.

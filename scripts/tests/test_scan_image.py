@@ -17,6 +17,7 @@ class ImageScanTests(unittest.TestCase):
                 (root / 'scripts').mkdir()
                 for name in ('scan_image.sh', 'record_build.py'):
                     shutil.copyfile(ROOT / 'scripts' / name, root / 'scripts' / name)
+                shutil.copyfile(ROOT / '.trivyignore.yaml', root / '.trivyignore.yaml')
                 (root / 'Cargo.lock').write_text('version = 4\n')
                 binary = root / 'bin'
                 binary.mkdir()
@@ -50,6 +51,9 @@ else: sys.exit(99)
                 self.assertEqual(set(record['files']), {'sbom.cdx.json', 'rust-sbom.cdx.json', 'vulnerabilities.json'})
                 calls = [json.loads(line) for line in (root / 'calls.jsonl').read_text().splitlines()]
                 self.assertFalse(any('docker.sock' in argument for call in calls for argument in call))
+                # Only the blocking scan honors exceptions; both inventories stay complete.
+                self.assertEqual([call[call.index('--output') + 1] for call in calls if '--ignorefile' in call],
+                                 ['/scan/vulnerabilities.json'])
                 mounts = [Path(call[call.index('-v') + 1].removesuffix(':/scan'))
                           for call in calls if call[0] == 'run']
                 self.assertTrue(mounts)

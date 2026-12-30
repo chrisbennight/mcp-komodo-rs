@@ -45,15 +45,15 @@ pub fn build_router(
     let authentik = settings
         .authentik
         .clone()
-        .map(|settings| AuthentikVerifier::start(settings, cancellation.child_token()))
+        .map(AuthentikVerifier::new)
         .transpose()?;
     let auth = IngressAuth::new(
         Arc::clone(&settings.bearers),
         verifier,
+        authentik,
         settings.allowed_hosts.clone(),
         settings.allowed_origins.clone(),
-    )
-    .with_authentik(authentik);
+    );
     let allowed_hosts = settings.allowed_hosts.clone();
     let allowed_origins = settings.allowed_origins.clone();
     let files = Arc::new(crate::files::TransferFiles::default());
@@ -192,18 +192,44 @@ mod tests {
 
     impl KomodoApi for UnavailableApi {
         fn version(&self) -> ApiFuture<'_, String> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
         fn servers(&self) -> ApiFuture<'_, Vec<ResourceListItem<ServerInfo>>> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
+        fn containers<'a>(
+            &'a self,
+            _server: &'a str,
+        ) -> ApiFuture<'a, Vec<komodo_api::docker::ContainerListItem>> {
+            Box::pin(async move { Err(ApiError::Unavailable(String::new())) })
+        }
+        fn container<'a>(
+            &'a self,
+            _server: &'a str,
+            _container: &'a str,
+        ) -> ApiFuture<'a, komodo_api::docker::Container> {
+            Box::pin(async move { Err(ApiError::Unavailable(String::new())) })
+        }
+        fn volumes<'a>(
+            &'a self,
+            _server: &'a str,
+        ) -> ApiFuture<'a, Vec<komodo_api::docker::VolumeListItem>> {
+            Box::pin(async move { Err(ApiError::Unavailable(String::new())) })
+        }
+        fn volume<'a>(
+            &'a self,
+            _server: &'a str,
+            _volume: &'a str,
+        ) -> ApiFuture<'a, komodo_api::docker::Volume> {
+            Box::pin(async move { Err(ApiError::Unavailable(String::new())) })
+        }
         fn networks<'a>(
             &'a self,
             _server: &'a str,
         ) -> ApiFuture<'a, Vec<komodo_api::networks::NetworkListItem>> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
         fn network<'a>(
@@ -211,35 +237,35 @@ mod tests {
             _server: &'a str,
             _network: &'a str,
         ) -> ApiFuture<'a, komodo_api::networks::Network> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
         fn stacks(&self) -> ApiFuture<'_, Vec<ResourceListItem<StackInfo>>> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
         fn deployments(&self) -> ApiFuture<'_, Vec<ResourceListItem<DeploymentInfo>>> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
         fn builds(&self) -> ApiFuture<'_, Vec<ResourceListItem<BuildInfo>>> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
         fn repos(&self) -> ApiFuture<'_, Vec<ResourceListItem<RepoInfo>>> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
         fn operations(&self, _page: u32) -> ApiFuture<'_, OperationPage> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
         fn update<'a>(&'a self, _operation_id: &'a str) -> ApiFuture<'a, OperationItem> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
         fn stack_detail<'a>(&'a self, _selector: &'a str) -> ApiFuture<'a, StackDetail> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
         fn stack_log<'a>(
@@ -249,11 +275,11 @@ mod tests {
             _tail: u64,
             _timestamps: bool,
         ) -> ApiFuture<'a, Log> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
         fn update_logs<'a>(&'a self, _operation_id: &'a str) -> ApiFuture<'a, Vec<Log>> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
         fn update_stack<'a>(
@@ -261,7 +287,7 @@ mod tests {
             _id: &'a str,
             _patch: &'a StackConfigPatch,
         ) -> ApiFuture<'a, ()> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
         fn write_stack_file<'a>(
@@ -270,7 +296,17 @@ mod tests {
             _file_path: &'a str,
             _contents: &'a str,
         ) -> ApiFuture<'a, MutationReceipt> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
+        }
+
+        fn destroy_container<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: Option<komodo_api::TerminationSignal>,
+            _: Option<u32>,
+        ) -> ApiFuture<'a, MutationReceipt> {
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
 
         fn execute<'a>(
@@ -278,7 +314,7 @@ mod tests {
             _action: Action,
             _selector: &'a str,
         ) -> ApiFuture<'a, MutationReceipt> {
-            Box::pin(async { Err(ApiError::Unavailable) })
+            Box::pin(async { Err(ApiError::Unavailable(String::new())) })
         }
     }
 
@@ -391,89 +427,6 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), expected);
         }
-        cancellation.cancel();
-    }
-
-    #[tokio::test]
-    async fn http_router_accepts_an_authentik_token_only_when_configured() {
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
-
-        let rsa = crate::auth::test_rsa::test_rsa_key();
-        let jwks = MockServer::start().await;
-        Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "keys": [{"kty": "RSA", "alg": "RS256", "kid": "authentik-rsa",
-                    "n": rsa.modulus, "e": rsa.exponent}]
-            })))
-            .mount(&jwks)
-            .await;
-        let now = i64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_secs(),
-        )
-        .expect("timestamp");
-        let token = rsa.sign(
-            &serde_json::json!({
-                "iss": "https://auth.test/application/o/tyk-upstream-komodo/",
-                "aud": "http://komodo-mcp:8000/mcp",
-                "sub": "authentik-subject",
-                "exp": now + 240,
-                "act": {"sub": "tyk-exchange"}
-            }),
-            Some("authentik-rsa"),
-        );
-        let mut configured = settings();
-        configured.authentik = Some(crate::auth::AuthentikSettings {
-            verifier: IdentityVerifierSettings {
-                jwks_url: Url::parse(&jwks.uri()).expect("JWKS URL"),
-                issuer: "https://auth.test/application/o/tyk-upstream-komodo/".into(),
-                actor: "tyk-exchange".into(),
-                request_timeout: Duration::from_secs(1),
-                cache_ttl: Duration::from_mins(1),
-            },
-            audience: "http://komodo-mcp:8000/mcp".into(),
-        });
-        let cancellation = CancellationToken::new();
-        let router_for = |config: &Settings| {
-            build_router(
-                config,
-                KomodoMcp::read_only(Arc::new(UnavailableApi)),
-                &cancellation,
-            )
-            .unwrap()
-        };
-        let status = |router: &Router| {
-            let request = Request::builder()
-                .method("POST")
-                .uri("/mcp")
-                .header(header::HOST, "localhost")
-                .header(header::AUTHORIZATION, format!("Bearer {token}"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::ACCEPT, "application/json, text/event-stream")
-                .body(Body::from("{}"))
-                .unwrap();
-            let router = router.clone();
-            async move { router.oneshot(request).await.unwrap().status() }
-        };
-        assert_eq!(
-            status(&router_for(&settings())).await,
-            StatusCode::UNAUTHORIZED
-        );
-        let router = router_for(&configured);
-        let accepted = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let code = status(&router).await;
-                if code != StatusCode::UNAUTHORIZED {
-                    return code;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("Authentik token passes HTTP authentication once keys load");
-        assert_ne!(accepted, StatusCode::FORBIDDEN);
         cancellation.cancel();
     }
 

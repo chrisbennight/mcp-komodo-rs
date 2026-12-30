@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish an already tested image from a trusted GitHub push."""
+"""Publish an already tested image from a trusted GitHub run on main."""
 
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ REPOSITORY = "chrisbennight/mcp-komodo-rs"
 IMAGE = f"ghcr.io/{REPOSITORY}"
 LOCAL_IMAGE = "mcp-komodo-rs:ci"
 WORKFLOW = ".github/workflows/ci.yml"
-VERSION = re.compile(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 
 
@@ -49,29 +48,15 @@ def verified_registry_digest(tag: str, local_id: str, environment: Mapping[str, 
     return digest
 
 
-def publication_tags(environment: Mapping[str, str]) -> list[str]:
-    if (
-        environment.get("GITHUB_EVENT_NAME") != "push"
-        or environment.get("GITHUB_REPOSITORY") != REPOSITORY
-    ):
-        raise ValueError("publication requires a push to the canonical repository")
-    sha = environment.get("GITHUB_SHA", "")
-    if not re.fullmatch(r"[0-9a-f]{40}", sha):
-        raise ValueError("publication requires a full commit SHA")
-    ref = environment.get("GITHUB_REF", "")
-    if ref == "refs/heads/main":
-        release_tag = "latest"
-    elif ref.startswith("refs/tags/"):
-        release_tag = ref.removeprefix("refs/tags/")
-        if len(release_tag) > 128 or not VERSION.fullmatch(release_tag):
-            raise ValueError("release tags must be vMAJOR.MINOR.PATCH with an optional prerelease")
-    else:
-        raise ValueError("publication requires main or a version tag")
-    return [f"{IMAGE}:sha-{sha}", f"{IMAGE}:{release_tag}"]
-
-
 def publication_context(environment: Mapping[str, str]) -> dict:
-    publication_tags(environment)
+    if (
+        environment.get("GITHUB_EVENT_NAME") not in {"push", "workflow_dispatch"}
+        or environment.get("GITHUB_REPOSITORY") != REPOSITORY
+        or environment.get("GITHUB_REF") != "refs/heads/main"
+    ):
+        raise ValueError("publication requires a push or a manual run on main in the canonical repository")
+    if not re.fullmatch(r"[0-9a-f]{40}", environment.get("GITHUB_SHA", "")):
+        raise ValueError("publication requires a full commit SHA")
     if environment.get("GITHUB_WORKFLOW_REF") != f"{REPOSITORY}/{WORKFLOW}@{environment['GITHUB_REF']}":
         raise ValueError("publication requires the designated source workflow")
     for key in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"):
@@ -85,15 +70,14 @@ def publication_context(environment: Mapping[str, str]) -> dict:
     }
 
 
+def candidate_tag(environment: Mapping[str, str]) -> str:
+    """Name the image of one attempt; the workflow assigns the commit tag after its evidence is complete."""
+    context = publication_context(environment)
+    return f"{IMAGE}:candidate-{context['run_id']}-{context['run_attempt']}"
+
+
 def publish(environment: Mapping[str, str], expected_image_digest: str) -> str:
-    publication_context(environment)
-    tags = publication_tags(environment)
-    if environment.get("GITHUB_REF") == "refs/heads/main":
-        current_main = environment.get("PUBLICATION_MAIN_SHA", "")
-        if not re.fullmatch(r"[0-9a-f]{40}", current_main):
-            raise ValueError("main publication requires the current source commit")
-        if current_main != environment["GITHUB_SHA"]:
-            tags = tags[:1]
+    tag = candidate_tag(environment)
     if not DIGEST.fullmatch(expected_image_digest):
         raise ValueError("publication requires the tested image configuration digest")
     actor = environment.get("GITHUB_ACTOR", "")
@@ -113,18 +97,13 @@ def publish(environment: Mapping[str, str], expected_image_digest: str) -> str:
             raise ValueError("local image did not report a supported configuration digest")
         if local_id != expected_image_digest:
             raise ValueError("local publication image differs from the tested image")
-        for tag in tags:
-            subprocess.run(["docker", "tag", LOCAL_IMAGE, tag], env=child_environment, check=True)
+        subprocess.run(["docker", "tag", LOCAL_IMAGE, tag], env=child_environment, check=True)
         subprocess.run(
             ["docker", "login", "ghcr.io", "--username", actor, "--password-stdin"],
             input=token, text=True, env=child_environment, check=True,
         )
-        for tag in tags:
-            subprocess.run(["docker", "push", tag], env=child_environment, check=True)
-        digests = {verified_registry_digest(tag, local_id, child_environment) for tag in tags}
-        if len(digests) != 1:
-            raise ValueError("published tags do not identify the same manifest")
-        return digests.pop()
+        subprocess.run(["docker", "push", tag], env=child_environment, check=True)
+        return verified_registry_digest(tag, local_id, child_environment)
 
 
 def main() -> int:
@@ -133,9 +112,7 @@ def main() -> int:
     args = parser.parse_args()
     try:
         if args.check:
-            publication_context(os.environ)
-            for tag in publication_tags(os.environ):
-                print(tag)
+            print(candidate_tag(os.environ))
         else:
             record_path = Path(__file__).resolve().parents[1] / "artifacts/build-record.json"
             with record_path.open("rb") as source:
@@ -152,7 +129,7 @@ def main() -> int:
             if output := os.environ.get("GITHUB_OUTPUT"):
                 with open(output, "a", encoding="utf-8") as destination:
                     destination.write(f"image_digest={digest}\n")
-            print(f"Published image: {IMAGE}@{digest}")
+            print(f"Pushed image: {IMAGE}@{digest}")
     except ValueError as error:
         print(str(error), file=sys.stderr)
         return 1
