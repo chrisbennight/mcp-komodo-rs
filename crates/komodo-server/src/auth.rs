@@ -124,6 +124,14 @@ pub struct IdentityVerifierSettings {
     pub cache_ttl: Duration,
 }
 
+/// Settings for accepting an Authentik access token as the bearer.
+#[derive(Debug, Clone)]
+pub struct AuthentikSettings {
+    pub identity: IdentityVerifierSettings,
+    /// Value the token's `aud` must contain.
+    pub audience: String,
+}
+
 #[derive(Clone)]
 pub struct IdentityVerifier {
     settings: Arc<IdentityVerifierSettings>,
@@ -153,6 +161,12 @@ struct IdentityClaims {
     act: ActorClaim,
 }
 
+#[derive(Debug, Deserialize)]
+struct AuthentikClaims {
+    sub: String,
+    act: ActorClaim,
+}
+
 /// Verified caller identity propagated by the gateway.
 #[derive(Debug, Clone)]
 pub struct IdentityPrincipal {
@@ -177,6 +191,17 @@ pub enum IdentityError {
     KeyUnavailable,
     #[error("identity key server is unavailable")]
     Unavailable,
+}
+
+impl IdentityError {
+    fn from_claims(error: &jsonwebtoken::errors::Error) -> Self {
+        match error.kind() {
+            ErrorKind::ExpiredSignature => Self::Expired,
+            ErrorKind::InvalidIssuer => Self::WrongIssuer,
+            ErrorKind::InvalidAudience => Self::WrongAudience,
+            _ => Self::Invalid,
+        }
+    }
 }
 
 impl IdentityVerifier {
@@ -245,12 +270,7 @@ impl IdentityVerifier {
         validation.set_required_spec_claims(&["exp", "iss", "aud", "sub", "iat"]);
         validation.leeway = CLOCK_SKEW_SECONDS.unsigned_abs();
         let claims = decode::<IdentityClaims>(token, &decoding, &validation)
-            .map_err(|error| match error.kind() {
-                ErrorKind::ExpiredSignature => IdentityError::Expired,
-                ErrorKind::InvalidIssuer => IdentityError::WrongIssuer,
-                ErrorKind::InvalidAudience => IdentityError::WrongAudience,
-                _ => IdentityError::Invalid,
-            })?
+            .map_err(|error| IdentityError::from_claims(&error))?
             .claims;
         if claims.act.sub != self.settings.actor {
             return Err(IdentityError::WrongActor);
@@ -343,6 +363,57 @@ impl IdentityVerifier {
     }
 }
 
+/// Verifies Authentik access tokens that a gateway obtained by token exchange.
+#[derive(Clone)]
+pub struct AuthentikVerifier {
+    /// Supplies the validated settings and the cached, rate-limited key set.
+    identity: IdentityVerifier,
+    audience: String,
+}
+
+impl AuthentikVerifier {
+    /// Construct a verifier for one Authentik provider.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`IdentityVerifier::new`].
+    pub fn new(settings: AuthentikSettings) -> Result<Self, AuthConfigError> {
+        Ok(Self {
+            identity: IdentityVerifier::new(settings.identity)?,
+            audience: settings.audience,
+        })
+    }
+
+    async fn verify(&self, token: &str) -> Result<IdentityPrincipal, IdentityError> {
+        let header = decode_header(token).map_err(|_| IdentityError::Invalid)?;
+        if header.alg != Algorithm::RS256 {
+            return Err(IdentityError::Invalid);
+        }
+        let key_id = header.kid.ok_or(IdentityError::Invalid)?;
+        let key = self.identity.key(&key_id).await?;
+        let decoding = DecodingKey::from_jwk(&key).map_err(|_| IdentityError::Invalid)?;
+        let mut validation = Validation::new(Algorithm::RS256);
+        validation.set_issuer(&[self.identity.settings.issuer.as_str()]);
+        validation.set_audience(&[self.audience.as_str()]);
+        validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+        validation.validate_nbf = true;
+        validation.leeway = CLOCK_SKEW_SECONDS.unsigned_abs();
+        let claims = decode::<AuthentikClaims>(token, &decoding, &validation)
+            .map_err(|error| IdentityError::from_claims(&error))?
+            .claims;
+        if claims.act.sub != self.identity.settings.actor {
+            return Err(IdentityError::WrongActor);
+        }
+        if claims.sub.is_empty() {
+            return Err(IdentityError::Invalid);
+        }
+        Ok(IdentityPrincipal {
+            subject: claims.sub,
+            groups: Vec::new(),
+        })
+    }
+}
+
 fn validate_jwks_url(url: &Url) -> Result<(), AuthConfigError> {
     if url.username().is_empty()
         && url.password().is_none()
@@ -375,6 +446,7 @@ fn unix_timestamp() -> Result<i64, std::time::SystemTimeError> {
 pub struct IngressAuth {
     bearers: Arc<GatewayBearers>,
     verifier: IdentityVerifier,
+    authentik: Option<AuthentikVerifier>,
     allowed_hosts: Arc<[String]>,
     allowed_origins: Arc<[String]>,
 }
@@ -384,12 +456,14 @@ impl IngressAuth {
     pub fn new(
         bearers: Arc<GatewayBearers>,
         verifier: IdentityVerifier,
+        authentik: Option<AuthentikVerifier>,
         allowed_hosts: Vec<String>,
         allowed_origins: Vec<String>,
     ) -> Self {
         Self {
             bearers,
             verifier,
+            authentik,
             allowed_hosts: allowed_hosts.into(),
             allowed_origins: allowed_origins.into(),
         }
@@ -463,7 +537,14 @@ async fn authenticate(
         .and_then(|value| value.strip_prefix("Bearer "))
         .ok_or(IngressFailure::InvalidBearer)?;
     if !auth.bearers.accepts(bearer.as_bytes()) {
-        return Err(IngressFailure::InvalidBearer);
+        // An Authentik token names the caller itself, so it cannot be combined
+        // with the gateway's separate identity token.
+        return match &auth.authentik {
+            Some(authentik) if !headers.contains_key(IDENTITY_HEADER) => {
+                Ok(authentik.verify(bearer).await?)
+            }
+            _ => Err(IngressFailure::InvalidBearer),
+        };
     }
     let identity = headers
         .get(IDENTITY_HEADER)
@@ -479,7 +560,7 @@ mod tests {
     use axum::http::{HeaderMap, HeaderValue, header};
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
-    use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+    use jsonwebtoken::{Algorithm, EncodingKey, Header, encode, jwk::Jwk};
     use serde::Serialize;
     use url::Url;
     use wiremock::{
@@ -488,9 +569,9 @@ mod tests {
     };
 
     use super::{
-        AuthConfigError, GatewayBearers, IdentityError, IdentityVerifier, IdentityVerifierSettings,
-        IngressAuth, IngressFailure, MAXIMUM_IDENTITY_ACTOR_BYTES, MAXIMUM_JWKS_BYTES,
-        authenticate, unix_timestamp,
+        AuthConfigError, AuthentikSettings, AuthentikVerifier, GatewayBearers, IdentityError,
+        IdentityVerifier, IdentityVerifierSettings, IngressAuth, IngressFailure,
+        MAXIMUM_IDENTITY_ACTOR_BYTES, MAXIMUM_JWKS_BYTES, authenticate, unix_timestamp,
     };
 
     const CURRENT_BEARER: &str = "0123456789abcdef0123456789abcdef";
@@ -933,6 +1014,7 @@ mod tests {
                     .expect("bearers"),
             ),
             verifier,
+            None,
             vec!["komodo-mcp:8000".into()],
             vec!["https://gateway.test".into()],
         );
@@ -997,5 +1079,103 @@ mod tests {
             let result = authenticate(&auth, &invalid).await;
             assert_eq!(result.expect_err("rejected login"), reason);
         }
+    }
+
+    #[tokio::test]
+    async fn ingress_takes_the_caller_from_an_authentik_token() {
+        let signing_key =
+            EncodingKey::from_rsa_der(include_bytes!("../testdata/authentik-fixture-rsa.der"));
+        let mut published =
+            Jwk::from_encoding_key(&signing_key, Algorithm::RS256).expect("public key");
+        published.common.key_id = Some("authentik".into());
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"keys": [published]})),
+            )
+            .mount(&server)
+            .await;
+        let authentik = AuthentikVerifier::new(AuthentikSettings {
+            identity: IdentityVerifierSettings {
+                jwks_url: Url::parse(&server.uri()).expect("JWKS URL"),
+                issuer: "https://auth.test/application/o/komodo/".into(),
+                actor: "gateway-exchange".into(),
+                request_timeout: Duration::from_secs(1),
+                cache_ttl: Duration::from_mins(1),
+            },
+            audience: "komodo-audience".into(),
+        })
+        .expect("Authentik verifier");
+        let (verifier, gateway_signing, _gateway_keys) = verifier().await;
+        let auth = IngressAuth::new(
+            Arc::new(GatewayBearers::new(CURRENT_BEARER.into(), None).expect("bearers")),
+            verifier,
+            Some(authentik),
+            vec!["komodo-mcp:8000".into()],
+            Vec::new(),
+        );
+        let request = |bearer: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, HeaderValue::from_static("komodo-mcp:8000"));
+            headers.insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {bearer}")).expect("authorization"),
+            );
+            headers
+        };
+        let now = unix_timestamp().expect("timestamp");
+        let token_with = |claim: &str, value: serde_json::Value| {
+            let mut claims = serde_json::json!({
+                "iss": "https://auth.test/application/o/komodo/",
+                "aud": ["komodo-audience", "another-audience"],
+                "sub": "person",
+                "exp": now + 240,
+                "act": {"sub": "gateway-exchange", "act": {"sub": "earlier-actor"}}
+            });
+            claims[claim] = value;
+            let mut header = Header::new(Algorithm::RS256);
+            header.kid = Some("authentik".into());
+            encode(&header, &claims, &signing_key).expect("Authentik token")
+        };
+
+        let valid = request(&token_with("sub", "person".into()));
+        let principal = authenticate(&auth, &valid).await.expect("Authentik caller");
+        assert_eq!(principal.subject, "person");
+
+        for (claim, value, reason) in [
+            (
+                "iss",
+                "https://other.test/".into(),
+                IdentityError::WrongIssuer,
+            ),
+            ("aud", "other".into(), IdentityError::WrongAudience),
+            ("exp", (now - 120).into(), IdentityError::Expired),
+            ("nbf", (now + 120).into(), IdentityError::Invalid),
+            ("sub", "".into(), IdentityError::Invalid),
+            ("act", serde_json::Value::Null, IdentityError::Invalid),
+            (
+                "act",
+                serde_json::json!({"sub": "other", "act": {"sub": "gateway-exchange"}}),
+                IdentityError::WrongActor,
+            ),
+        ] {
+            let refused = authenticate(&auth, &request(&token_with(claim, value))).await;
+            assert_eq!(
+                refused.expect_err("refused token"),
+                IngressFailure::Identity(reason)
+            );
+        }
+
+        let identity =
+            HeaderValue::from_str(&token(&gateway_signing, &valid_claims())).expect("identity");
+        let mut both = valid;
+        both.insert("x-mcp-identity", identity.clone());
+        assert!(authenticate(&auth, &both).await.is_err());
+
+        let mut gateway = request(CURRENT_BEARER);
+        assert!(authenticate(&auth, &gateway).await.is_err());
+        gateway.insert("x-mcp-identity", identity);
+        let principal = authenticate(&auth, &gateway).await.expect("gateway caller");
+        assert_eq!(principal.subject, "user:codex");
     }
 }

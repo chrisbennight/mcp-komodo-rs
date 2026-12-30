@@ -37,6 +37,9 @@ match the server's allowlist. The gateway owns user authentication, tool-level
 authorization, approval, and safe audit storage. Membership in a network is not
 authorization.
 
+A gateway that exchanges the caller's token at Authentik sends that token as the
+bearer instead, without `X-MCP-Identity`. See [Authentik tokens](configuration.md#authentik-tokens).
+
 Export the standard MCP catalog for a gateway that consumes tool schemas and
 annotations:
 

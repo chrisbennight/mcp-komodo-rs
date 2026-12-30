@@ -45,7 +45,7 @@ Other profiles load an optional admin credential pair: without it, every read
 remains available and all mutations are excluded. Supplying only one member of
 the pair is a configuration error. Stdio supports the same profile selection.
 HTTP always requires both the rotating gateway bearer and a verified identity
-JWT. A visible tool or an MCP annotation does not itself grant permission.
+JWT, or an optional [Authentik token](#authentik-tokens). A visible tool or an MCP annotation does not itself grant permission.
 For a configuration task, select the intended [write consequence](tool-surface.md#choose-the-intended-configuration-effect)
 before changing values or deciding to deploy.
 
@@ -86,6 +86,21 @@ on the next permitted refresh. Identity-token timing and claim requirements are 
 valid until removed from configuration and the process restarted. Generate
 bearers with a trusted secret manager or platform cryptographic random generator.
 The example placeholders are not credentials to deploy.
+
+## Authentik tokens
+
+Set all four variables to also accept an Authentik access token as the bearer,
+sent without `X-MCP-Identity`. Setting only some of them stops startup.
+
+| Variable | Contract |
+| --- | --- |
+| `KOMODO_MCP_AUTHENTIK_ISSUER` | Exact `iss`, including any trailing slash |
+| `KOMODO_MCP_AUTHENTIK_JWKS_URL` | The provider's key set; same URL rules and caching as the identity JWKS |
+| `KOMODO_MCP_AUTHENTIK_AUDIENCE` | Value `aud` must contain |
+| `KOMODO_MCP_AUTHENTIK_ACTOR` | Exact outermost `act.sub`; same rules as the identity actor |
+
+Tokens must be RS256. The verified `sub` is the caller. The `identity …` reasons
+under [rejected gateway logins](#rejected-gateway-logins) then refer to these settings.
 
 ## Listener and request limits
 

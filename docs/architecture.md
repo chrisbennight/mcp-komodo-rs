@@ -27,6 +27,9 @@ seconds. Their expiration may be no more than 330 seconds in the future. These
 bounds prevent an otherwise valid signed token from becoming a long-lived
 credential.
 
+When configured, an [Authentik token](configuration.md#authentik-tokens) replaces
+the bearer and identity JWT. Its own expiry sets its lifetime, not these bounds.
+
 `komodo-mcp` parses the exact Rust-derived input schema and validates runtime
 bounds before choosing a read-only or administrative API client. `komodo-api`
 then sends one typed Komodo envelope over a proxy-free, redirect-free client.

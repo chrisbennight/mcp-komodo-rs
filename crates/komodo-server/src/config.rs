@@ -6,7 +6,7 @@ use zeroize::Zeroizing;
 
 use komodo_api::Credentials;
 
-use crate::auth::{AuthConfigError, GatewayBearers, IdentityVerifierSettings};
+use crate::auth::{AuthConfigError, AuthentikSettings, GatewayBearers, IdentityVerifierSettings};
 
 const MAXIMUM_SECRET_BYTES: usize = 16 * 1024;
 type EnvironmentLookup<'a> = dyn Fn(&'static str) -> Result<String, env::VarError> + 'a;
@@ -65,6 +65,7 @@ pub struct Settings {
     pub max_body_bytes: usize,
     pub bearers: Arc<GatewayBearers>,
     pub identity: IdentityVerifierSettings,
+    pub authentik: Option<AuthentikSettings>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,6 +176,7 @@ impl Settings {
                 request_timeout: Duration::from_secs(3),
                 cache_ttl: Duration::from_mins(5),
             },
+            authentik: authentik_settings(environment)?,
         })
     }
 
@@ -195,6 +197,32 @@ impl Settings {
             port: parse_number(environment, "KOMODO_MCP_PORT", 8000_u16, 1, u16::MAX)?,
         })
     }
+}
+
+/// Read the four Authentik settings, which must be all present or all absent.
+fn authentik_settings(
+    environment: &EnvironmentLookup<'_>,
+) -> Result<Option<AuthentikSettings>, SettingsError> {
+    const ISSUER: &str = "KOMODO_MCP_AUTHENTIK_ISSUER";
+    const JWKS_URL: &str = "KOMODO_MCP_AUTHENTIK_JWKS_URL";
+    const AUDIENCE: &str = "KOMODO_MCP_AUTHENTIK_AUDIENCE";
+    const ACTOR: &str = "KOMODO_MCP_AUTHENTIK_ACTOR";
+    if [ISSUER, JWKS_URL, AUDIENCE, ACTOR]
+        .iter()
+        .all(|variable| optional(environment, variable).is_none())
+    {
+        return Ok(None);
+    }
+    Ok(Some(AuthentikSettings {
+        identity: IdentityVerifierSettings {
+            jwks_url: parse_url(JWKS_URL, &required(environment, JWKS_URL)?)?,
+            issuer: required(environment, ISSUER)?,
+            actor: required_unmodified(environment, ACTOR)?,
+            request_timeout: Duration::from_secs(3),
+            cache_ttl: Duration::from_mins(5),
+        },
+        audience: required(environment, AUDIENCE)?,
+    }))
 }
 
 fn required_secret(
@@ -336,8 +364,8 @@ fn parse_csv(value: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAXIMUM_SECRET_BYTES, Settings, SettingsError, administrative_credentials, parse_csv,
-        parse_number_value, validate_secret,
+        MAXIMUM_SECRET_BYTES, Settings, SettingsError, administrative_credentials,
+        authentik_settings, parse_csv, parse_number_value, validate_secret,
     };
 
     use crate::auth::{AuthConfigError, IdentityVerifier};
@@ -387,6 +415,35 @@ mod tests {
         let settings =
             Settings::from_environment_with_admin(&optional_admin_environment, true).unwrap();
         assert!(settings.admin_credentials.is_none());
+    }
+
+    #[test]
+    fn authentik_settings_are_all_or_none() {
+        const NAMES: [&str; 4] = [
+            "KOMODO_MCP_AUTHENTIK_ISSUER",
+            "KOMODO_MCP_AUTHENTIK_JWKS_URL",
+            "KOMODO_MCP_AUTHENTIK_AUDIENCE",
+            "KOMODO_MCP_AUTHENTIK_ACTOR",
+        ];
+        let absent = |_| Err(std::env::VarError::NotPresent);
+        assert!(authentik_settings(&absent).unwrap().is_none());
+        let complete = |variable| {
+            assert!(NAMES.contains(&variable));
+            Ok("https://auth.test/value".to_owned())
+        };
+        assert!(authentik_settings(&complete).unwrap().is_some());
+        for missing in NAMES {
+            let partial = |variable| {
+                if variable == missing {
+                    Err(std::env::VarError::NotPresent)
+                } else {
+                    complete(variable)
+                }
+            };
+            assert!(
+                matches!(authentik_settings(&partial), Err(SettingsError::Missing(name)) if name == missing)
+            );
+        }
     }
 
     #[test]
