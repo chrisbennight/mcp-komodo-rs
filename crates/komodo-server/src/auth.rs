@@ -396,6 +396,7 @@ impl AuthentikVerifier {
         validation.set_issuer(&[self.identity.settings.issuer.as_str()]);
         validation.set_audience(&[self.audience.as_str()]);
         validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+        validation.validate_nbf = true;
         validation.leeway = CLOCK_SKEW_SECONDS.unsigned_abs();
         let claims = decode::<AuthentikClaims>(token, &decoding, &validation)
             .map_err(|error| IdentityError::from_claims(&error))?
@@ -1149,6 +1150,7 @@ mod tests {
             ),
             ("aud", "other".into(), IdentityError::WrongAudience),
             ("exp", (now - 120).into(), IdentityError::Expired),
+            ("nbf", (now + 120).into(), IdentityError::Invalid),
             ("sub", "".into(), IdentityError::Invalid),
             ("act", serde_json::Value::Null, IdentityError::Invalid),
             (
