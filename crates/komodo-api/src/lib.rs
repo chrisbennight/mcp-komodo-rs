@@ -840,7 +840,10 @@ impl Client {
     async fn core_2_3_or_later(&self) -> Result<bool, ApiError> {
         let started = Instant::now();
         let mut cached = self.core_version.lock().await;
-        if let Some(version) = cached.as_ref().filter(|v| v.expires_at > started) {
+        if let Some(version) = cached.as_ref().filter(|v| match v.at_least_2_3 {
+            Ok(_) => v.expires_at > Instant::now(),
+            Err(_) => v.expires_at > started,
+        }) {
             return version.at_least_2_3.clone();
         }
         let result = self.version().await.and_then(|version| {

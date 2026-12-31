@@ -230,13 +230,6 @@ mod tests {
         assert!(first.is_ok() && second.is_ok());
         assert_eq!(upstream.received_requests().await.unwrap().len(), 3);
         upstream.reset().await;
-        client
-            .core_version
-            .lock()
-            .await
-            .as_mut()
-            .unwrap()
-            .expires_at = Instant::now();
         Mock::given(body_json(json!({"type":"GetVersion","params":{}})))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"version":"2.3.3"})))
             .expect(1)
@@ -249,7 +242,12 @@ mod tests {
         .expect(1)
         .mount(&upstream)
         .await;
-        assert!(client.networks("server-1").await.is_ok());
+        // Expire the old dialect while a reader is already waiting for the lock.
+        let mut cache = client.core_version.lock().await;
+        let (result, ()) = tokio::join!(biased; client.networks("server-1"), async move {
+            cache.as_mut().unwrap().expires_at = Instant::now();
+        });
+        assert!(result.is_ok());
     }
 
     #[tokio::test]
