@@ -125,7 +125,15 @@ exact name or ID. An optional `query` matches names or container IDs ignoring AS
 case. Containers include stopped instances by default. Set `include_stopped` to
 false for running containers only. Set `compose_project` for an exact match on
 the Docker label `com.docker.compose.project`. Core 2.3.3 omits list labels, so
-project searches use direct inspection for up to eight candidates per page.
+project searches inspect missing labels two at a time for up to eight candidates
+per page. Searches share 32 inspection slots, or fewer when the HTTP concurrency
+limit is lower. Project pages stop after the matching rows and unresolved
+diagnostics reach 512 KiB of JSON. The row that crosses the threshold stays
+on the page. Metadata and the MCP text copy add to the response size.
+A search can inspect one candidate ahead of the continuation.
+Set `projection` to `summary` to keep the container name, ID, image, state and
+status with full diagnostics. Other optional fields are null and additional
+list fields are omitted. The default `detail` retains all list facts.
 The window and `itemsPage.totalObserved` refer to candidates after query and
 state filtering. `itemsPage.returned` counts project matches. Continue even
 when a page has no matches. Check `unresolved` for identities whose inspection

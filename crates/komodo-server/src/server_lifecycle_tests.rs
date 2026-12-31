@@ -38,6 +38,7 @@ impl Fixture {
 
     async fn with_administrative_credentials(timeout: Duration, include_admin: bool) -> Self {
         let mut config = settings();
+        config.max_concurrent_requests = 1;
         if !include_admin {
             config.admin_credentials = None;
         }
@@ -63,7 +64,6 @@ impl Fixture {
         config.identity.jwks_url = Url::parse(&format!("{}/jwks", upstream.uri())).unwrap();
         config.identity.actor = "gateway.test".into();
         config.request_timeout = timeout;
-        config.max_concurrent_requests = 1;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -805,6 +805,46 @@ async fn mock_docker_reads(fixture: &Fixture) {
             .mount(&fixture.upstream)
             .await;
     }
+}
+
+#[tokio::test]
+async fn docker_project_searches_share_the_http_inspection_limit() {
+    let mut config = settings();
+    config.max_concurrent_requests = 2;
+    config.admin_credentials = None;
+    let fixture = Fixture::configured(Duration::from_secs(3), config).await;
+    mock_docker_reads(&fixture).await;
+    Mock::given(body_partial_json(json!({"type":"InspectContainer"})))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
+        .with_priority(1)
+        .expect(2)
+        .mount(&fixture.upstream)
+        .await;
+
+    let search = || {
+        fixture.router.clone().oneshot(fixture.request(
+            "servers_containers_search",
+            &json!({"server":"source","compose_project":"demo","window":{"limit":2}}),
+        ))
+    };
+    // Keep the first pair pending while both requests have candidates to inspect.
+    let cancel = async {
+        fixture.wait_for("InspectContainer").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            fixture
+                .requests()
+                .await
+                .iter()
+                .filter(|r| r["type"] == "ListContainers")
+                .count(),
+            2
+        );
+        fixture.cancellation.cancel();
+    };
+    let (first, second, ()) = tokio::join!(search(), search(), cancel);
+    first.unwrap();
+    second.unwrap();
 }
 
 #[tokio::test]

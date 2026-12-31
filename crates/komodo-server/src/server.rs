@@ -65,6 +65,7 @@ pub fn build_router(
             .await;
     });
     let handler_files = files.clone();
+    let handler = handler.with_inspection_limit(settings.max_concurrent_requests);
     let service = StreamableHttpService::new(
         move || {
             Ok(ScopedMcp {

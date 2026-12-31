@@ -1,10 +1,11 @@
 //! Server-scoped Docker reads independent of stack placement.
 use super::{
     CollectionPage, CollectionWindow, KomodoMcp, MAX_QUERY_BYTES, MAX_SELECTOR_BYTES, McpError,
-    collection_page, files::FileValue, parse, select, structured, validate_query,
+    Projection, collection_page, files::FileValue, parse, select, structured, validate_query,
     validate_selector,
 };
 use komodo_api::{
+    ApiError,
     docker::{Container, ContainerListItem, Volume, VolumeListItem},
     inventory::InventoryRequest,
 };
@@ -14,9 +15,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
+pub(super) const MAX_INSPECTIONS: usize = 32;
+const PROJECT_PAGE_BYTES: usize = 512 * 1024;
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ContainerSearch {
+    /// Summary keeps identity, image, state and status. Detail (default) keeps all list facts.
+    #[serde(default)]
+    projection: Projection,
     /// Exact server name or ID.
     /// Must be 1 to 128 UTF-8 bytes without controls.
     #[schemars(
@@ -132,6 +139,34 @@ struct Unresolved {
     #[serde(skip_serializing_if = "Option::is_none")]
     upstream: Option<super::errors::UpstreamDiagnostic>,
 }
+enum InspectionError {
+    Identity(&'static str, Option<String>),
+    Upstream(ApiError),
+}
+
+impl InspectionError {
+    // Publish diagnostic files only when we include the row on this page.
+    fn into_row(self, handler: &KomodoMcp, item: ContainerListItem) -> Unresolved {
+        let (reason, inspected_id, upstream) = match self {
+            Self::Identity(reason, id) => (reason.to_owned(), id, None),
+            Self::Upstream(failure) => {
+                let error = handler.api_error(failure);
+                let upstream = error
+                    .data
+                    .and_then(|mut data| serde_json::from_value(data["upstream"].take()).ok());
+                (error.message.into_owned(), None, upstream)
+            }
+        };
+        Unresolved {
+            name: item.name,
+            id: item.id,
+            inspected_id,
+            reason,
+            upstream,
+        }
+    }
+}
+
 pub(super) type Volumes = Inventory<VolumeListItem>;
 
 #[derive(Serialize, JsonSchema)]
@@ -170,7 +205,32 @@ fn inventory<T>(
     }
 }
 
+fn project_container(item: &mut ContainerListItem, projection: Projection) {
+    if projection == Projection::Summary {
+        item.image_id = None;
+        item.created = None;
+        item.networks = None;
+        item.volumes = None;
+        item.labels = None;
+        item.facts.clear();
+    }
+}
+
+fn row_size(row: &impl Serialize) -> Result<usize, McpError> {
+    serde_json::to_vec(row)
+        .map(|bytes| bytes.len())
+        .map_err(|_| McpError::internal_error("failed to serialize container row", None))
+}
+
 impl KomodoMcp {
+    /// Share label inspection capacity across requests, including when ingress
+    /// allows fewer concurrent requests than the default.
+    #[must_use]
+    pub fn with_inspection_limit(mut self, limit: usize) -> Self {
+        self.inspections = tokio::sync::Semaphore::new(limit.clamp(1, MAX_INSPECTIONS)).into();
+        self
+    }
+
     async fn docker_server(&self, selector: &str) -> Result<Server, McpError> {
         validate_selector(selector)?;
         let selected = select(
@@ -224,30 +284,53 @@ impl KomodoMcp {
         let mut page = inventory(server, items, window, observed);
         let mut unresolved = Vec::new();
         if let Some(project) = input.compose_project {
-            for mut item in std::mem::take(&mut page.items) {
-                if item.labels.is_none()
-                    && let Err((reason, inspected_id, upstream)) =
-                        self.inspect_labels(&page.server.id, &mut item).await
-                {
-                    unresolved.push(Unresolved {
-                        name: item.name,
-                        id: item.id,
-                        reason,
-                        inspected_id,
-                        upstream,
-                    });
-                    continue;
-                }
-                if item
-                    .labels
-                    .as_ref()
-                    .and_then(|labels| labels.get("com.docker.compose.project"))
-                    == Some(&project)
-                {
-                    page.items.push(item);
+            let server = &page.server.id;
+            let mut candidates = std::mem::take(&mut page.items).into_iter();
+            let inspect = |candidate: Option<ContainerListItem>| async move {
+                let mut item = candidate?;
+                let result = self.inspect_labels(server, &mut item).await;
+                Some((item, result))
+            };
+            let mut bytes = 0;
+            let mut offset = window.offset as usize;
+            'pairs: while let Some(first) = candidates.next() {
+                // Join in pairs without detached tasks. Dropping the request
+                // cancels both reads and releases their permits.
+                let (a, b) = tokio::join!(inspect(Some(first)), inspect(candidates.next()));
+                for (mut item, result) in [a, b].into_iter().flatten() {
+                    offset += 1;
+                    if let Err(error) = result {
+                        let row = error.into_row(self, item);
+                        bytes += row_size(&row)?;
+                        unresolved.push(row);
+                    } else if item
+                        .labels
+                        .as_ref()
+                        .and_then(|labels| labels.get("com.docker.compose.project"))
+                        == Some(&project)
+                    {
+                        project_container(&mut item, input.projection);
+                        bytes += row_size(&item)?;
+                        page.items.push(item);
+                    }
+                    // Include the crossing row so even one large record makes progress.
+                    if bytes >= PROJECT_PAGE_BYTES
+                        && page
+                            .items_page
+                            .total_observed
+                            .is_some_and(|total| offset < total)
+                    {
+                        page.items_page.next_offset = Some(offset);
+                        page.items_page.truncated = true;
+                        break 'pairs;
+                    }
                 }
             }
             page.items_page.returned = page.items.len();
+        } else {
+            for item in &mut page.items {
+                project_container(item, input.projection);
+            }
         }
         structured(Containers { page, unresolved })
     }
@@ -256,27 +339,24 @@ impl KomodoMcp {
         &self,
         server: &str,
         item: &mut ContainerListItem,
-    ) -> Result<
-        (),
-        (
-            String,
-            Option<String>,
-            Option<super::errors::UpstreamDiagnostic>,
-        ),
-    > {
+    ) -> Result<(), InspectionError> {
+        if item.labels.is_some() {
+            return Ok(());
+        }
         let id = item.id.as_deref().filter(|id| !id.is_empty());
         let selector = id.unwrap_or(&item.name);
         validate_selector(selector)
-            .map_err(|_| ("Invalid inspection selector".to_owned(), None, None))?;
-        let container = self.read.container(server, selector).await.map_err(|err| {
-            // Reuse the tool error projection so the status, request and
-            // reason survive, including any diagnostic file.
-            let error = self.api_error(err);
-            let upstream = error
-                .data
-                .and_then(|mut data| serde_json::from_value(data["upstream"].take()).ok());
-            (error.message.into_owned(), None, upstream)
-        })?;
+            .map_err(|_| InspectionError::Identity("Invalid inspection selector", None))?;
+        let _permit = self
+            .inspections
+            .acquire()
+            .await
+            .expect("inspection semaphore stays open");
+        let container = self
+            .read
+            .container(server, selector)
+            .await
+            .map_err(InspectionError::Upstream)?;
         let Some(id) = id else {
             // Reusing a container name does not preserve the cache entry's identity.
             let inspected_id = container
@@ -284,22 +364,23 @@ impl KomodoMcp {
                 .as_deref()
                 .filter(|name| name.strip_prefix('/').unwrap_or(name) == item.name)
                 .and(container.id);
-            return Err((
-                "No cached ID to verify the inspected container".into(),
+            return Err(InspectionError::Identity(
+                "No cached ID to verify the inspected container",
                 inspected_id,
-                None,
             ));
         };
         if container.id.as_deref() != Some(id) {
-            return Err((
-                "Inspection returned a different identity".into(),
-                None,
+            return Err(InspectionError::Identity(
+                "Inspection returned a different identity",
                 None,
             ));
         }
         item.labels = container.config.and_then(|c| c.labels);
         if item.labels.is_none() {
-            return Err(("Core did not report labels".into(), None, None));
+            return Err(InspectionError::Identity(
+                "Core did not report labels",
+                None,
+            ));
         }
         Ok(())
     }
