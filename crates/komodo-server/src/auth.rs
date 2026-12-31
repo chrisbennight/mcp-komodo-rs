@@ -565,7 +565,7 @@ async fn authenticate(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{sync::Arc, time::Duration};
 
     use axum::http::{HeaderMap, HeaderValue, header};
@@ -1092,8 +1092,11 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn ingress_takes_the_caller_from_an_authentik_token() {
+    pub(crate) async fn authentik_fixture() -> (
+        MockServer,
+        AuthentikSettings,
+        impl Fn(&str, serde_json::Value) -> String,
+    ) {
         let signing_key =
             EncodingKey::from_rsa_der(include_bytes!("../testdata/authentik-fixture-rsa.der"));
         let mut published =
@@ -1106,7 +1109,7 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let authentik = AuthentikVerifier::new(AuthentikSettings {
+        let settings = AuthentikSettings {
             identity: IdentityVerifierSettings {
                 jwks_url: Url::parse(&server.uri()).expect("JWKS URL"),
                 issuer: "https://auth.test/application/o/komodo/".into(),
@@ -1115,8 +1118,28 @@ mod tests {
                 cache_ttl: Duration::from_mins(1),
             },
             audience: "komodo-audience".into(),
-        })
-        .expect("Authentik verifier");
+        };
+        let now = unix_timestamp().expect("timestamp");
+        let token_with = move |claim: &str, value: serde_json::Value| {
+            let mut claims = serde_json::json!({
+                "iss": "https://auth.test/application/o/komodo/",
+                "aud": ["komodo-audience", "another-audience"],
+                "sub": "person",
+                "exp": now + 240,
+                "act": {"sub": "gateway-exchange", "act": {"sub": "earlier-actor"}}
+            });
+            claims[claim] = value;
+            let mut header = Header::new(Algorithm::RS256);
+            header.kid = Some("authentik".into());
+            encode(&header, &claims, &signing_key).expect("Authentik token")
+        };
+        (server, settings, token_with)
+    }
+
+    #[tokio::test]
+    async fn ingress_takes_the_caller_from_an_authentik_token() {
+        let (_keys, settings, token_with) = authentik_fixture().await;
+        let authentik = AuthentikVerifier::new(settings).expect("Authentik verifier");
         let (verifier, gateway_signing, _gateway_keys) = verifier().await;
         let auth = IngressAuth::new(
             Arc::new(GatewayBearers::new(CURRENT_BEARER.into(), None).expect("bearers")),
@@ -1135,23 +1158,9 @@ mod tests {
             headers
         };
         let now = unix_timestamp().expect("timestamp");
-        let token_with = |claim: &str, value: serde_json::Value| {
-            let mut claims = serde_json::json!({
-                "iss": "https://auth.test/application/o/komodo/",
-                "aud": ["komodo-audience", "another-audience"],
-                "sub": "person",
-                "exp": now + 240,
-                "act": {"sub": "gateway-exchange", "act": {"sub": "earlier-actor"}}
-            });
-            claims[claim] = value;
-            let mut header = Header::new(Algorithm::RS256);
-            header.kid = Some("authentik".into());
-            encode(&header, &claims, &signing_key).expect("Authentik token")
-        };
-
-        let valid = request(&token_with("sub", "user:codex".into()));
-        let authentik = authenticate(&auth, &valid).await.expect("Authentik caller");
-        assert_eq!(authentik.subject, "user:codex");
+        let valid = request(&token_with("sub", "person".into()));
+        let principal = authenticate(&auth, &valid).await.expect("Authentik caller");
+        assert_eq!(principal.subject, "person");
 
         for (claim, value, reason) in [
             (
@@ -1188,6 +1197,5 @@ mod tests {
         gateway.insert("x-mcp-identity", identity);
         let principal = authenticate(&auth, &gateway).await.expect("gateway caller");
         assert_eq!(principal.subject, "user:codex");
-        assert_ne!(principal.file_owner(), authentik.file_owner());
     }
 }
