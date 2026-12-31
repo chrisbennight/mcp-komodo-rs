@@ -118,14 +118,6 @@ pub enum ApiError {
 }
 
 impl ApiError {
-    fn retryable_read(&self) -> bool {
-        // A recognized refusal or missing resource would be refused again.
-        matches!(self, Self::Unavailable(_) | Self::NotSent(_))
-            || matches!(self, Self::Upstream(failure)
-                if matches!(failure.status, 500..=599)
-                    && failure.kind() == errors::FailureKind::Other)
-    }
-
     /// Whether a submitted mutation needs reconciliation before another write.
     #[must_use]
     pub fn mutation_outcome_unknown(&self) -> bool {
@@ -860,18 +852,21 @@ impl Client {
         // Keep the upstream body and any credential file with the original caller.
         let (at_least_2_3, ttl) = match &result {
             Ok(current) => (Ok(*current), CORE_VERSION_CACHE_TTL),
-            Err(error) if !error.retryable_read() => return result,
-            Err(ApiError::Upstream(failure)) => (
-                Err(ApiError::Upstream(Box::new(
-                    errors::UpstreamFailure::without_body(
-                        failure.status,
-                        failure.request,
-                        "shared version lookup failed",
-                    ),
-                ))),
-                Duration::ZERO,
-            ),
-            Err(error) => (Err(error.clone()), Duration::ZERO),
+            Err(ApiError::Upstream(failure))
+                if matches!(failure.status, 408 | 429 | 500..=599)
+                    && failure.kind() == errors::FailureKind::Other =>
+            {
+                let shared = errors::UpstreamFailure::without_body(
+                    failure.status,
+                    failure.request,
+                    "shared version lookup failed",
+                );
+                (Err(ApiError::Upstream(Box::new(shared))), Duration::ZERO)
+            }
+            Err(error @ (ApiError::Unavailable(_) | ApiError::NotSent(_))) => {
+                (Err(error.clone()), Duration::ZERO)
+            }
+            Err(_) => return result,
         };
         *cached = Some(CachedCoreVersion {
             at_least_2_3,
@@ -888,7 +883,14 @@ impl Client {
         retry_read: bool,
     ) -> Result<T, ApiError> {
         match self.post_once(family, variant, &params).await {
-            Err(error) if retry_read && error.retryable_read() => {
+            Err(error)
+                // A recognized refusal or missing resource would be refused again.
+                if retry_read
+                    && (matches!(&error, ApiError::Unavailable(_) | ApiError::NotSent(_))
+                        || matches!(&error, ApiError::Upstream(failure)
+                            if matches!(failure.status, 500..=599)
+                                && failure.kind() == errors::FailureKind::Other)) =>
+            {
                 self.post_once(family, variant, &params).await
             }
             result => result,
@@ -1349,31 +1351,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn waiting_readers_share_one_failed_version_probe_and_the_next_read_recovers() {
+    async fn waiting_readers_share_only_transient_version_failures_and_recover() {
         let server = MockServer::start().await;
         let version = json!({"type":"GetVersion","params":{}});
-        Mock::given(body_json(version.clone()))
-            .respond_with(ResponseTemplate::new(503).set_body_json(json!({"error":"read-secret"})))
-            .expect(2)
-            .mount(&server)
-            .await;
         let client = client(&server);
-        let mut readers = tokio::task::JoinSet::new();
-        for _ in 0..8 {
-            let reader = client.clone();
-            readers.spawn(async move { reader.core_2_3_or_later().await });
+        for (status, attempts, documents) in [(503, 2, 1), (408, 1, 1), (429, 1, 1), (400, 8, 8)] {
+            Mock::given(body_json(version.clone()))
+                .respond_with(
+                    ResponseTemplate::new(status).set_body_json(json!({"error":"read-secret"})),
+                )
+                .expect(attempts)
+                .mount(&server)
+                .await;
+            let mut readers = tokio::task::JoinSet::new();
+            for _ in 0..8 {
+                let reader = client.clone();
+                readers.spawn(async move { reader.core_2_3_or_later().await });
+            }
+            let mut originals = 0;
+            while let Some(result) = readers.join_next().await {
+                let Err(ApiError::Upstream(mut failure)) = result.unwrap() else {
+                    panic!("each reader should report the version outage");
+                };
+                assert_eq!((failure.request, failure.status), ("GetVersion", status));
+                originals += usize::from(failure.take_credential_document().is_some());
+            }
+            assert_eq!(originals, documents);
+            server.verify().await;
+            server.reset().await;
         }
-        let mut originals = 0;
-        while let Some(result) = readers.join_next().await {
-            let Err(ApiError::Upstream(mut failure)) = result.unwrap() else {
-                panic!("each reader should report the version outage");
-            };
-            assert_eq!((failure.request, failure.status), ("GetVersion", 503));
-            originals += usize::from(failure.take_credential_document().is_some());
-        }
-        assert_eq!(originals, 1);
-        server.verify().await;
-        server.reset().await;
         Mock::given(body_json(version))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"version":"2.3.3"})))
             .expect(1)
