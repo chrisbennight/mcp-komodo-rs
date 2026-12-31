@@ -3776,6 +3776,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeApi {
+        inventory_state: Option<&'static str>,
         label: &'static str,
         failure: Option<ApiError>,
         read_failure: Option<ApiError>,
@@ -3846,7 +3847,7 @@ mod tests {
                     resource_type: "Server".into(),
                     name: "mini".into(),
                     info: ServerInfo {
-                        state: "Ok".into(),
+                        state: self.inventory_state.unwrap_or("Ok").into(),
                         version: Some("1.18.4".into()),
                         address: Some("https://10.23.4.5:8120".into()),
                         external_address: Some("https://server.example.test".into()),
@@ -4066,7 +4067,7 @@ mod tests {
                     resource_type: "Deployment".into(),
                     name: "worker".into(),
                     info: DeploymentInfo {
-                        state: "Not_Deployed".into(),
+                        state: self.inventory_state.unwrap_or("Not_Deployed").into(),
                         custom_name: Some("worker-container".into()),
                         image: Some("registry.example.test/worker:2".into()),
                         server_id: Some("server-1".into()),
@@ -4088,7 +4089,7 @@ mod tests {
                     resource_type: "Build".into(),
                     name: "image".into(),
                     info: BuildInfo {
-                        state: "Building".into(),
+                        state: self.inventory_state.unwrap_or("Building").into(),
                         builder_id: Some("builder-1".into()),
                         repo_link: Some("https://git.example.test/operator/build".into()),
                         built_hash: Some("build-commit".into()),
@@ -4110,7 +4111,7 @@ mod tests {
                     resource_type: "Repo".into(),
                     name: "source".into(),
                     info: RepoInfo {
-                        state: "Pulling".into(),
+                        state: self.inventory_state.unwrap_or("Pulling").into(),
                         repo_link: Some("https://git.example.test/operator/services".into()),
                         branch: Some("main".into()),
                         cloned_hash: Some("cloned-commit".into()),
@@ -6309,6 +6310,36 @@ mod tests {
             &Value::Object((*mutation.input_schema).clone()),
             &json!({"selector":"stack-1","projection":"summary"})
         ));
+    }
+
+    #[tokio::test]
+    async fn unhealthy_searches_use_the_reported_health_categories() {
+        for (tool, state, expected) in [
+            ("servers_search", "Unreachable", "unhealthy"),
+            ("deployments_search", "Not_Deployed", "down"),
+            ("builds_search", "Failed", "failed"),
+            ("repos_search", "Failed", "failed"),
+        ] {
+            for (state, health) in [(state, Some(expected)), ("Unknown", None)] {
+                let handler = KomodoMcp::read_only(Arc::new(FakeApi {
+                    inventory_state: Some(state),
+                    ..Default::default()
+                }));
+                let request = CallToolRequestParams::new(tool)
+                    .with_arguments(arguments(&json!({"unhealthy_only":true})));
+                let result = handler
+                    .dispatch(&request)
+                    .await
+                    .unwrap()
+                    .structured_content
+                    .unwrap();
+                let items = result["items"].as_array().unwrap();
+                assert_eq!(items.len(), usize::from(health.is_some()), "{tool}");
+                if let Some(health) = health {
+                    assert_eq!(items[0]["health"], health, "{tool}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
