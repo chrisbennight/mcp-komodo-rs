@@ -104,6 +104,11 @@ available statistics. Stack, deployment, build, and repository facts include
 placement, image, source, branch, and commit provenance. Fields introduced in
 newer Core releases are optional when older versions do not report them.
 
+Server, stack, deployment, build and repository searches accept
+`unhealthy_only: true` to keep resources whose derived health is `unhealthy`,
+`down` or `failed`. Filtering precedes the local offset and limit. Follow
+`nextPage` even when no resources match the current Core page.
+
 Resource search/status and operation search/status accept
 `projection: "summary" | "detail"`. Omitting it retains `detail` and the existing
 fields. Resource summaries omit only the nested `resource` record, preserving
@@ -114,8 +119,6 @@ metadata. Summary operation reads do not parse history or publish native history
 files. Request detail by stable id to retrieve the omitted facts and governed
 original files. Projection is a caller-selected response size, not disclosure
 policy; it does not change gateway authorization or the upstream body bound.
-Content reads, diagnostics, networks, and mutation receipts keep their existing
-contracts.
 
 `servers_containers_search` and `servers_volumes_search` select one `server` by
 exact name or ID. An optional `query` matches names or container IDs ignoring ASCII
@@ -253,7 +256,9 @@ the operation's status and other metadata. See
 [history credential fields](file-transfers.md#configuration-history).
 
 Content reads expose typed configuration and content under the bounded upstream
-response limit. `stacks_config_read` retains its summary, returns the stack's
+response limit. For `stacks_config_read`, choose `projection: "summary"` for
+metadata, content availability flags and a window of file paths without the
+nested `configuration`. The default `"detail"` retains the summary, returns the stack's
 `description`, `basePermission`, and `updatedAt`, and adds `configuration`
 with Core's ordinary configuration fields, including placement, repository and
 account references, update settings, file dependencies, command wrappers, inline

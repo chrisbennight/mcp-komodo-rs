@@ -96,6 +96,9 @@ Input uses newline-delimited JSON with at most 64 KiB per frame, including its
 newline. Malformed frames, duplicate pending request IDs, or more than 32
 pending requests close the connection. Partial frames survive normal task
 cancellation. Initialization and output each have a 30-second deadline.
+Each tool call gets a fresh `KOMODO_MCP_REQUEST_TIMEOUT_SECONDS` deadline
+(default 30, range 1–120 seconds) covering resolution, retries and submission.
+If a write may have reached Core, [reconcile it](reconciliation.md) before another write.
 Upstream requests use `KOMODO_MCP_UPSTREAM_TIMEOUT_SECONDS` (default 20, range
 1–120 seconds); an unavailable read may retry once. The read-only profile has no mutations.
 
