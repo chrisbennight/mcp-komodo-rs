@@ -1499,6 +1499,7 @@ pub struct KomodoMcp {
     /// a write may have been submitted from then on.
     write_started: Option<Arc<std::sync::atomic::AtomicBool>>,
     profile: ToolProfile,
+    inspections: Arc<tokio::sync::Semaphore>,
     credential_files: Option<(String, Arc<dyn files::CredentialFiles>)>,
 }
 
@@ -1513,6 +1514,7 @@ impl KomodoMcp {
             rpc_cancellation: None,
             write_started: None,
             profile: ToolProfile::Full,
+            inspections: Arc::new(tokio::sync::Semaphore::new(docker::MAX_INSPECTIONS)),
             credential_files: None,
         }
     }
@@ -1527,6 +1529,7 @@ impl KomodoMcp {
             rpc_cancellation: None,
             write_started: None,
             profile: ToolProfile::Status,
+            inspections: Arc::new(tokio::sync::Semaphore::new(docker::MAX_INSPECTIONS)),
             credential_files: None,
         }
     }
@@ -3728,6 +3731,7 @@ mod tests {
         /// so the caller's lifetime ends after the write was sent.
         cancel_on_submission: Option<tokio_util::sync::CancellationToken>,
         collection_reads: std::sync::atomic::AtomicUsize,
+        inspection_pair: Option<tokio::sync::Barrier>,
     }
 
     #[tokio::test]
@@ -3822,6 +3826,15 @@ mod tests {
             Box::pin(async move {
                 self.before_read()?;
                 assert_eq!(server, "server-1");
+                if let Some(pair) = &self.inspection_pair {
+                    pair.wait().await;
+                    if let Some(error) = &self.failure {
+                        return Err(error.clone());
+                    }
+                    return Ok(serde_json::from_value(json!({
+                        "Id":container, "Config":{"Labels":{"com.docker.compose.project":"demo", "large":"x".repeat(524_288)}}
+                    })).unwrap());
+                }
                 if container == "gone" {
                     return Err(ApiError::NotFound);
                 }
@@ -5166,6 +5179,72 @@ mod tests {
             wire["_meta"][TRUST_ANNOTATIONS_KEY],
             json!({"untrusted": true})
         );
+    }
+
+    #[tokio::test]
+    async fn project_search_overlaps_inspections_and_pages_by_projected_bytes() {
+        let handler = KomodoMcp::read_only(Arc::new(FakeApi {
+            inspection_pair: Some(tokio::sync::Barrier::new(2)),
+            ..Default::default()
+        }));
+        let tool = "servers_containers_search";
+        let mut input = json!({"server":"mini","compose_project":"demo","window":{"limit":2}});
+        for summary in [false, true] {
+            if summary {
+                input["projection"] = json!("summary");
+            }
+            let request = CallToolRequestParams::new(tool).with_arguments(arguments(&input));
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                handler.dispatch(&request),
+            )
+            .await
+            .expect("both inspections must reach the barrier together")
+            .unwrap();
+            let out = result.structured_content.unwrap();
+            assert_eq!(out["items"][0]["name"], "app");
+            if summary {
+                assert_eq!(out["items"][1]["name"], "db");
+                assert_eq!(out["itemsPage"]["nextOffset"], 2);
+                assert!(out.to_string().len() < 2048);
+            } else {
+                assert_eq!(out["itemsPage"]["nextOffset"], 1);
+                assert_eq!(out["itemsPage"]["returned"], 1);
+                assert_eq!(
+                    out["items"][0]["labels"]["large"].as_str().unwrap().len(),
+                    524_288
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inspection_failures_count_toward_the_page_without_creating_a_phantom_page() {
+        for (bytes, query, expected) in [
+            (2048, "", json!(2)),
+            (524_288, "", json!(1)),
+            (524_288, "app", Value::Null),
+        ] {
+            let handler = KomodoMcp::read_only(Arc::new(FakeApi {
+                inspection_pair: Some(tokio::sync::Barrier::new(1)),
+                failure: Some(ApiError::Unavailable("x".repeat(bytes))),
+                ..Default::default()
+            }));
+            let request = CallToolRequestParams::new("servers_containers_search").with_arguments(
+                arguments(&json!({
+                    "server":"mini","compose_project":"demo","query":query,"window":{"limit":2}
+                })),
+            );
+            let out = handler
+                .dispatch(&request)
+                .await
+                .unwrap()
+                .structured_content
+                .unwrap();
+            assert_eq!(out["itemsPage"]["nextOffset"], expected);
+            assert_eq!(out["items"], json!([]));
+            assert!(out["unresolved"][0]["reason"].as_str().unwrap().len() >= bytes);
+        }
     }
 
     #[tokio::test]
