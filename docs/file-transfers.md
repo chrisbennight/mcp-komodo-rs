@@ -63,7 +63,9 @@ stay file-only. Core may retain credentials in configuration and history.
 ## Native transport boundary
 
 `files/authorizeUpload` and `files/authorizeDownload` require the gateway bearer
-and verified identity JWT, or an [Authentik token](configuration.md#authentik-tokens). The verified subject owns the file. Requests declare
+and verified identity JWT, or an [Authentik token](configuration.md#authentik-tokens).
+The verified issuer and subject together own the file. Equal subjects from
+different issuers cannot use each other's files. Requests declare
 HTTP file support in `_meta.io.modelcontextprotocol/clientCapabilities.files`.
 
 Authorization returns an HTTP PUT or GET descriptor for the verified request

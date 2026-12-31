@@ -159,7 +159,8 @@ async fn serve_stdio(profile: ToolProfile) -> Result<()> {
         ),
         None => KomodoMcp::read_only(read),
     }
-    .with_tool_profile(profile);
+    .with_tool_profile(profile)
+    .with_call_timeout(settings.request_timeout);
     // No tracing subscriber is installed: SDK diagnostics may include peer input.
     // stdout belongs exclusively to the MCP protocol in this mode.
     let transport =

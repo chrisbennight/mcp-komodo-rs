@@ -1525,6 +1525,7 @@ pub struct KomodoMcp {
     read: Arc<dyn KomodoApi>,
     admin: Option<Arc<dyn KomodoApi>>,
     budget: Option<execution::ExecutionBudget>,
+    call_timeout: Option<std::time::Duration>,
     rpc_cancellation: Option<tokio_util::sync::CancellationToken>,
     /// Set once this invocation has handed out the administrative client, so
     /// a write may have been submitted from then on.
@@ -1541,6 +1542,7 @@ impl KomodoMcp {
             read,
             admin: Some(admin),
             budget: None,
+            call_timeout: None,
             rpc_cancellation: None,
             write_started: None,
             profile: ToolProfile::Full,
@@ -1555,6 +1557,7 @@ impl KomodoMcp {
             read,
             admin: None,
             budget: None,
+            call_timeout: None,
             rpc_cancellation: None,
             write_started: None,
             profile: ToolProfile::Status,
@@ -1572,6 +1575,13 @@ impl KomodoMcp {
     #[must_use]
     pub fn with_execution_budget(mut self, budget: execution::ExecutionBudget) -> Self {
         self.budget = Some(budget);
+        self
+    }
+
+    /// Start a fresh deadline on each call when the transport has no ingress deadline.
+    #[must_use]
+    pub fn with_call_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.call_timeout = Some(timeout);
         self
     }
 
@@ -2685,6 +2695,14 @@ impl KomodoMcp {
         cancellation: tokio_util::sync::CancellationToken,
     ) -> Result<CallToolResponse, McpError> {
         let mut invocation = self.clone();
+        if invocation.budget.is_none()
+            && let Some(timeout) = self.call_timeout
+        {
+            invocation.budget = Some(execution::ExecutionBudget::new(
+                tokio::time::Instant::now() + timeout,
+                cancellation.clone(),
+            ));
+        }
         invocation.rpc_cancellation = Some(cancellation.clone());
         // Every write goes through `admin()`, which records when it hands out
         // the administrative client. Until then no write can have been sent,

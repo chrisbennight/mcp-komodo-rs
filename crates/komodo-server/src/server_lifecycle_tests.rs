@@ -37,6 +37,14 @@ impl Fixture {
     }
 
     async fn with_administrative_credentials(timeout: Duration, include_admin: bool) -> Self {
+        let mut config = settings();
+        if !include_admin {
+            config.admin_credentials = None;
+        }
+        Self::configured(timeout, config).await
+    }
+
+    async fn configured(timeout: Duration, mut config: crate::config::Settings) -> Self {
         let upstream = MockServer::start().await;
         Mock::given(method("POST"))
             .and(body_partial_json(json!({"type":"GetVersion"})))
@@ -52,14 +60,10 @@ impl Fixture {
             }]})))
             .mount(&upstream)
             .await;
-        let mut config = settings();
         config.identity.jwks_url = Url::parse(&format!("{}/jwks", upstream.uri())).unwrap();
         config.identity.actor = "gateway.test".into();
         config.request_timeout = timeout;
         config.max_concurrent_requests = 1;
-        if !include_admin {
-            config.admin_credentials = None;
-        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -205,7 +209,10 @@ async fn native_file_authorization_accepts_mcp_2026_07_28_requests() {
     reason = "Keep the authenticated native upload, foreign-owner rejection, and download scenario together."
 )]
 async fn native_file_authorization_keeps_gateway_authentication_and_subject_ownership() {
-    let fixture = Fixture::new(Duration::from_secs(2)).await;
+    let (_keys, authentik, token_with) = crate::auth::tests::authentik_fixture().await;
+    let mut config = settings();
+    config.authentik = Some(authentik);
+    let fixture = Fixture::configured(Duration::from_secs(2), config).await;
     let mut unauthorized = fixture.file_request("files/authorizeUpload", json!({}));
     unauthorized.headers_mut().remove("authorization");
     assert_eq!(
@@ -280,6 +287,19 @@ async fn native_file_authorization_keeps_gateway_authentication_and_subject_owne
         .headers_mut()
         .insert("x-mcp-identity", token.parse().unwrap());
     assert!(fixture.json_response(foreign).await.get("error").is_some());
+    let mut other_issuer = fixture.file_request("files/authorizeDownload", params.clone());
+    other_issuer.headers_mut().remove("x-mcp-identity");
+    let bearer = token_with("sub", "test-user".into());
+    other_issuer
+        .headers_mut()
+        .insert("authorization", format!("Bearer {bearer}").parse().unwrap());
+    assert!(
+        fixture
+            .json_response(other_issuer)
+            .await
+            .get("error")
+            .is_some()
+    );
     let authorized = fixture
         .json_response(fixture.file_request("files/authorizeDownload", params))
         .await;

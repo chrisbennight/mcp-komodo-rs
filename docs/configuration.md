@@ -8,7 +8,7 @@ Restart the process after changing configuration.
 ## Select a profile
 
 Start with `--stdio --tool-profile read-only` for local reads. This mode loads
-only the read key, read secret, upstream URL, and upstream timeout. It opens no
+the read key, read secret, upstream URL and both timeout settings. It opens no
 listener and does not read admin credentials or gateway settings. The parent
 MCP client owns access to the process; see the [quickstart](quickstart.md).
 
@@ -110,7 +110,7 @@ under [rejected gateway logins](#rejected-gateway-logins) then refer to these se
 | `KOMODO_MCP_PORT` | `8000` | Integer, 1–65535 |
 | `KOMODO_MCP_ALLOWED_HOSTS` | `komodo-mcp,komodo-mcp:8000,localhost,127.0.0.1` | Comma-separated exact HTTP Host values, including a port when sent |
 | `KOMODO_MCP_ALLOWED_ORIGINS` | Empty | Comma-separated allowed Origin values; absent Origin is accepted, any supplied Origin must match |
-| `KOMODO_MCP_REQUEST_TIMEOUT_SECONDS` | `30` | Integer, 1–120 seconds |
+| `KOMODO_MCP_REQUEST_TIMEOUT_SECONDS` | `30` | Integer, 1–120 seconds per HTTP request or stdio tool call |
 | `KOMODO_MCP_MAX_CONCURRENT_REQUESTS` | `32` | Integer, 1–256 |
 | `KOMODO_MCP_MAX_BODY_BYTES` | `1048576` | Integer, 1024–4194304 bytes |
 | `KOMODO_MCP_LOG_LEVEL` | `info` | Tracing EnvFilter expression restricted to the `komodo_server::diagnostics` target; cannot enable dependency logs or protocol payloads |

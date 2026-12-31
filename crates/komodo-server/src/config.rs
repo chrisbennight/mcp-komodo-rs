@@ -16,6 +16,7 @@ type EnvironmentLookup<'a> = dyn Fn(&'static str) -> Result<String, env::VarErro
 pub struct ReadSettings {
     pub upstream_url: Url,
     pub upstream_timeout: Duration,
+    pub request_timeout: Duration,
     pub credentials: Credentials,
 }
 
@@ -42,6 +43,13 @@ impl ReadSettings {
                 environment,
                 "KOMODO_MCP_UPSTREAM_TIMEOUT_SECONDS",
                 20_u64,
+                1,
+                120,
+            )?),
+            request_timeout: Duration::from_secs(parse_number(
+                environment,
+                "KOMODO_MCP_REQUEST_TIMEOUT_SECONDS",
+                30_u64,
                 1,
                 120,
             )?),
@@ -147,13 +155,7 @@ impl Settings {
             allowed_origins: parse_csv(
                 &environment("KOMODO_MCP_ALLOWED_ORIGINS").unwrap_or_default(),
             ),
-            request_timeout: Duration::from_secs(parse_number(
-                environment,
-                "KOMODO_MCP_REQUEST_TIMEOUT_SECONDS",
-                30_u64,
-                1,
-                120,
-            )?),
+            request_timeout: read.request_timeout,
             max_concurrent_requests: parse_number(
                 environment,
                 "KOMODO_MCP_MAX_CONCURRENT_REQUESTS",

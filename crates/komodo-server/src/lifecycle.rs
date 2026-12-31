@@ -175,7 +175,7 @@ impl ServerHandler for ScopedMcp {
             .extensions
             .get::<Parts>()
             .and_then(|parts| parts.extensions.get::<crate::auth::IdentityPrincipal>())
-            .map(|principal| principal.subject.clone())
+            .map(crate::auth::IdentityPrincipal::file_owner)
             .ok_or_else(|| ErrorData::internal_error("verified file owner unavailable", None))?;
         self.handler
             .clone()
@@ -211,9 +211,10 @@ impl ServerHandler for ScopedMcp {
             .extensions
             .get::<Parts>()
             .ok_or_else(|| ErrorData::internal_error("file request context unavailable", None))?;
-        let principal = parts
+        let owner = parts
             .extensions
             .get::<crate::auth::IdentityPrincipal>()
+            .map(crate::auth::IdentityPrincipal::file_owner)
             .ok_or_else(|| ErrorData::internal_error("verified file owner unavailable", None))?;
         let lease = parts
             .extensions
@@ -234,15 +235,13 @@ impl ServerHandler for ScopedMcp {
                 .params_as::<crate::files::UploadParams>()
                 .map_err(|_| ErrorData::invalid_params("invalid upload metadata", None))?
                 .ok_or_else(|| ErrorData::invalid_params("missing upload metadata", None))?;
-            self.files
-                .authorize_upload(&principal.subject, params, &base)?
+            self.files.authorize_upload(&owner, params, &base)?
         } else {
             let params = request
                 .params_as::<crate::files::DownloadParams>()
                 .map_err(|_| ErrorData::invalid_params("invalid download metadata", None))?
                 .ok_or_else(|| ErrorData::invalid_params("missing download metadata", None))?;
-            self.files
-                .authorize_download(&principal.subject, &params, &base)?
+            self.files.authorize_download(&owner, &params, &base)?
         };
         Ok(CustomResult::new(value))
     }
