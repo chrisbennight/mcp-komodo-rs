@@ -296,7 +296,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
     read_spec(
         ToolKind::StacksConfigRead,
         "stacks_config_read",
-        "Read one stack's complete ordinary configuration and compatibility summary, including placement, repository references, update settings, file dependencies, Compose, environment, and commands. The literal webhook token is available through stacks_webhook_secret_read native files.",
+        "Read a stack summary or, by default, the summary and full ordinary configuration, including placement, repository references, update settings, file dependencies, Compose, environment, and commands. The literal webhook token is available through stacks_webhook_secret_read native files.",
     ),
     read_spec(
         ToolKind::StacksComposeRead,
@@ -513,6 +513,9 @@ struct EmptyInput {}
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SearchInput {
+    /// Keep only unhealthy, down or failed resources on this Core page.
+    #[serde(default)]
+    unhealthy_only: bool,
     /// Detail retains all supported facts; summary omits the nested Core resource.
     #[serde(default)]
     projection: Projection,
@@ -531,6 +534,19 @@ struct SearchInput {
     #[serde(default = "default_limit")]
     #[schemars(range(min = 1))]
     limit: usize,
+}
+
+impl SearchInput {
+    fn filter_health<I>(
+        &self,
+        mut items: Vec<ResourceListItem<I>>,
+        health: fn(&I) -> &'static str,
+    ) -> Vec<ResourceListItem<I>> {
+        if self.unhealthy_only {
+            items.retain(|item| matches!(health(&item.info), "unhealthy" | "down" | "failed"));
+        }
+        items
+    }
 }
 
 const fn default_limit() -> usize {
@@ -666,6 +682,20 @@ impl CollectionWindow {
         }
         Ok(())
     }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct StackConfigInput {
+    /// Exact Komodo stack name or id.
+    #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    selector: String,
+    /// Page the summary's file paths.
+    #[serde(default)]
+    window: CollectionWindow,
+    /// Summary omits the full configuration, including inline files and commands.
+    #[serde(default)]
+    projection: Projection,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1248,7 +1278,8 @@ struct ServiceDiagnostic {
 struct StackConfigView {
     /// Complete ordinary configuration, using Core field names. Literal token
     /// bytes are available through `stacks_webhook_secret_read` native files.
-    configuration: StackConfigDetail,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    configuration: Option<StackConfigDetail>,
     /// Stack name.
     name: String,
     /// Stack description; empty when none is set and null when not reported.
@@ -1747,7 +1778,8 @@ impl KomodoMcp {
             .await
             .map_err(|error| self.api_error(error))?;
         let next_page = page.next_page;
-        let output = search(page.items, &input, |item| {
+        let items = input.filter_health(page.items, server_health);
+        let output = search(items, &input, |item| {
             let mut status = normalize_server(item);
             if input.projection == Projection::Summary {
                 status.resource = None;
@@ -1795,7 +1827,10 @@ impl KomodoMcp {
             .await
             .map_err(|error| self.api_error(error))?;
         let next_page = page.next_page;
-        let output = search(page.items, &input, |item| {
+        let items = input.filter_health(page.items, |info| {
+            stack_health(&info.state, info.project_missing)
+        });
+        let output = search(items, &input, |item| {
             let mut status = normalize_stack(item);
             if input.projection == Projection::Summary {
                 status.resource = None;
@@ -1853,7 +1888,7 @@ impl KomodoMcp {
         &self,
         params: &CallToolRequestParams,
     ) -> Result<CallToolResult, McpError> {
-        let input = parse::<CollectionReadInput>(params)?;
+        let input = parse::<StackConfigInput>(params)?;
         validate_selector(&input.selector)?;
         input.window.validate()?;
         let item = select(
@@ -1869,7 +1904,12 @@ impl KomodoMcp {
             .stack_detail(&item.id)
             .await
             .map_err(|error| self.api_error(error))?;
-        structured(normalize_stack_config(item.name, detail, input.window))
+        structured(normalize_stack_config(
+            item.name,
+            detail,
+            input.window,
+            input.projection,
+        ))
     }
 
     async fn stack_compose_read(
@@ -2030,7 +2070,8 @@ impl KomodoMcp {
             .await
             .map_err(|error| self.api_error(error))?;
         let next_page = page.next_page;
-        let output = search(page.items, &input, |item| {
+        let items = input.filter_health(page.items, deployment_health);
+        let output = search(items, &input, |item| {
             let mut status = normalize_deployment(item);
             if input.projection == Projection::Summary {
                 status.resource = None;
@@ -2078,7 +2119,8 @@ impl KomodoMcp {
             .await
             .map_err(|error| self.api_error(error))?;
         let next_page = page.next_page;
-        let output = search(page.items, &input, |item| {
+        let items = input.filter_health(page.items, build_health);
+        let output = search(items, &input, |item| {
             let mut status = normalize_build(item);
             if input.projection == Projection::Summary {
                 status.resource = None;
@@ -2126,7 +2168,8 @@ impl KomodoMcp {
             .await
             .map_err(|error| self.api_error(error))?;
         let next_page = page.next_page;
-        let output = search(page.items, &input, |item| {
+        let items = input.filter_health(page.items, repo_health);
+        let output = search(items, &input, |item| {
             let mut status = normalize_repo(item);
             if input.projection == Projection::Summary {
                 status.resource = None;
@@ -2716,7 +2759,7 @@ impl ToolSpec {
             ToolKind::StacksSearch => tool::<SearchInput, StackSearchOutput>(self),
             ToolKind::StacksStatus => tool::<StatusInput, StackStatus>(self),
             ToolKind::StacksDiagnostics => tool::<CollectionReadInput, StackDiagnostics>(self),
-            ToolKind::StacksConfigRead => tool::<CollectionReadInput, StackConfigView>(self),
+            ToolKind::StacksConfigRead => tool::<StackConfigInput, StackConfigView>(self),
             ToolKind::StacksComposeRead => tool::<ComposeReadInput, ComposeView>(self),
             ToolKind::StacksEnvironmentRead => tool::<SelectorInput, EnvironmentView>(self),
             ToolKind::StacksCommandsRead => tool::<SelectorInput, CommandsView>(self),
@@ -3132,13 +3175,17 @@ fn select<I>(
     Ok(item)
 }
 
-fn normalize_server(item: ResourceListItem<ServerInfo>) -> ServerStatus {
-    let health = match item.info.state.to_ascii_lowercase().as_str() {
+fn server_health(info: &ServerInfo) -> &'static str {
+    match info.state.to_ascii_lowercase().as_str() {
         "ok" => "healthy",
         "disabled" => "disabled",
         "unknown" => "unknown",
         _ => "unhealthy",
-    };
+    }
+}
+
+fn normalize_server(item: ResourceListItem<ServerInfo>) -> ServerStatus {
+    let health = server_health(&item.info);
     ServerStatus {
         id: item.id.clone(),
         name: item.name.clone(),
@@ -3239,9 +3286,14 @@ fn normalize_stack_config(
     name: String,
     detail: StackDetail,
     window: CollectionWindow,
+    projection: Projection,
 ) -> StackConfigView {
-    let config = detail.config;
-    let (file_paths, file_paths_page) = collection_page(Some(config.file_paths.clone()), window);
+    let mut config = detail.config;
+    let paths = match projection {
+        Projection::Summary => std::mem::take(&mut config.file_paths),
+        Projection::Detail => config.file_paths.clone(),
+    };
+    let (file_paths, file_paths_page) = collection_page(Some(paths), window);
     StackConfigView {
         name,
         description: detail.description,
@@ -3259,7 +3311,7 @@ fn normalize_stack_config(
         has_environment: !config.environment.is_empty(),
         has_pre_deploy: !config.pre_deploy.command.is_empty(),
         has_post_deploy: !config.post_deploy.command.is_empty(),
-        configuration: config,
+        configuration: (projection == Projection::Detail).then_some(config),
     }
 }
 
@@ -3388,13 +3440,17 @@ fn normalize_operation_logs(logs: Vec<Log>, window: CollectionWindow) -> Operati
     }
 }
 
-fn normalize_deployment(item: ResourceListItem<DeploymentInfo>) -> DeploymentStatus {
-    let health = match item.info.state.to_ascii_lowercase().as_str() {
+fn deployment_health(info: &DeploymentInfo) -> &'static str {
+    match info.state.to_ascii_lowercase().as_str() {
         "running" => "healthy",
         "not_deployed" => "down",
         "unknown" => "unknown",
         _ => "unhealthy",
-    };
+    }
+}
+
+fn normalize_deployment(item: ResourceListItem<DeploymentInfo>) -> DeploymentStatus {
+    let health = deployment_health(&item.info);
     DeploymentStatus {
         id: item.id.clone(),
         name: item.name.clone(),
@@ -3405,13 +3461,17 @@ fn normalize_deployment(item: ResourceListItem<DeploymentInfo>) -> DeploymentSta
     }
 }
 
-fn normalize_build(item: ResourceListItem<BuildInfo>) -> BuildStatus {
-    let health = match item.info.state.to_ascii_lowercase().as_str() {
+fn build_health(info: &BuildInfo) -> &'static str {
+    match info.state.to_ascii_lowercase().as_str() {
         "ok" => "healthy",
         "failed" => "failed",
         "building" => "building",
         _ => "unknown",
-    };
+    }
+}
+
+fn normalize_build(item: ResourceListItem<BuildInfo>) -> BuildStatus {
+    let health = build_health(&item.info);
     BuildStatus {
         id: item.id.clone(),
         name: item.name.clone(),
@@ -3422,13 +3482,17 @@ fn normalize_build(item: ResourceListItem<BuildInfo>) -> BuildStatus {
     }
 }
 
-fn normalize_repo(item: ResourceListItem<RepoInfo>) -> RepoStatus {
-    let health = match item.info.state.to_ascii_lowercase().as_str() {
+fn repo_health(info: &RepoInfo) -> &'static str {
+    match info.state.to_ascii_lowercase().as_str() {
         "ok" => "healthy",
         "failed" => "failed",
         "cloning" | "pulling" | "building" => "active",
         _ => "unknown",
-    };
+    }
+}
+
+fn normalize_repo(item: ResourceListItem<RepoInfo>) -> RepoStatus {
+    let health = repo_health(&item.info);
     RepoStatus {
         id: item.id.clone(),
         name: item.name.clone(),
@@ -6219,6 +6283,7 @@ mod tests {
             ("stacks_search", json!({})),
             ("stacks_status", json!({"selector":"stack-1"})),
             ("operations_search", json!({})),
+            ("stacks_config_read", json!({"selector":"stack-1"})),
             ("operations_status", json!({"operation_id":"operation-1"})),
         ] {
             input["projection"] = json!("unsupported");
@@ -6249,6 +6314,18 @@ mod tests {
     #[tokio::test]
     async fn resource_pages_keep_local_offsets_and_empty_page_continuation() {
         for (input, ids, offset, page) in [
+            (
+                json!({"unhealthy_only":true,"limit":1,"projection":"summary"}),
+                json!(["stack-2"]),
+                Value::Null,
+                Value::Null,
+            ),
+            (
+                json!({"page":7,"unhealthy_only":true}),
+                json!([]),
+                Value::Null,
+                json!(8),
+            ),
             (
                 json!({"page":7,"limit":1}),
                 json!(["alpha"]),
@@ -6795,6 +6872,7 @@ mod tests {
             let page = search(
                 resources(),
                 &SearchInput {
+                    unhealthy_only: false,
                     projection: super::Projection::Detail,
                     page: 0,
                     query: None,
@@ -6837,6 +6915,7 @@ mod tests {
         let page = search(
             resources.clone(),
             &SearchInput {
+                unhealthy_only: false,
                 projection: super::Projection::Detail,
                 page: 0,
                 query: None,
@@ -6852,6 +6931,7 @@ mod tests {
         let page = search(
             resources,
             &SearchInput {
+                unhealthy_only: false,
                 projection: super::Projection::Detail,
                 page: 0,
                 query: None,
@@ -6960,25 +7040,14 @@ mod tests {
 
     #[test]
     fn search_and_selector_boundaries_are_behavioral_contracts() {
-        fn item(id: &str, name: &str) -> ResourceListItem<()> {
-            ResourceListItem {
-                id: id.into(),
-                resource_type: "Test".into(),
-                name: name.into(),
-                info: (),
-
-                template: Some(false),
-                tags: Some(Vec::new()),
-            }
-        }
-        fn name(item: ResourceListItem<()>) -> String {
-            item.name
-        }
+        let item = |id: &str, name: &str| resource(id, name, ());
+        let name = |item: ResourceListItem<()>| item.name;
 
         let resources = vec![item("resource-z", "Zulu"), item("resource-a", "alpha")];
         let first = search(
             resources.clone(),
             &SearchInput {
+                unhealthy_only: false,
                 projection: super::Projection::Detail,
                 page: 0,
                 query: None,
@@ -6993,6 +7062,7 @@ mod tests {
         let second = search(
             resources.clone(),
             &SearchInput {
+                unhealthy_only: false,
                 projection: super::Projection::Detail,
                 page: 0,
                 query: None,
@@ -7007,6 +7077,7 @@ mod tests {
         let id_match = search(
             resources.clone(),
             &SearchInput {
+                unhealthy_only: false,
                 projection: super::Projection::Detail,
                 page: 0,
                 query: Some("RESOURCE-Z".into()),
@@ -7034,6 +7105,7 @@ mod tests {
             search(
                 resources.clone(),
                 &SearchInput {
+                    unhealthy_only: false,
                     projection: super::Projection::Detail,
                     page: 0,
                     query: None,
@@ -7050,6 +7122,7 @@ mod tests {
                 search(
                     resources.clone(),
                     &SearchInput {
+                        unhealthy_only: false,
                         projection: super::Projection::Detail,
                         page: 0,
                         query: None,
@@ -7292,6 +7365,7 @@ mod tests {
                 ..StackDetail::default()
             },
             next,
+            super::Projection::Detail,
         );
         assert_eq!(config.file_paths, vec!["compose-250.yaml"]);
         assert_eq!(config.file_paths_page.total_observed, Some(251));
@@ -7843,6 +7917,14 @@ mod tests {
         assert_eq!(trust, json!({ "untrusted": true }));
         let serialized = config.to_string();
         assert!(!serialized.contains("sentinel-hook"));
+        let (summary, _) = dispatch_read(
+            "stacks_config_read",
+            json!({"selector":"stack-1","projection":"summary"}),
+        )
+        .await;
+        let mut expected = config.clone();
+        expected.as_object_mut().unwrap().remove("configuration");
+        assert_eq!(summary, expected);
         let ordinary = &config["configuration"];
         assert_eq!(ordinary["file_contents"], "services:\n  api: {}\n");
         assert_eq!(ordinary["environment"], "TOKEN=sentinel-env\n");
