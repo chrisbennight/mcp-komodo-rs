@@ -29,7 +29,7 @@ pub struct FileDigest {
 }
 
 /// A request-bound credential file service supplied by the transport.
-/// Ownership is the verified principal's subject, never a model argument.
+/// The transport supplies the verified owner, including the issuer and subject.
 pub trait CredentialFiles: Send + Sync {
     /// Publish literal credential bytes for an authorized native download.
     ///

@@ -163,6 +163,72 @@ async fn stdio_reads_with_log_filter(filter: &str, profile: &str) {
 }
 
 #[tokio::test]
+async fn stdio_deadline_preserves_an_uncertain_write_and_resets_for_the_next_call() {
+    let upstream = MockServer::start().await;
+    Mock::given(body_partial_json(json!({"type":"GetVersion"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"version":"2.3.3"})))
+        .mount(&upstream)
+        .await;
+    Mock::given(body_partial_json(json!({"type":"ListStacks"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"id":"stack-1","name":"app","type":"Stack","info":{"state":"running"}}
+        ])))
+        .mount(&upstream)
+        .await;
+    Mock::given(path("/execute"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_komodo-mcp-rs"))
+        .arg("--stdio")
+        .env_clear()
+        .env("KOMODO_MCP_READ_API_KEY", "synthetic-read-key")
+        .env("KOMODO_MCP_READ_API_SECRET", "synthetic-read-secret")
+        .env("KOMODO_MCP_ADMIN_API_KEY", "synthetic-admin-key")
+        .env("KOMODO_MCP_ADMIN_API_SECRET", "synthetic-admin-secret")
+        .env("KOMODO_MCP_UPSTREAM_URL", upstream.uri())
+        .env("KOMODO_MCP_REQUEST_TIMEOUT_SECONDS", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    for (id, name, arguments) in [
+        (1, "stacks_stop", json!({"selector":"app"})),
+        (2, "system_status", json!({})),
+    ] {
+        let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+            "name":name,"arguments":arguments,"_meta":{
+                "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities":{}
+            }
+        }});
+        input
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let response = reply(&mut output).await;
+        if id == 1 {
+            assert_eq!(response["error"]["data"]["outcome"], "unknown");
+            assert_eq!(response["error"]["data"]["retrySafe"], false);
+            assert!(
+                response["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("deadline")
+            );
+        } else {
+            assert_eq!(response["result"]["structuredContent"]["reachable"], true);
+        }
+    }
+    drop(input);
+    assert!(child.wait().await.unwrap().success());
+}
+
+#[tokio::test]
 async fn mcp_2026_07_28_requests_are_served_without_initialize() {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))

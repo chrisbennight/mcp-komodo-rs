@@ -167,11 +167,20 @@ struct AuthentikClaims {
     act: ActorClaim,
 }
 
-/// Verified caller identity propagated by the gateway.
+/// Verified caller identity. Subjects are local to their issuer.
 #[derive(Debug, Clone)]
 pub struct IdentityPrincipal {
+    issuer: String,
     pub subject: String,
     pub groups: Vec<String>,
+}
+
+impl IdentityPrincipal {
+    pub(crate) fn file_owner(&self) -> String {
+        // The file adapter accepts one opaque string. Preserve both boundaries
+        // even when the issuer or subject contains punctuation.
+        serde_json::to_string(&(&self.issuer, &self.subject)).expect("string pair")
+    }
 }
 
 /// Messages are logged as rejection reasons, so they must stay fixed text.
@@ -299,6 +308,7 @@ impl IdentityVerifier {
             return Err(IdentityError::Invalid);
         }
         Ok(IdentityPrincipal {
+            issuer: self.settings.issuer.clone(),
             subject: claims.sub,
             groups: claims.groups,
         })
@@ -408,6 +418,7 @@ impl AuthentikVerifier {
             return Err(IdentityError::Invalid);
         }
         Ok(IdentityPrincipal {
+            issuer: self.identity.settings.issuer.clone(),
             subject: claims.sub,
             groups: Vec::new(),
         })
@@ -1138,9 +1149,9 @@ mod tests {
             encode(&header, &claims, &signing_key).expect("Authentik token")
         };
 
-        let valid = request(&token_with("sub", "person".into()));
-        let principal = authenticate(&auth, &valid).await.expect("Authentik caller");
-        assert_eq!(principal.subject, "person");
+        let valid = request(&token_with("sub", "user:codex".into()));
+        let authentik = authenticate(&auth, &valid).await.expect("Authentik caller");
+        assert_eq!(authentik.subject, "user:codex");
 
         for (claim, value, reason) in [
             (
@@ -1177,5 +1188,6 @@ mod tests {
         gateway.insert("x-mcp-identity", identity);
         let principal = authenticate(&auth, &gateway).await.expect("gateway caller");
         assert_eq!(principal.subject, "user:codex");
+        assert_ne!(principal.file_owner(), authentik.file_owner());
     }
 }
