@@ -290,18 +290,19 @@ impl IdentityVerifier {
     }
 
     async fn key(&self, key_id: &str) -> Result<jsonwebtoken::jwk::Jwk, IdentityError> {
-        if let Some(key) = self.cached_key(key_id, Instant::now()).await {
+        if let Some(key) = self.cached_key(key_id).await {
             return Ok(key);
         }
         let mut refresh = self.refresh.lock().await;
-        let now = Instant::now();
-        if let Some(key) = self.cached_key(key_id, now).await {
+        if let Some(key) = self.cached_key(key_id).await {
             return Ok(key);
         }
         // Space out all fetches, including those for unknown ids and after failures.
-        if refresh.next.is_none_or(|next| next <= now) {
+        if refresh.next.is_none_or(|next| next <= Instant::now()) {
+            let fetched = self.fetch_keys().await;
+            let now = Instant::now();
             refresh.next = Some(now + MINIMUM_JWKS_REFRESH_INTERVAL.min(self.settings.cache_ttl));
-            match self.fetch_keys().await {
+            match fetched {
                 Ok(keys) => {
                     *self.cache.write().await = Some(CachedKeys {
                         keys,
@@ -315,23 +316,20 @@ impl IdentityVerifier {
                 }
             }
         }
-        // While the key server fails, the last good keys stay valid.
-        if let Some(failure) = &refresh.failure {
-            let cache = self.cache.read().await;
-            let key = cache.as_ref().and_then(|cache| cache.keys.find(key_id));
-            return key.cloned().ok_or_else(|| failure.clone());
-        }
-        self.cached_key(key_id, now)
-            .await
-            .ok_or(IdentityError::KeyUnavailable)
+        // Keys past their cache time are still here only when no newer set could be fetched.
+        let cache = self.cache.read().await;
+        let key = cache.as_ref().and_then(|cache| cache.keys.find(key_id));
+        let failure = refresh.failure.clone();
+        key.cloned()
+            .ok_or_else(|| failure.unwrap_or(IdentityError::KeyUnavailable))
     }
 
-    async fn cached_key(&self, key_id: &str, now: Instant) -> Option<jsonwebtoken::jwk::Jwk> {
+    async fn cached_key(&self, key_id: &str) -> Option<jsonwebtoken::jwk::Jwk> {
         self.cache
             .read()
             .await
             .as_ref()
-            .filter(|cache| cache.expires_at > now)
+            .filter(|cache| cache.expires_at > Instant::now())
             .and_then(|cache| cache.keys.find(key_id))
             .cloned()
     }

@@ -362,7 +362,12 @@ impl TransferFiles {
             id,
             Entry {
                 owner: owner.to_owned(),
-                file: file.clone(),
+                // The caller's name and type are only echoed below, not kept in memory.
+                file: FileValue {
+                    name: None,
+                    mime_type: None,
+                    ..file.clone()
+                },
                 bytes: None,
                 expected_digest,
                 expected_size: params.size,
@@ -813,5 +818,19 @@ mod tests {
         cancellation.cancel();
         files.expire_until_shutdown(cancellation).await;
         assert!(files.entries.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_waiting_upload_does_not_keep_the_callers_name_in_memory() {
+        let files = TransferFiles::new(64);
+        let params = serde_json::from_value(json!({"name":"a.txt","mimeType":"text/plain"}));
+        let base = Url::parse("http://files.test/").unwrap();
+        let answer = files
+            .authorize_upload("owner", params.unwrap(), &base)
+            .unwrap();
+        assert_eq!(answer["file"]["name"], "a.txt");
+        let entries = files.entries.lock().unwrap();
+        let waiting = &entries.values().next().unwrap().file;
+        assert_eq!((&waiting.name, &waiting.mime_type), (&None, &None));
     }
 }
