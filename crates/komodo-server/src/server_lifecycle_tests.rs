@@ -63,8 +63,9 @@ impl Fixture {
             }]})))
             .mount(&upstream)
             .await;
-        config.identity.jwks_url = Url::parse(&format!("{}/jwks", upstream.uri())).unwrap();
-        config.identity.actor = "gateway.test".into();
+        let identity = config.identity.as_mut().unwrap();
+        identity.jwks_url = Url::parse(&format!("{}/jwks", upstream.uri())).unwrap();
+        identity.actor = "gateway.test".into();
         config.request_timeout = timeout;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

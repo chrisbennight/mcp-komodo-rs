@@ -30,9 +30,10 @@ review.
 - Keep credential values and request/result payloads out of server telemetry,
   approval records, and audit payloads. Upstream Komodo may retain submitted
   values; describe that boundary accurately.
-- All `/mcp` requests require both the rotating gateway bearer and a verified
-  gateway identity JWT, or, when configured, a verified Authentik access token
-  instead. Network membership is not authentication.
+- A `/mcp` request requires the gateway's shared key (bearer) or, when
+  configured, a verified Authentik access token. If an `X-MCP-Identity` token is
+  sent with the shared key, it must be valid. Network membership is not
+  authentication.
 - Read and mutation handlers use distinct least-privileged Komodo credentials.
 - Mutations validate their complete bounded input before the upstream call and
   are never retried. Ambiguous outcomes require `operations_status`

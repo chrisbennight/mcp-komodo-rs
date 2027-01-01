@@ -44,8 +44,8 @@ approval policy. Read-only profiles never load administrative credentials.
 Other profiles load an optional admin credential pair: without it, every read
 remains available and all mutations are excluded. Supplying only one member of
 the pair is a configuration error. Stdio supports the same profile selection.
-HTTP always requires both the rotating gateway bearer and a verified identity
-JWT, or an optional [Authentik token](#authentik-tokens). A visible tool or an MCP annotation does not itself grant permission.
+HTTP always requires the gateway's shared key or an [Authentik
+token](#authentik-tokens). A visible tool or an MCP annotation does not itself grant permission.
 For a configuration task, select the intended [write consequence](tool-surface.md#choose-the-intended-configuration-effect)
 before changing values or deciding to deploy.
 
@@ -73,9 +73,17 @@ settings are not used for Komodo or JWKS requests.
 | --- | --- | --- |
 | `KOMODO_MCP_GATEWAY_BEARER_CURRENT` | Required | 32–16384 UTF-8 bytes, no ASCII whitespace |
 | `KOMODO_MCP_GATEWAY_BEARER_PREVIOUS` | Absent | Optional rotation bearer, same bounds and distinct from current; empty means absent |
-| `KOMODO_MCP_IDENTITY_JWKS_URL` | Required | Ed25519 JWKS URL, HTTPS or the private/loopback HTTP forms above; no user information, query, or fragment |
-| `KOMODO_MCP_IDENTITY_ISSUER` | Required | Nonempty exact JWT issuer, trimmed during configuration loading |
-| `KOMODO_MCP_IDENTITY_ACTOR` | Required | Exact `act.sub`, 1–256 bytes, no control characters or leading/trailing whitespace; never normalized |
+| `KOMODO_MCP_IDENTITY_JWKS_URL` | Optional | Ed25519 JWKS URL, HTTPS or the private/loopback HTTP forms above; no user information, query, or fragment |
+| `KOMODO_MCP_IDENTITY_ISSUER` | Optional | Nonempty exact JWT issuer, trimmed during configuration loading |
+| `KOMODO_MCP_IDENTITY_ACTOR` | Optional | Exact `act.sub`, 1–256 bytes, no control characters or leading/trailing whitespace; never normalized |
+
+The three `KOMODO_MCP_IDENTITY_*` settings allow a gateway to identify the user
+in a signed `X-MCP-Identity` token sent with the shared key. Set all three
+settings or none; setting only some of them prevents startup. A request with the
+shared key and no `X-MCP-Identity` header is accepted. All such requests are
+treated as a single caller named `shared-key`, so they share files. A request
+with an invalid `X-MCP-Identity` token is rejected, as is any request with that
+header when the three settings are not set.
 
 JWKS fetches have a fixed three-second timeout, five-minute cache lifetime, and
 64 KiB response limit. Miss-triggered refreshes, including failed fetches, are
@@ -173,6 +181,13 @@ Listener addresses accept IPv4 and IPv6 IP literals without brackets. Health
 checks use the configured listener address, substituting the same address
 family's loopback address for an unspecified bind address.
 
+## Accepted gateway logins
+
+Each `/mcp` request that passes authentication logs one `gateway login accepted`
+event at the `info` level. `user` is the verified subject, or `shared-key` for a
+request with only the shared key. `program` is the `act.act.sub` value from an
+Authentik token, when present.
+
 ## Rejected gateway logins
 
 Each `/mcp` request that fails authentication, including a native file-transfer
@@ -185,7 +200,6 @@ HTTP response gives no reason beyond the separate 403 for an unapproved Origin.
 | `host is not allowed` | `KOMODO_MCP_ALLOWED_HOSTS` |
 | `origin is not allowed` | `KOMODO_MCP_ALLOWED_ORIGINS` |
 | `gateway bearer is missing or wrong` | `KOMODO_MCP_GATEWAY_BEARER_CURRENT` and the bearer the gateway sends |
-| `identity token is missing` | The gateway sends `X-MCP-Identity` |
 | `identity key server is unavailable` | `KOMODO_MCP_IDENTITY_JWKS_URL` is reachable and returns a valid key set |
 | `identity signing key is unavailable` | The key set contains the gateway's signing key. This also appears for up to thirty seconds after a failed key fetch |
 | `identity token has expired` | Clocks on both hosts, and the gateway's token lifetime |

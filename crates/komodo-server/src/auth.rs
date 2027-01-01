@@ -28,6 +28,8 @@ const IDENTITY_HEADER: &str = "x-mcp-identity";
 const MINIMUM_BEARER_BYTES: usize = 32;
 const MAXIMUM_JWKS_BYTES: usize = 64 * 1024;
 const MAXIMUM_IDENTITY_ACTOR_BYTES: usize = 256;
+/// The one caller name for every request that sends only the shared key.
+const SHARED_KEY_CALLER: &str = "shared-key";
 const CLOCK_SKEW_SECONDS: i64 = 30;
 const MAXIMUM_IDENTITY_TOKEN_AGE_SECONDS: i64 = 240;
 const MAXIMUM_IDENTITY_TOKEN_LIFETIME_SECONDS: i64 = 300;
@@ -149,6 +151,9 @@ struct CachedKeys {
 #[derive(Debug, Deserialize)]
 struct ActorClaim {
     sub: String,
+    /// Earlier actor. Only logged, so any shape is accepted.
+    #[serde(default)]
+    act: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -173,11 +178,24 @@ pub struct IdentityPrincipal {
     issuer: String,
     pub subject: String,
     pub groups: Vec<String>,
+    /// Program that made the call, when an Authentik token names one.
+    program: Option<String>,
     /// Verified from an Authentik token, which only agentgateway sends.
     pub(crate) authentik: bool,
 }
 
 impl IdentityPrincipal {
+    fn shared_key() -> Self {
+        Self {
+            // Configured issuers are never empty, so no token can name this caller.
+            issuer: String::new(),
+            subject: SHARED_KEY_CALLER.into(),
+            groups: Vec::new(),
+            program: None,
+            authentik: false,
+        }
+    }
+
     pub(crate) fn file_owner(&self) -> String {
         // The file adapter accepts one opaque string. Preserve both boundaries
         // even when the issuer or subject contains punctuation.
@@ -313,6 +331,7 @@ impl IdentityVerifier {
             issuer: self.settings.issuer.clone(),
             subject: claims.sub,
             groups: claims.groups,
+            program: None,
             authentik: false,
         })
     }
@@ -424,6 +443,7 @@ impl AuthentikVerifier {
             issuer: self.identity.settings.issuer.clone(),
             subject: claims.sub,
             groups: Vec::new(),
+            program: claims.act.act["sub"].as_str().map(str::to_owned),
             authentik: true,
         })
     }
@@ -460,7 +480,7 @@ fn unix_timestamp() -> Result<i64, std::time::SystemTimeError> {
 #[derive(Clone)]
 pub struct IngressAuth {
     bearers: Arc<GatewayBearers>,
-    verifier: IdentityVerifier,
+    verifier: Option<IdentityVerifier>,
     authentik: Option<AuthentikVerifier>,
     allowed_hosts: Arc<[String]>,
     allowed_origins: Arc<[String]>,
@@ -470,7 +490,7 @@ impl IngressAuth {
     #[must_use]
     pub fn new(
         bearers: Arc<GatewayBearers>,
-        verifier: IdentityVerifier,
+        verifier: Option<IdentityVerifier>,
         authentik: Option<AuthentikVerifier>,
         allowed_hosts: Vec<String>,
         allowed_origins: Vec<String>,
@@ -499,8 +519,6 @@ enum IngressFailure {
     InvalidOrigin,
     #[error("gateway bearer is missing or wrong")]
     InvalidBearer,
-    #[error("identity token is missing")]
-    MissingIdentity,
     #[error(transparent)]
     Identity(#[from] IdentityError),
 }
@@ -512,6 +530,12 @@ pub async fn require_gateway(
 ) -> Response {
     match authenticate(&auth, request.headers()).await {
         Ok(principal) => {
+            tracing::info!(
+                target: diagnostics::TARGET,
+                user = principal.subject,
+                program = principal.program,
+                "gateway login accepted"
+            );
             request.extensions_mut().insert(principal);
             next.run(request).await
         }
@@ -561,11 +585,12 @@ async fn authenticate(
             _ => Err(IngressFailure::InvalidBearer),
         };
     }
-    let identity = headers
-        .get(IDENTITY_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .ok_or(IngressFailure::MissingIdentity)?;
-    Ok(auth.verifier.verify(identity).await?)
+    let Some(identity) = headers.get(IDENTITY_HEADER) else {
+        return Ok(IdentityPrincipal::shared_key());
+    };
+    let identity = identity.to_str().map_err(|_| IdentityError::Invalid)?;
+    let verifier = auth.verifier.as_ref().ok_or(IdentityError::Invalid)?;
+    Ok(verifier.verify(identity).await?)
 }
 
 #[cfg(test)]
@@ -1028,7 +1053,7 @@ pub(crate) mod tests {
                 GatewayBearers::new(CURRENT_BEARER.into(), Some(PREVIOUS_BEARER.into()))
                     .expect("bearers"),
             ),
-            verifier,
+            Some(verifier),
             None,
             vec!["komodo-mcp:8000".into()],
             vec!["https://gateway.test".into()],
@@ -1084,15 +1109,49 @@ pub(crate) mod tests {
         for (missing, reason) in [
             (header::HOST, IngressFailure::InvalidHost),
             (header::AUTHORIZATION, IngressFailure::InvalidBearer),
-            (
-                axum::http::HeaderName::from_static("x-mcp-identity"),
-                IngressFailure::MissingIdentity,
-            ),
         ] {
             let mut invalid = valid.clone();
             invalid.remove(missing);
             let result = authenticate(&auth, &invalid).await;
             assert_eq!(result.expect_err("rejected login"), reason);
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_key_alone_is_one_fixed_caller_with_or_without_identity_settings() {
+        let (verifier, signing, _server) = verifier().await;
+        let identity = HeaderValue::from_str(&token(&signing, &valid_claims())).expect("identity");
+        for (verifier, accepts_identity) in [(Some(verifier), true), (None, false)] {
+            let auth = IngressAuth::new(
+                Arc::new(GatewayBearers::new(CURRENT_BEARER.into(), None).expect("bearers")),
+                verifier,
+                None,
+                vec!["komodo-mcp:8000".into()],
+                Vec::new(),
+            );
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, HeaderValue::from_static("komodo-mcp:8000"));
+            headers.insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {CURRENT_BEARER}")).expect("authorization"),
+            );
+            let principal = authenticate(&auth, &headers).await.expect("shared key");
+            assert_eq!(principal.file_owner(), r#"["","shared-key"]"#);
+            assert!(!principal.authentik);
+
+            headers.insert("x-mcp-identity", identity.clone());
+            assert_eq!(
+                authenticate(&auth, &headers).await.is_ok(),
+                accepts_identity
+            );
+            for invalid in [&b""[..], b"invalid", b"\xff"] {
+                let invalid = HeaderValue::from_bytes(invalid).expect("header");
+                headers.insert("x-mcp-identity", invalid);
+                assert_eq!(
+                    authenticate(&auth, &headers).await.expect_err("refused"),
+                    IngressFailure::Identity(IdentityError::Invalid)
+                );
+            }
         }
     }
 
@@ -1147,7 +1206,7 @@ pub(crate) mod tests {
         let (verifier, gateway_signing, _gateway_keys) = verifier().await;
         let auth = IngressAuth::new(
             Arc::new(GatewayBearers::new(CURRENT_BEARER.into(), None).expect("bearers")),
-            verifier,
+            Some(verifier),
             Some(authentik),
             vec!["komodo-mcp:8000".into()],
             Vec::new(),
@@ -1165,6 +1224,15 @@ pub(crate) mod tests {
         let valid = request(&token_with("sub", "person".into()));
         let principal = authenticate(&auth, &valid).await.expect("Authentik caller");
         assert_eq!(principal.subject, "person");
+        assert_eq!(principal.program.as_deref(), Some("earlier-actor"));
+        for act in [
+            serde_json::json!({"sub": "gateway-exchange"}),
+            serde_json::json!({"sub": "gateway-exchange", "act": {"other": 1}}),
+        ] {
+            let direct = request(&token_with("act", act));
+            let principal = authenticate(&auth, &direct).await.expect("no program");
+            assert_eq!(principal.program, None);
+        }
 
         for (claim, value, reason) in [
             (
@@ -1197,7 +1265,6 @@ pub(crate) mod tests {
         assert!(authenticate(&auth, &both).await.is_err());
 
         let mut gateway = request(CURRENT_BEARER);
-        assert!(authenticate(&auth, &gateway).await.is_err());
         gateway.insert("x-mcp-identity", identity);
         let principal = authenticate(&auth, &gateway).await.expect("gateway caller");
         assert_eq!(principal.subject, "user:codex");
