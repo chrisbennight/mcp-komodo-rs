@@ -92,18 +92,15 @@ upstream and does not create resources in Komodo.
 
 ## Limits and failures
 
-Input uses newline-delimited JSON with at most 64 KiB per frame, including its
-newline. Malformed frames, duplicate pending request IDs, or more than 32
-pending requests close the connection. Partial frames survive normal task
+Input uses newline-delimited JSON. Malformed frames or duplicate pending request
+IDs close the connection. Partial frames survive normal task
 cancellation. Initialization and output each have a 30-second deadline.
 Each tool call gets a fresh `KOMODO_MCP_REQUEST_TIMEOUT_SECONDS` deadline
-(default 30, range 1–120 seconds) covering resolution, retries and submission.
+(default 30) covering resolution, retries and submission.
 If a write may have reached Core, [reconcile it](reconciliation.md) before another write.
-Upstream requests use `KOMODO_MCP_UPSTREAM_TIMEOUT_SECONDS` (default 20, range
-1–120 seconds); an unavailable read may retry once. The read-only profile has no mutations.
+Upstream requests use `KOMODO_MCP_UPSTREAM_TIMEOUT_SECONDS` (default 20); an unavailable read may retry once. The read-only profile has no mutations.
 
 EOF on stdin ends the process. stdout contains only protocol messages.
-Diagnostics are deliberately limited to static startup failures on stderr;
-peer input and credential values are not logged. A startup failure usually
+[Logs](configuration.md#listener-and-request-limits) go to stderr. A startup failure usually
 means missing read credentials, an invalid upstream URL, or an incomplete MCP
 initialization. Correct the client configuration and restart the child process.

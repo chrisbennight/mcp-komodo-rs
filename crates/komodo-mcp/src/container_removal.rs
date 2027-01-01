@@ -9,14 +9,11 @@ use super::{KomodoMcp, McpError, normalize_receipt, parse, select, structured, v
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Input {
-    /// Exact server name or ID, 1 to 128 UTF-8 bytes without controls.
-    #[schemars(
-        length(min = 1, max = 128),
-        pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$")
-    )]
+    /// Exact server name or ID, without control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     server: String,
-    /// Full Docker ID or exact name, 1 to 128 bytes. Names resolve to the current container.
-    #[schemars(length(min = 1, max = 128), pattern(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$"))]
+    /// Full Docker ID or exact name. Names resolve to the current container.
+    #[schemars(length(min = 1), pattern(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$"))]
     container: String,
     /// Override the container's stop signal.
     #[serde(default, deserialize_with = "optional_signal")]
@@ -73,7 +70,7 @@ impl KomodoMcp {
             self.read
                 .servers_inventory(InventoryRequest::Selector(&input.server))
                 .await
-                .map_err(|error| self.api_error(error))?
+                .map_err(|error| Self::api_error(&error))?
                 .items,
             &input.server,
         )?
@@ -84,9 +81,9 @@ impl KomodoMcp {
             .read
             .container(&server, &input.container)
             .await
-            .map_err(|error| self.api_error(error))?;
+            .map_err(|error| Self::api_error(&error))?;
         let id = record.id.filter(|value| full_id(value)).ok_or_else(|| {
-            self.api_error(komodo_api::ApiError::IncompatibleResponse(
+            Self::api_error(&komodo_api::ApiError::IncompatibleResponse(
                 "container inspection: `Id` is not a full container ID".into(),
             ))
         })?;
@@ -108,7 +105,7 @@ impl KomodoMcp {
             .admin()?
             .destroy_container(&server, &id, input.signal, input.time)
             .await
-            .map_err(|error| self.mutation_error(error, &server, "operations_search"))?;
+            .map_err(|error| Self::mutation_error(&error, &server, "operations_search"))?;
         structured(normalize_receipt(receipt, server))
     }
 }

@@ -44,9 +44,8 @@ Include a concrete example where it clarifies the contract. Avoid promotional
 claims or instructions that cannot be run from the documented prerequisites.
 
 The [architecture](docs/architecture.md) explains the crate boundaries.
-The [tool contract](docs/tool-surface.md) defines bounds, sensitivity, and
-mutation semantics. New tools must have typed schemas, bounded responses,
-accurate annotations, and an explicit authorization and reconciliation contract.
+The [tool contract](docs/tool-surface.md) defines limits, sensitivity, and
+mutation semantics. New tools must have typed schemas, accurate annotations, and an explicit authorization and reconciliation contract.
 Do not turn an upstream API into a generic proxy or remove a governed operation
 solely because its data is sensitive.
 

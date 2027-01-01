@@ -32,8 +32,8 @@ the authentication requirements are not.
 
 The gateway sends `Authorization: Bearer …` on every `/mcp` request. It can also
 send `X-MCP-Identity` to identify the user: an Ed25519 JWT with a recognized
-`kid`, the configured issuer and actor, audience `komodo`, and bounded
-timestamps. The Host header must
+`kid`, the configured issuer and actor, audience `komodo`, and an
+unexpired `exp`. The Host header must
 match the server's allowlist. The gateway owns user authentication, tool-level
 authorization, approval, and safe audit storage. Membership in a network is not
 authorization.
@@ -118,8 +118,8 @@ use. Test mutations only against disposable resources. Follow
 never automatically repeat a timed-out write.
 
 An HTTP 403 from `/mcp` indicates a rejected Origin. An HTTP 401 can indicate a Host mismatch, bearer mismatch,
-unverifiable identity token, stale timestamps, or JWKS failure. The server log
-[names the reason](configuration.md#rejected-gateway-logins). Inspect the
+unverifiable identity token, stale timestamps, or JWKS failure. The response and the server log
+[name the reason](configuration.md#rejected-gateway-logins). Inspect the
 configuration names and clock synchronization without logging tokens. A Komodo
 authentication/permission error after a valid MCP call concerns the upstream
 service user. A healthy process does not rule out either problem.

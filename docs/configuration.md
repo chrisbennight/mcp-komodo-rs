@@ -58,9 +58,9 @@ before changing values or deciding to deploy.
 | `KOMODO_MCP_READ_API_SECRET` | Required | Read service-user API secret |
 | `KOMODO_MCP_ADMIN_API_KEY` | Optional | Separate administrative service-user API key; used only for enabled mutations |
 | `KOMODO_MCP_ADMIN_API_SECRET` | Optional | Administrative API secret; supply both admin variables or neither |
-| `KOMODO_MCP_UPSTREAM_TIMEOUT_SECONDS` | `20` | Integer, 1–120 seconds per upstream request |
+| `KOMODO_MCP_UPSTREAM_TIMEOUT_SECONDS` | `20` | Positive integer, seconds per upstream request |
 
-Credential values must contain 1–16384 UTF-8 bytes and no CR or LF. They are
+Credential values must not be empty or contain CR or LF. They are
 preserved exactly, including spaces. HTTPS is supported. Plain HTTP is accepted
 only for loopback/private IP literals, `localhost`, or single-label hosts such
 as `core`. DNS names are classified by spelling, not resolved to prove network
@@ -71,11 +71,11 @@ settings are not used for Komodo or JWKS requests.
 
 | Variable | Default | Contract |
 | --- | --- | --- |
-| `KOMODO_MCP_GATEWAY_BEARER_CURRENT` | Required | 32–16384 UTF-8 bytes, no ASCII whitespace |
-| `KOMODO_MCP_GATEWAY_BEARER_PREVIOUS` | Absent | Optional rotation bearer, same bounds and distinct from current; empty means absent |
+| `KOMODO_MCP_GATEWAY_BEARER_CURRENT` | Required | At least 32 bytes, no ASCII whitespace |
+| `KOMODO_MCP_GATEWAY_BEARER_PREVIOUS` | Absent | Optional rotation bearer, same rules; empty means absent |
 | `KOMODO_MCP_IDENTITY_JWKS_URL` | Optional | Ed25519 JWKS URL, HTTPS or the private/loopback HTTP forms above; no user information, query, or fragment |
 | `KOMODO_MCP_IDENTITY_ISSUER` | Optional | Nonempty exact JWT issuer, trimmed during configuration loading |
-| `KOMODO_MCP_IDENTITY_ACTOR` | Optional | Exact `act.sub`, 1–256 bytes, no control characters or leading/trailing whitespace; never normalized |
+| `KOMODO_MCP_IDENTITY_ACTOR` | Optional | Exact `act.sub`, not empty, no leading/trailing whitespace; never normalized |
 
 The three `KOMODO_MCP_IDENTITY_*` settings allow a gateway to identify the user
 in a signed `X-MCP-Identity` token sent with the shared key. Set all three
@@ -85,11 +85,9 @@ treated as a single caller named `shared-key`, so they share files. A request
 with an invalid `X-MCP-Identity` token is rejected, as is any request with that
 header when the three settings are not set.
 
-JWKS fetches have a fixed three-second timeout, five-minute cache lifetime, and
-64 KiB response limit. Miss-triggered refreshes, including failed fetches, are
-limited to one attempt per thirty seconds. A fetched set remains cached even
-when the requested key is absent; published signing-key rotation is discovered
-on the next permitted refresh. Identity-token timing and claim requirements are in
+JWKS fetches have a three-second timeout and a five-minute cache lifetime, and
+there is at most one fetch per thirty seconds. While fetches fail, the last good
+keys stay valid. A new signing key is found on the next fetch. The checks on identity tokens are in
 [the architecture](architecture.md#request-path). A previous bearer remains
 valid until removed from configuration and the process restarted. Generate
 bearers with a trusted secret manager or platform cryptographic random generator.
@@ -137,10 +135,11 @@ server does not delete them. Each storage request uses the
 | `KOMODO_MCP_PORT` | `8000` | Integer, 1–65535 |
 | `KOMODO_MCP_ALLOWED_HOSTS` | `komodo-mcp,komodo-mcp:8000,localhost,127.0.0.1` | Comma-separated exact HTTP Host values, including a port when sent |
 | `KOMODO_MCP_ALLOWED_ORIGINS` | Empty | Comma-separated allowed Origin values; absent Origin is accepted, any supplied Origin must match |
-| `KOMODO_MCP_REQUEST_TIMEOUT_SECONDS` | `30` | Integer, 1–120 seconds per HTTP request or stdio tool call |
-| `KOMODO_MCP_MAX_CONCURRENT_REQUESTS` | `32` | Integer, 1–256 |
-| `KOMODO_MCP_MAX_BODY_BYTES` | `1048576` | Integer, 1024–4194304 bytes |
-| `KOMODO_MCP_LOG_LEVEL` | `info` | Tracing EnvFilter expression restricted to the `komodo_server::diagnostics` target; cannot enable dependency logs or protocol payloads |
+| `KOMODO_MCP_REQUEST_TIMEOUT_SECONDS` | `30` | Positive integer, seconds per HTTP request or stdio tool call |
+| `KOMODO_MCP_MAX_CONCURRENT_REQUESTS` | `32` | Positive integer |
+| `KOMODO_MCP_MAX_BODY_BYTES` | `4194304` | Positive integer, bytes per HTTP request. The default leaves room for a 2 MiB write, Komodo's own maximum, after JSON escaping |
+| `KOMODO_MCP_MAX_RESPONSE_BYTES` | `16777216` | Positive integer. Largest Komodo response held in memory, and the memory for waiting credential files. Each concurrent request can use several times this much memory |
+| `KOMODO_MCP_LOG_LEVEL` | `info` | Level (`error`, `warn`, `info`, `debug`, `trace`, `off`) or a tracing `EnvFilter` expression such as `info,rmcp=debug` |
 
 An unapproved supplied Origin receives HTTP 403. Missing or invalid gateway
 credentials receive HTTP 401. Host and Origin lists are trimmed, lowercased, and
@@ -150,14 +149,13 @@ normalized list. List values are not wildcards. Optional numeric values use
 their defaults when absent or blank. Most ordinary string settings are trimmed;
 credential values and the identity actor are not.
 
-HTTP diagnostics are JSON on stderr. At `info`, they report listener startup and
-[rejected gateway logins](#rejected-gateway-logins);
-`debug` and `trace` additionally report HTTP completion status and duration.
-Only the dedicated diagnostic target is eligible for output. Filter directives
-such as `rmcp=trace` cannot enable SDK messages, request URLs or headers, tool
-arguments, or upstream/result content. `off` disables diagnostics. Stdio installs
-no diagnostic subscriber and reserves stdout for protocol responses. An
-invalid filter expression stops startup with an error naming `KOMODO_MCP_LOG_LEVEL`.
+Logs are JSON on stderr, in HTTP and stdio mode. They are filtered by level only
+and include events from the libraries. At `info`, they report listener startup,
+gateway logins, and failed tool calls with their cause. `debug` and `trace` add
+HTTP status and duration, and can include tool arguments, results, and the values
+in them, so restrict who can read them. The server does not log its own keys.
+Stdout is reserved for protocol responses in stdio mode. An invalid filter
+expression stops startup with an error naming `KOMODO_MCP_LOG_LEVEL`.
 
 The HTTP request deadline starts at admission, before identity verification and
 body parsing, and covers resource resolution, read retries, and tool execution.
@@ -192,29 +190,28 @@ Authentik token, when present.
 
 Each `/mcp` request that fails authentication, including a native file-transfer
 authorization, writes one warning: `gateway login rejected:` followed by a reason
-below, for the first check that failed. The event contains no request values. The
-HTTP response gives no reason beyond the separate 403 for an unapproved Origin.
+below, for the first check that failed. The HTTP response body contains the same
+reason.
 
 | Reason | What to check |
 | --- | --- |
 | `host is not allowed` | `KOMODO_MCP_ALLOWED_HOSTS` |
 | `origin is not allowed` | `KOMODO_MCP_ALLOWED_ORIGINS` |
 | `gateway bearer is missing or wrong` | `KOMODO_MCP_GATEWAY_BEARER_CURRENT` and the bearer the gateway sends |
-| `identity key server is unavailable` | `KOMODO_MCP_IDENTITY_JWKS_URL` is reachable and returns a valid key set |
-| `identity signing key is unavailable` | The key set contains the gateway's signing key. This also appears for up to thirty seconds after a failed key fetch |
+| `identity key server is unavailable` | `KOMODO_MCP_IDENTITY_JWKS_URL` is reachable and returns a valid key set. The message includes the cause |
+| `the key server does not list the identity signing key` | The key set contains the gateway's signing key. A new key can take up to thirty seconds to be found |
 | `identity token has expired` | Clocks on both hosts, and the gateway's token lifetime |
 | `identity token has the wrong issuer` | `KOMODO_MCP_IDENTITY_ISSUER` |
 | `identity token has the wrong audience` | The gateway issues tokens for `komodo` |
 | `identity token has the wrong actor` | `KOMODO_MCP_IDENTITY_ACTOR` |
-| `identity token is invalid` | Token format, signature, and [claim and timing limits](architecture.md#request-path) |
+| `identity token is invalid` | Token format, signature, and [claims and times](architecture.md#request-path). The message includes the cause |
 
 ## Command-line modes
 
 Mode flags are mutually exclusive:
 
-- `--stdio` serves the selected local profile over stdin/stdout. Frames are limited
-  to 64 KiB, with at most 32 pending requests. Initialization and output each
-  have a 30-second deadline. See [stdio limits](quickstart.md#limits-and-failures).
+- `--stdio` serves the selected local profile over stdin/stdout.
+  Initialization and output each have a 30-second deadline. See [stdio limits](quickstart.md#limits-and-failures).
 - `--emit-tools-json` prints the full standard MCP `tools/list` catalog without
   loading runtime credentials. Add `--tool-profile` to inspect the selected
   capability catalog. It includes schemas and annotations.

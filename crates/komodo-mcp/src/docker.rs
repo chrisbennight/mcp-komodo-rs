@@ -1,8 +1,7 @@
 //! Server-scoped Docker reads independent of stack placement.
 use super::{
-    CollectionPage, CollectionWindow, KomodoMcp, MAX_QUERY_BYTES, MAX_SELECTOR_BYTES, McpError,
-    Projection, collection_page, files::FileValue, parse, select, structured, validate_query,
-    validate_selector,
+    CollectionPage, CollectionWindow, KomodoMcp, McpError, Projection, collection_page,
+    files::FileValue, parse, select, structured, validate_query, validate_selector,
 };
 use komodo_api::{
     ApiError,
@@ -15,8 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-pub(super) const MAX_INSPECTIONS: usize = 32;
-const PROJECT_PAGE_BYTES: usize = 512 * 1024;
+pub(super) const DEFAULT_INSPECTIONS: usize = 32;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -25,24 +23,18 @@ pub(super) struct ContainerSearch {
     #[serde(default)]
     projection: Projection,
     /// Exact server name or ID.
-    /// Must be 1 to 128 UTF-8 bytes without controls.
-    #[schemars(
-        length(min = 1, max = MAX_SELECTOR_BYTES),
-        pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$")
-    )]
+    /// Must not be empty or contain control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     server: String,
     /// Exact com.docker.compose.project label. Includes all projects if omitted.
-    /// Must be 1 to 128 UTF-8 bytes without controls.
-    #[schemars(
-        length(min = 1, max = MAX_SELECTOR_BYTES),
-        pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$")
-    )]
+    /// Must not be empty or contain control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     compose_project: Option<String>,
     /// Return only running containers when false. Defaults to true.
     include_stopped: Option<bool>,
     /// ASCII case-insensitive match on name or ID.
-    /// At most 128 UTF-8 bytes before trimming, without controls.
-    #[schemars(length(max = MAX_QUERY_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    /// No control characters.
+    #[schemars(pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     query: Option<String>,
     #[serde(default)]
     window: CollectionWindow,
@@ -51,15 +43,12 @@ pub(super) struct ContainerSearch {
 #[serde(deny_unknown_fields)]
 pub(super) struct VolumeSearch {
     /// Exact server name or ID.
-    /// Must be 1 to 128 UTF-8 bytes without controls.
-    #[schemars(
-        length(min = 1, max = MAX_SELECTOR_BYTES),
-        pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$")
-    )]
+    /// Must not be empty or contain control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     server: String,
     /// ASCII case-insensitive match on volume name.
-    /// At most 128 UTF-8 bytes before trimming, without controls.
-    #[schemars(length(max = MAX_QUERY_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    /// No control characters.
+    #[schemars(pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     query: Option<String>,
     #[serde(default)]
     window: CollectionWindow,
@@ -68,36 +57,24 @@ pub(super) struct VolumeSearch {
 #[serde(deny_unknown_fields)]
 pub(super) struct ContainerInspect {
     /// Exact server name or ID.
-    /// Must be 1 to 128 UTF-8 bytes without controls.
-    #[schemars(
-        length(min = 1, max = MAX_SELECTOR_BYTES),
-        pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$")
-    )]
+    /// Must not be empty or contain control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     server: String,
     /// Docker name or ID. Prefer the full ID to check a previously observed container.
-    /// Must be 1 to 128 UTF-8 bytes without controls.
-    #[schemars(
-        length(min = 1, max = MAX_SELECTOR_BYTES),
-        pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$")
-    )]
+    /// Must not be empty or contain control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     container: String,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct VolumeRead {
     /// Exact server name or ID.
-    /// Must be 1 to 128 UTF-8 bytes without controls.
-    #[schemars(
-        length(min = 1, max = MAX_SELECTOR_BYTES),
-        pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$")
-    )]
+    /// Must not be empty or contain control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     server: String,
     /// Docker volume name.
-    /// Must be 1 to 128 UTF-8 bytes without controls.
-    #[schemars(
-        length(min = 1, max = MAX_SELECTOR_BYTES),
-        pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$")
-    )]
+    /// Must not be empty or contain control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     volume: String,
 }
 
@@ -145,12 +122,11 @@ enum InspectionError {
 }
 
 impl InspectionError {
-    // Publish diagnostic files only when we include the row on this page.
-    fn into_row(self, handler: &KomodoMcp, item: ContainerListItem) -> Unresolved {
+    fn into_row(self, item: ContainerListItem) -> Unresolved {
         let (reason, inspected_id, upstream) = match self {
             Self::Identity(reason, id) => (reason.to_owned(), id, None),
             Self::Upstream(failure) => {
-                let error = handler.api_error(failure);
+                let error = KomodoMcp::api_error(&failure);
                 let upstream = error
                     .data
                     .and_then(|mut data| serde_json::from_value(data["upstream"].take()).ok());
@@ -186,7 +162,7 @@ pub(super) struct VolumeOutput {
 struct Credentials {
     /// Original driver options and service credential entries, available through native files.
     file: Option<FileValue>,
-    unavailable: Option<&'static str>,
+    unavailable: Option<String>,
 }
 
 fn inventory<T>(
@@ -216,18 +192,11 @@ fn project_container(item: &mut ContainerListItem, projection: Projection) {
     }
 }
 
-fn row_size(row: &impl Serialize) -> Result<usize, McpError> {
-    serde_json::to_vec(row)
-        .map(|bytes| bytes.len())
-        .map_err(|_| McpError::internal_error("failed to serialize container row", None))
-}
-
 impl KomodoMcp {
-    /// Share label inspection capacity across requests, including when ingress
-    /// allows fewer concurrent requests than the default.
+    /// Set how many label inspections may run at once across all requests.
     #[must_use]
     pub fn with_inspection_limit(mut self, limit: usize) -> Self {
-        self.inspections = tokio::sync::Semaphore::new(limit.clamp(1, MAX_INSPECTIONS)).into();
+        self.inspections = tokio::sync::Semaphore::new(limit.max(1)).into();
         self
     }
 
@@ -237,7 +206,7 @@ impl KomodoMcp {
             self.read
                 .servers_inventory(InventoryRequest::Selector(selector))
                 .await
-                .map_err(|e| self.api_error(e))?
+                .map_err(|e| Self::api_error(&e))?
                 .items,
             selector,
         )?;
@@ -263,7 +232,7 @@ impl KomodoMcp {
             .read
             .containers(&server.id)
             .await
-            .map_err(|e| self.api_error(e))?;
+            .map_err(|e| Self::api_error(&e))?;
         let observed = items.len();
         items.retain(|item| {
             (input.include_stopped.unwrap_or(true) || item.state == "running")
@@ -276,54 +245,30 @@ impl KomodoMcp {
                 })
         });
         items.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-        let mut window = input.window;
-        if input.compose_project.is_some() {
-            // Core omits list labels. Bound the extra direct reads without losing continuation.
-            window.limit = window.limit.min(8);
-        }
-        let mut page = inventory(server, items, window, observed);
+        let mut page = inventory(server, items, input.window, observed);
         let mut unresolved = Vec::new();
         if let Some(project) = input.compose_project {
             let server = &page.server.id;
-            let mut candidates = std::mem::take(&mut page.items).into_iter();
-            let inspect = |candidate: Option<ContainerListItem>| async move {
-                let mut item = candidate?;
-                let result = self.inspect_labels(server, &mut item).await;
-                Some((item, result))
-            };
-            let mut bytes = 0;
-            let mut offset = window.offset as usize;
-            'pairs: while let Some(first) = candidates.next() {
-                // Join in pairs without detached tasks. Dropping the request
-                // cancels both reads and releases their permits.
-                let (a, b) = tokio::join!(inspect(Some(first)), inspect(candidates.next()));
-                for (mut item, result) in [a, b].into_iter().flatten() {
-                    offset += 1;
-                    if let Err(error) = result {
-                        let row = error.into_row(self, item);
-                        bytes += row_size(&row)?;
-                        unresolved.push(row);
-                    } else if item
-                        .labels
-                        .as_ref()
-                        .and_then(|labels| labels.get("com.docker.compose.project"))
-                        == Some(&project)
-                    {
-                        project_container(&mut item, input.projection);
-                        bytes += row_size(&item)?;
-                        page.items.push(item);
-                    }
-                    // Include the crossing row so even one large record makes progress.
-                    if bytes >= PROJECT_PAGE_BYTES
-                        && page
-                            .items_page
-                            .total_observed
-                            .is_some_and(|total| offset < total)
-                    {
-                        page.items_page.next_offset = Some(offset);
-                        page.items_page.truncated = true;
-                        break 'pairs;
-                    }
+            // Core omits list labels, so read each candidate. The shared permits
+            // bound how many reads run at once; dropping the request cancels them.
+            let candidates = std::mem::take(&mut page.items);
+            let inspected =
+                futures_util::future::join_all(candidates.into_iter().map(|mut item| async move {
+                    let result = self.inspect_labels(server, &mut item).await;
+                    (item, result)
+                }))
+                .await;
+            for (mut item, result) in inspected {
+                if let Err(error) = result {
+                    unresolved.push(error.into_row(item));
+                } else if item
+                    .labels
+                    .as_ref()
+                    .and_then(|labels| labels.get("com.docker.compose.project"))
+                    == Some(&project)
+                {
+                    project_container(&mut item, input.projection);
+                    page.items.push(item);
                 }
             }
             page.items_page.returned = page.items.len();
@@ -397,7 +342,7 @@ impl KomodoMcp {
             .read
             .volumes(&server.id)
             .await
-            .map_err(|e| self.api_error(e))?;
+            .map_err(|e| Self::api_error(&e))?;
         let observed = items.len();
         if let Some(q) = query {
             items.retain(|item| item.name.to_ascii_lowercase().contains(&q));
@@ -417,7 +362,7 @@ impl KomodoMcp {
             .read
             .container(&server.id, &input.container)
             .await
-            .map_err(|e| self.api_error(e))?;
+            .map_err(|e| Self::api_error(&e))?;
         let mut literals = serde_json::Map::new();
         if let Some(env) = container
             .config
@@ -472,7 +417,7 @@ impl KomodoMcp {
             .read
             .volume(&server.id, &input.volume)
             .await
-            .map_err(|e| self.api_error(e))?;
+            .map_err(|e| Self::api_error(&e))?;
         let mut literals = serde_json::Map::new();
         if let Some(options) = &mut volume.options {
             project_options(options, "Options", &mut literals);
@@ -502,10 +447,10 @@ impl KomodoMcp {
                 Zeroizing::new(bytes),
             ) {
                 Ok(file) => (Some(file), None),
-                Err(_) => (None, Some("native file capacity unavailable")),
+                Err(error) => (None, Some(error.message.into_owned())),
             }
         } else {
-            (None, Some("native file transfer required"))
+            (None, Some("native file transfer required".to_owned()))
         };
         Ok(Some(Credentials { file, unavailable }))
     }

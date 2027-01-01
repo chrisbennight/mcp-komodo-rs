@@ -345,7 +345,7 @@ async fn unusable_uploads_are_refused_before_any_write() {
     let missing = fixture.call("person", "prepare_upload", json!({})).await;
     let missing = missing["result"]["structuredContent"]["file"].clone();
     let large = fixture
-        .upload("person", vec![b'x'; crate::s3::MAX_UPLOAD_BYTES + 1])
+        .upload("person", vec![b'x'; komodo_mcp::MAX_FILE_BYTES + 1])
         .await;
     let binary = fixture.upload("person", vec![0xff]).await;
     for (arguments, reason) in [
@@ -513,7 +513,8 @@ async fn a_failed_delivery_keeps_the_credential_file() {
         let failed = fixture
             .call("person", "prepare_download", request.clone())
             .await;
-        assert_eq!(failed["error"]["message"], "file storage upload failed");
+        let message = failed["error"]["message"].as_str().unwrap();
+        assert!(message.contains("Connection refused"), "{message}");
     }
 }
 

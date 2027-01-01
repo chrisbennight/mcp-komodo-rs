@@ -17,7 +17,11 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use http_body::{Frame, SizeHint};
-use komodo_mcp::files::{CredentialFiles, FileValue};
+use komodo_api::errors::causes;
+use komodo_mcp::{
+    MAX_FILE_BYTES,
+    files::{CredentialFiles, FileValue},
+};
 use rmcp::{ErrorData, model::MetaObject};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -27,13 +31,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::Url;
 use zeroize::Zeroizing;
 
+use crate::lifecycle::refuse;
+
 const URI_PREFIX: &str = "mcp-file://komodo/";
 const HTTP_PREFIX: &str = "/file-transfers/";
-const MAX_UPLOAD_BYTES: usize = 256 * 1024;
-const MAX_ENTRIES: usize = 64;
-const MAX_STORED_BYTES: usize = 16 * 1024 * 1024;
-/// One original may use the whole store, so no result loses it by size alone.
-const MAX_DOWNLOAD_BYTES: usize = MAX_STORED_BYTES;
 const FILE_TTL: Duration = Duration::from_mins(5);
 const GRANT_TTL: Duration = Duration::from_mins(1);
 
@@ -91,11 +92,12 @@ pub(crate) struct TransferFiles {
     capacity: Arc<Semaphore>,
 }
 
-impl Default for TransferFiles {
-    fn default() -> Self {
+impl TransferFiles {
+    /// Keep at most this many bytes of waiting files in memory.
+    pub(crate) fn new(capacity: usize) -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
-            capacity: Arc::new(Semaphore::new(MAX_STORED_BYTES)),
+            capacity: Arc::new(Semaphore::new(capacity.min(Semaphore::MAX_PERMITS))),
         }
     }
 }
@@ -183,8 +185,9 @@ impl HttpBody for DownloadBody {
 
 pub(crate) fn random_id() -> Result<String, ErrorData> {
     let mut bytes = [0_u8; 32];
-    getrandom::fill(&mut bytes)
-        .map_err(|_| ErrorData::internal_error("file authorization entropy unavailable", None))?;
+    getrandom::fill(&mut bytes).map_err(|error| {
+        ErrorData::internal_error(format!("no random bytes for a file id: {error}"), None)
+    })?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
@@ -195,16 +198,6 @@ fn unavailable() -> ErrorData {
 fn prune(entries: &mut HashMap<String, Entry>) {
     let now = Instant::now();
     entries.retain(|_, entry| entry.expires > now);
-}
-
-fn admit(entries: &HashMap<String, Entry>) -> Result<(), ErrorData> {
-    if entries.len() >= MAX_ENTRIES {
-        return Err(ErrorData::internal_error(
-            "credential transfer capacity unavailable",
-            None,
-        ));
-    }
-    Ok(())
 }
 
 fn file_id(uri: &str) -> Result<&str, ErrorData> {
@@ -228,7 +221,7 @@ fn descriptor(base: &Url, id: &str, direction: Direction) -> Result<(Grant, Valu
     };
     let url = base
         .join(&format!("{HTTP_PREFIX}{id}"))
-        .map_err(|_| ErrorData::internal_error("file transfer URL unavailable", None))?;
+        .map_err(|error| ErrorData::internal_error(format!("file transfer URL: {error}"), None))?;
     let descriptor = json!({
         "transport":"http", "method":if direction == Direction::Upload {"PUT"} else {"GET"},
         "url":url.as_str(), "headers":{"Authorization":format!("Bearer {}", token.as_str())}
@@ -250,13 +243,19 @@ pub(crate) fn supports_http(meta: &MetaObject, direction: &str) -> bool {
 
 impl TransferFiles {
     fn store_bytes(&self, bytes: Zeroizing<Vec<u8>>) -> Result<Arc<StoredBytes>, ErrorData> {
-        let amount = u32::try_from(bytes.len()).expect("bounded credential transfer size");
-        let capacity = self
-            .capacity
-            .clone()
-            .try_acquire_many_owned(amount)
-            .map_err(|_| {
-                ErrorData::internal_error("credential transfer capacity unavailable", None)
+        let capacity = u32::try_from(bytes.len())
+            .ok()
+            .and_then(|amount| {
+                let capacity = Arc::clone(&self.capacity);
+                capacity.try_acquire_many_owned(amount).ok()
+            })
+            .ok_or_else(|| {
+                let message = format!(
+                    "no memory for a credential file of {} bytes: {} bytes are free (KOMODO_MCP_MAX_RESPONSE_BYTES)",
+                    bytes.len(),
+                    self.capacity.available_permits()
+                );
+                ErrorData::internal_error(message, None)
             })?;
         Ok(Arc::new(StoredBytes {
             bytes,
@@ -326,23 +325,6 @@ impl TransferFiles {
         params: UploadParams,
         base: &Url,
     ) -> Result<Value, ErrorData> {
-        if params
-            .size
-            .is_some_and(|size| size > MAX_UPLOAD_BYTES as u64)
-            || params
-                .name
-                .as_ref()
-                .is_some_and(|v| v.len() > 255 || v.chars().any(char::is_control))
-            || params
-                .mime_type
-                .as_ref()
-                .is_some_and(|v| v.len() > 255 || v.chars().any(char::is_control))
-        {
-            return Err(ErrorData::invalid_params(
-                "credential upload metadata exceeds its bounds",
-                None,
-            ));
-        }
         let expected_digest = params
             .digest
             .map(|digest| {
@@ -373,7 +355,6 @@ impl TransferFiles {
             .lock()
             .expect("credential transfer registry poisoned");
         prune(&mut entries);
-        admit(&entries)?;
         if entries.contains_key(&id) {
             return Err(ErrorData::internal_error("file identifier collision", None));
         }
@@ -425,12 +406,6 @@ impl TransferFiles {
             .get_mut(id)
             .filter(|entry| entry.bytes.is_none() && valid_grant(entry, token, Direction::Upload))
             .ok_or_else(unavailable)?;
-        if bytes.len() > MAX_UPLOAD_BYTES {
-            return Err(ErrorData::invalid_params(
-                "credential upload exceeds its byte capacity",
-                None,
-            ));
-        }
         if entry
             .expected_size
             .is_some_and(|size| size != bytes.len() as u64)
@@ -491,12 +466,6 @@ impl CredentialFiles for TransferFiles {
         mime_type: &'static str,
         bytes: Zeroizing<Vec<u8>>,
     ) -> Result<FileValue, ErrorData> {
-        if bytes.len() > MAX_DOWNLOAD_BYTES {
-            return Err(ErrorData::internal_error(
-                "credential download exceeds its byte bound",
-                None,
-            ));
-        }
         let id = random_id()?;
         let file = FileValue {
             uri: format!("{URI_PREFIX}{id}"),
@@ -510,7 +479,6 @@ impl CredentialFiles for TransferFiles {
             .lock()
             .expect("credential transfer registry poisoned");
         prune(&mut entries);
-        admit(&entries)?;
         let bytes = self.store_bytes(bytes)?;
         if entries.contains_key(&id) {
             return Err(ErrorData::internal_error("file identifier collision", None));
@@ -578,7 +546,10 @@ pub(crate) async fn authenticate_transfer(
             && files.admits_grant(id, token, direction)
     });
     if !valid {
-        return StatusCode::UNAUTHORIZED.into_response();
+        return refuse(
+            StatusCode::UNAUTHORIZED,
+            "the file link is unknown, expired or already used",
+        );
     }
     next.run(request).await
 }
@@ -589,20 +560,21 @@ pub(crate) async fn upload_http(
     request: Request,
 ) -> Response {
     let Some(budget) = crate::lifecycle::request_budget(&request) else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, "the request has ended");
     };
     let Some(token) = bearer(&request).map(|v| Zeroizing::new(v.to_owned())) else {
-        return StatusCode::UNAUTHORIZED.into_response();
+        return refuse(StatusCode::UNAUTHORIZED, "the file link has no bearer");
     };
-    let Ok(bytes) = to_bytes(request.into_body(), MAX_UPLOAD_BYTES).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let bytes = match to_bytes(request.into_body(), MAX_FILE_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(error) => return refuse(StatusCode::PAYLOAD_TOO_LARGE, causes(&error)),
     };
     if budget.check().is_err() {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, "the request has ended");
     }
     match files.upload(&id, &token, bytes.to_vec()) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(_) => StatusCode::BAD_REQUEST.into_response(),
+        Err(error) => refuse(StatusCode::BAD_REQUEST, error.message),
     }
 }
 
@@ -612,10 +584,10 @@ pub(crate) async fn download_http(
     request: Request,
 ) -> Response {
     if crate::lifecycle::request_budget(&request).is_none_or(|budget| budget.check().is_err()) {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, "the request has ended");
     }
     let Some(token) = bearer(&request) else {
-        return StatusCode::UNAUTHORIZED.into_response();
+        return refuse(StatusCode::UNAUTHORIZED, "the file link has no bearer");
     };
     match files.download(&id, token) {
         Ok(stored) => (
@@ -626,7 +598,7 @@ pub(crate) async fn download_http(
             Body::new(DownloadBody { stored, offset: 0 }),
         )
             .into_response(),
-        Err(_) => StatusCode::BAD_REQUEST.into_response(),
+        Err(error) => refuse(StatusCode::BAD_REQUEST, error.message),
     }
 }
 
@@ -653,8 +625,9 @@ mod tests {
 
     #[test]
     fn pending_downloads_keep_their_byte_capacity_after_leaving_the_registry() {
-        const SHARE: usize = MAX_STORED_BYTES / 8;
-        let files = TransferFiles::default();
+        const CAPACITY: usize = 64;
+        const SHARE: usize = CAPACITY / 8;
+        let files = TransferFiles::new(64);
         let file = files
             .publish(
                 "alice",
@@ -680,8 +653,8 @@ mod tests {
             )
             .unwrap();
         assert!(files.entries.lock().unwrap().is_empty());
-        assert_eq!(files.capacity.available_permits(), MAX_STORED_BYTES - SHARE);
-        for _ in 1..MAX_STORED_BYTES / SHARE {
+        assert_eq!(files.capacity.available_permits(), CAPACITY - SHARE);
+        for _ in 1..CAPACITY / SHARE {
             files
                 .publish(
                     "alice",
@@ -719,7 +692,7 @@ mod tests {
 
     #[test]
     fn completed_upload_is_owned_and_consumed_once() {
-        let files = TransferFiles::default();
+        let files = TransferFiles::new(64);
         let bytes = b"fixture-token";
         let params = serde_json::from_value(json!({"size":bytes.len(),"digest":{
             "algorithm":"sha-256","value":URL_SAFE_NO_PAD.encode(Sha256::digest(bytes))
@@ -741,7 +714,7 @@ mod tests {
 
     #[test]
     fn downloads_require_owner_bound_fresh_directional_grants() {
-        let files = TransferFiles::default();
+        let files = TransferFiles::new(64);
         let file = files
             .publish(
                 "alice",
@@ -777,7 +750,7 @@ mod tests {
 
     #[test]
     fn expired_files_and_grants_cannot_transfer_or_consume_bytes() {
-        let files = TransferFiles::default();
+        let files = TransferFiles::new(64);
         let upload = files
             .authorize_upload("alice", serde_json::from_value(json!({})).unwrap(), &base())
             .unwrap();
@@ -830,46 +803,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn resource_bounds_apply_to_metadata_bytes_and_registry_capacity() {
-        let files = TransferFiles::default();
-        for params in [
-            json!({"size":MAX_UPLOAD_BYTES+1}),
-            json!({"name":"x".repeat(256)}),
-            json!({"digest":{"algorithm":"md5","value":"ignored"}}),
-        ] {
-            assert!(
-                files
-                    .authorize_upload("alice", serde_json::from_value(params).unwrap(), &base())
-                    .is_err()
-            );
-        }
-        assert!(
-            files
-                .publish(
-                    "alice",
-                    "token",
-                    "text/plain",
-                    Zeroizing::new(vec![0; MAX_DOWNLOAD_BYTES + 1])
-                )
-                .is_err()
-        );
-        for _ in 0..MAX_ENTRIES {
-            files
-                .authorize_upload("alice", serde_json::from_value(json!({})).unwrap(), &base())
-                .unwrap();
-        }
-        assert!(
-            files
-                .authorize_upload("alice", serde_json::from_value(json!({})).unwrap(), &base())
-                .is_err()
-        );
-        assert!(file_id("mcp-file://komodo/../../other").is_err());
-    }
-
     #[tokio::test]
     async fn shutdown_erases_pending_bytes() {
-        let files = TransferFiles::default();
+        let files = TransferFiles::new(64);
         files
             .publish("alice", "token", "text/plain", Zeroizing::new(vec![1]))
             .unwrap();

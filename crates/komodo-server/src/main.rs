@@ -9,16 +9,15 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use komodo_api::{Client, KomodoApi};
 use komodo_mcp::{KomodoMcp, ToolProfile};
-use komodo_server::{
-    config::Settings, diagnostics, gateway_manifest_for_profile, server::build_router,
-};
+use komodo_server::{config::Settings, gateway_manifest_for_profile, server::build_router};
 use rmcp::ServiceExt;
 use tokio::{net::TcpListener, signal};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
+use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
-#[command(version, about = "Security-bounded Komodo MCP server")]
+#[command(version, about = "Komodo MCP server")]
 #[allow(
     clippy::struct_excessive_bools,
     reason = "Clap models mutually exclusive command-line flags as booleans"
@@ -87,22 +86,27 @@ async fn run() -> Result<()> {
         ToolProfile::Operations | ToolProfile::Full => Settings::from_env(),
     }
     .context("invalid server configuration")?;
-    diagnostics::init(&settings.log_level)
-        .map_err(|_| anyhow::anyhow!("invalid log filter in KOMODO_MCP_LOG_LEVEL"))?;
+    init_logging(&settings.log_level)?;
 
-    let read: Arc<dyn KomodoApi> = Arc::new(Client::new(
-        settings.upstream_url.clone(),
-        settings.read_credentials.clone(),
-        settings.upstream_timeout,
-    )?);
+    let read: Arc<dyn KomodoApi> = Arc::new(
+        Client::new(
+            settings.upstream_url.clone(),
+            settings.read_credentials.clone(),
+            settings.upstream_timeout,
+        )?
+        .with_maximum_response_bytes(settings.max_response_bytes),
+    );
     let handler = match &settings.admin_credentials {
         Some(credentials) => KomodoMcp::new(
             read,
-            Arc::new(Client::new(
-                settings.upstream_url.clone(),
-                credentials.clone(),
-                settings.upstream_timeout,
-            )?),
+            Arc::new(
+                Client::new(
+                    settings.upstream_url.clone(),
+                    credentials.clone(),
+                    settings.upstream_timeout,
+                )?
+                .with_maximum_response_bytes(settings.max_response_bytes),
+            ),
         ),
         None => KomodoMcp::read_only(read),
     }
@@ -111,7 +115,7 @@ async fn run() -> Result<()> {
     let router = build_router(&settings, handler, &cancellation)?;
     let address = listener_address(&settings.host, settings.port)?;
     let listener = TcpListener::bind(address).await.context("bind listener")?;
-    info!(target: diagnostics::TARGET, "Komodo MCP listening");
+    info!("Komodo MCP listening");
     let server = axum::serve(listener, router)
         .with_graceful_shutdown(cancellation.clone().cancelled_owned())
         .into_future();
@@ -129,14 +133,27 @@ async fn run() -> Result<()> {
     }
 }
 
+/// Write JSON logs to stderr. Standard output belongs to MCP in stdio mode.
+fn init_logging(filter: &str) -> Result<()> {
+    let filter = EnvFilter::try_new(filter)
+        .with_context(|| format!("invalid log filter in KOMODO_MCP_LOG_LEVEL: {filter}"))?;
+    tracing_subscriber::fmt()
+        .json()
+        .with_writer(std::io::stderr)
+        .with_env_filter(filter)
+        .init();
+    Ok(())
+}
+
 async fn serve_stdio(profile: ToolProfile) -> Result<()> {
     let settings = komodo_server::config::ReadSettings::from_env()
-        .map_err(|_| anyhow::anyhow!("invalid upstream connection configuration"))?;
+        .context("invalid upstream connection configuration")?;
+    init_logging(&settings.log_level)?;
     let administrative_credentials = match profile {
         ToolProfile::Status | ToolProfile::ReadOnly => None,
         ToolProfile::Operations | ToolProfile::Full => {
             komodo_server::config::administrative_credentials_from_env()
-                .map_err(|_| anyhow::anyhow!("invalid administrative credential configuration"))?
+                .context("invalid administrative credential configuration")?
         }
     };
     let upstream_url = settings.upstream_url.clone();
@@ -146,34 +163,29 @@ async fn serve_stdio(profile: ToolProfile) -> Result<()> {
             settings.credentials,
             settings.upstream_timeout,
         )
-        .map_err(|_| anyhow::anyhow!("invalid upstream configuration"))?,
+        .context("invalid upstream configuration")?
+        .with_maximum_response_bytes(settings.max_response_bytes),
     );
     let handler = match administrative_credentials {
         Some(credentials) => KomodoMcp::new(
             read,
             Arc::new(
-                Client::new(upstream_url, credentials, settings.upstream_timeout).map_err(
-                    |_| anyhow::anyhow!("invalid administrative upstream configuration"),
-                )?,
+                Client::new(upstream_url, credentials, settings.upstream_timeout)
+                    .context("invalid administrative upstream configuration")?
+                    .with_maximum_response_bytes(settings.max_response_bytes),
             ),
         ),
         None => KomodoMcp::read_only(read),
     }
     .with_tool_profile(profile)
     .with_call_timeout(settings.request_timeout);
-    // No tracing subscriber is installed: SDK diagnostics may include peer input.
-    // stdout belongs exclusively to the MCP protocol in this mode.
-    let transport =
-        komodo_server::stdio::BoundedStdio::new(tokio::io::stdin(), tokio::io::stdout());
+    let transport = komodo_server::stdio::Stdio::new(tokio::io::stdin(), tokio::io::stdout());
     let service =
         tokio::time::timeout(std::time::Duration::from_secs(30), handler.serve(transport))
             .await
-            .map_err(|_| anyhow::anyhow!("MCP initialization timed out"))?
-            .map_err(|_| anyhow::anyhow!("MCP initialization failed"))?;
-    service
-        .waiting()
-        .await
-        .map_err(|_| anyhow::anyhow!("MCP service failed"))?;
+            .context("MCP initialization timed out")?
+            .context("MCP initialization failed")?;
+    service.waiting().await.context("MCP service failed")?;
     Ok(())
 }
 

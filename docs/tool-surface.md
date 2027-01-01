@@ -57,33 +57,32 @@ Follow `nextOffset` within that page before `nextPage`, resetting offset to zero
 when advancing. Local substring matching can produce an empty page that still
 has `nextPage`; follow it to continue the search. Core 2.1 uses its legacy
 complete-inventory request on page zero and explicitly rejects nonzero pages.
-Every response has a 16 MiB body bound. A larger one is refused, not truncated.
-Resource pages never advertise an offset beyond 10000. `truncated: true` means
-matching items remain beyond that supported local range; narrow the query.
+A Komodo response larger than
+[`KOMODO_MCP_MAX_RESPONSE_BYTES`](configuration.md#listener-and-request-limits)
+(16 MiB by default) is refused, not truncated.
 `operations_search` accepts the upstream unsigned page index and fetches one
-bounded page per request, without imposing a history horizon. Searches return `nextOffset` for
+page per request. Searches return `nextOffset` for
 remaining matches within the same page; follow it before `nextPage`, then reset
 offset to zero when changing pages. Page contents can change as new operations
 arrive, so these cursors are not snapshot guarantees. `operations_status`
 resolves one operation by its stable id rather than a moving page (its former
 `page` argument is accepted but ignored for one release). `stacks_diagnostics`
-returns bounded operational signals — state, Docker status text, missing Compose
+returns operational signals — state, Docker status text, missing Compose
 file paths, and per-service image and update flags, with 250 entries per collection
-by default. Content reads return bounded configuration, Compose, environment,
+by default. Content reads return configuration, Compose, environment,
 commands, and logs as reported by Core. Custom webhook tokens use native
 file transfer outside model context; a stack that inherits
 its webhook secret reports `source: "inherited"` with `valueAvailable: false` and
-never fetches the shared value. `stacks_logs_tail` accepts 1-5000 lines and up to
-50 named services. Upstream response bodies are streamed into a two-mebibyte
-maximum before deserialization. Named typed models represent supported Core
+never fetches the shared value. `stacks_logs_tail` accepts 1-5000 lines, the
+maximum documented by Core. Named typed models represent supported Core
 facts; normalization does not discard addresses, public keys, identity,
 or repository provenance based on presumed sensitivity.
 
 The typed configuration and content writes send only the fields they set through
 Komodo's partial `UpdateStack` (or `WriteStackFileContents`) — no read-modify-
-write and no arbitrary JSON — validate their complete bounded input before the
+write and no arbitrary JSON — validate their complete input before the
 upstream call, and are never retried. They return the target, the applied field
-names, and any reconciliation id, never the submitted contents or secret.
+names, and any reconciliation id, without the submitted contents or secret.
 Komodo may retain submitted configuration or credentials in its own traces or
 operation history. Tool descriptions disclose this upstream behavior.
 
@@ -91,8 +90,7 @@ Generic create/update/delete is absent. Governed configuration changes use
 narrow partial-update tools rather than read-modify-write over full resource
 objects. Ordinary metadata and content remain available through typed reads;
 the operator governs their disclosure. Literal credential values use native
-file transfer outside model context and must never appear in MCP diagnostics or
-approval records. See [the decisions](../DECISIONS.md) and the contracts below.
+file transfer outside model context. See [the decisions](../DECISIONS.md) and the contracts below.
 
 ## Read contract
 
@@ -118,19 +116,16 @@ they retain outcome, target, initiating identity, timestamps, and version/commit
 metadata. Summary operation reads do not parse history or publish native history
 files. Request detail by stable id to retrieve the omitted facts and governed
 original files. Projection is a caller-selected response size, not disclosure
-policy; it does not change gateway authorization or the upstream body bound.
+policy; it does not change gateway authorization or the upstream response limit.
 
 `servers_containers_search` and `servers_volumes_search` select one `server` by
 exact name or ID. An optional `query` matches names or container IDs ignoring ASCII
 case. Containers include stopped instances by default. Set `include_stopped` to
 false for running containers only. Set `compose_project` for an exact match on
 the Docker label `com.docker.compose.project`. Core 2.3.3 omits list labels, so
-project searches inspect missing labels two at a time for up to eight candidates
-per page. Searches share 32 inspection slots, or fewer when the HTTP concurrency
-limit is lower. Project pages stop after the matching rows and unresolved
-diagnostics reach 512 KiB of JSON. The row that crosses the threshold stays
-on the page. Metadata and the MCP text copy add to the response size.
-A search can inspect one candidate ahead of the continuation.
+project searches inspect every candidate on the page whose labels are missing.
+All searches together run at most `KOMODO_MCP_MAX_CONCURRENT_REQUESTS`
+inspections at once.
 Set `projection` to `summary` to keep the container name, ID, image, state and
 status with full diagnostics. Other optional fields are null and additional
 list fields are omitted. The default `detail` retains all list facts.
@@ -172,7 +167,7 @@ Docker network inventory. An optional `query` matches network names or ids,
 ignoring ASCII case and surrounding query whitespace. Results are sorted by
 name and id. A `window` defaults to offset zero and 250 records; follow
 `itemsPage.nextOffset` to reach the remaining filtered inventory. Every request
-fetches a fresh bounded inventory, so continuation is not a snapshot guarantee.
+fetches a fresh inventory, so continuation is not a snapshot guarantee.
 List facts include driver, scope, IPv6 enablement, IPAM subnet and gateway, and
 attachment flags when Core reports them.
 
@@ -182,38 +177,32 @@ ranges and auxiliary addresses, driver options, labels, and attached endpoint
 identifiers and MAC, IPv4, and IPv6 addresses. Network record fields use snake
 case; missing facts remain null rather than becoming empty or false. Both tools
 use read credentials, preserve ordinary addressing facts without sensitivity
-filtering, and apply the shared upstream response bound. Input validation
+filtering, and apply the shared upstream response limit. Input validation
 finishes before resource resolution. Network data remains untrusted and never
 becomes a local command.
 
-Search inputs accept an optional 128-byte ASCII-case-insensitive substring, a bounded
+Search inputs accept an optional ASCII-case-insensitive substring, an
 offset within the current Core page, and a positive limit. Each page is sorted
 by normalized name and id before slicing. Continuation reads current Core data,
 so additions and removals can change page contents; cursors are not snapshots.
 Status and mutation selectors accept an exact name or id and fail on ambiguity.
 Stable ObjectIds use a filtered upstream lookup on all supported releases.
 Core 2.3 name resolution scans filtered native pages and retains case-insensitive
-exact matches. It stops after a bounded request budget or duration and asks for
-the stable id when uniqueness cannot be proved. Core 2.1 name resolution retains
-the bounded legacy inventory path.
+exact matches. Core 2.1 name resolution retains the legacy inventory path.
 
 Input limits are checked before upstream reads, including resource resolution.
-Invalid requests therefore fail locally even when Komodo is unavailable. Query
-length and control characters are checked before whitespace trimming; ordinary
+Invalid requests therefore fail locally even when Komodo is unavailable. Control
+characters in a query are checked before whitespace trimming; ordinary
 leading and trailing spaces are then removed, and an empty query matches all.
 Selectors remain exact inputs without trimming.
 
-Published input schemas include numeric ranges, collection sizes, and necessary
-string-length bounds and control-character exclusions. JSON Schema counts characters, while runtime string limits
-count UTF-8 bytes: 128 for selectors, operation ids, service names, and queries;
-512 for paths; and 262144 for written content, commands, and custom webhook
-secrets. Text supplied as an [S3 file](file-transfers.md#s3-links-for-agentgateway-callers)
-can be up to 2 MiB. Field descriptions state these byte limits. Unicode remains supported,
-but a multibyte value can satisfy `maxLength` and still exceed its byte budget.
-Runtime validation also checks control characters and whether a partial intent
+Published input schemas include numeric ranges and exclude empty names and control
+characters. Written text has no limit of its own. Komodo accepts at most 2 MiB
+for a whole write request, so a [file](file-transfers.md) can be up to 2 MiB, and
+`KOMODO_MCP_MAX_BODY_BYTES` limits the request that carries inline text. Runtime validation also checks control characters and whether a partial intent
 actually supplies a change. No schema check replaces that validation.
 
-`operations_search` returns a bounded page of Komodo's update list, while
+`operations_search` returns a page of Komodo's update list, while
 `operations_status` resolves one operation by its stable id through Komodo
 `GetUpdate` (its former `page` argument is accepted but ignored for one
 release). Both return id, operation kind, start timestamp, raw status, explicit
@@ -256,7 +245,7 @@ unavailability. Malformed history reports `formatError`, an empty inline
 the operation's status and other metadata. See
 [history credential fields](file-transfers.md#configuration-history).
 
-Content reads expose typed configuration and content under the bounded upstream
+Content reads expose typed configuration and content under the upstream
 response limit. For `stacks_config_read`, choose `projection: "summary"` for
 metadata, content availability flags and a window of file paths without the
 nested `configuration`. The default `"detail"` retains the summary, returns the stack's
@@ -285,9 +274,9 @@ deploy, and whether its secret is custom or inherited. `stacks_webhook_secret_re
 returns native file metadata for a custom token; a stack that inherits Komodo Core's shared secret
 instead reports `source: "inherited"` with `valueAvailable: false` and no file,
 and the shared token is never fetched. `stacks_logs_tail` tails container logs
-(1-5000 lines, up to 50 named services) with the `stage`, `startTs`, and `endTs`
+(1-5000 lines) with the `stage`, `startTs`, and `endTs`
 of the log read, and `operations_logs_read` returns an
-operation's per-stage command logs. Per-file and per-record pages are bounded,
+operation's per-stage command logs. Files and records are paged,
 and results mark Core-provided content as `untrusted` without classifying sensitivity.
 
 Literal token values use [native file transfer](file-transfers.md). Ordinary
@@ -299,8 +288,8 @@ contracts; they are not treated as credentials by a speculative scanner.
 `stacks_diagnostics`, `stacks_config_read`, `stacks_compose_read`, and
 `operations_logs_read` accept `window: {"offset":0,"limit":250}`. Both fields
 are optional within the optional window: offset defaults to zero and limit to
-250. Limits must be positive and offsets are 0–2097152. Larger limits select
-more of the current bounded response without additional upstream requests.
+250. Limits must be positive and offsets must not be negative. Larger limits select
+more of the current response without additional upstream requests.
 Invalid windows are rejected
 before any upstream read. Omission retains the first-page behavior.
 
@@ -316,12 +305,12 @@ Unavailable latest/deployed Compose contents report `available: false` and
 `totalObserved: null`. Available empty contents report true and zero instead.
 An empty configured inline source is an available empty collection. These values
 describe Core's response, not whether files exist on a host. Continuations fetch
-fresh bounded responses and do not provide a stable snapshot. Concurrent changes
+fresh responses and do not provide a stable snapshot. Concurrent changes
 can shift offsets; reconcile important results against resource/operation IDs.
 
 Pagination does not shorten an individual file or log stage. Log-stage record
 limits differ from the line count accepted by `stacks_logs_tail`. The upstream
-16 MiB response limit still applies before local pagination; an oversized source
+response limit still applies before local pagination; an oversized source
 fails explicitly and is never presented as a complete page.
 
 ## Mutation contract
@@ -411,7 +400,7 @@ data and the Komodo definition. Container writable layers are lost. Anonymous
 volumes may need manual reattachment. For Swarm, Core removes the Swarm stack.
 
 Start and destroy take an exact `selector` and optional `services` (empty or
-omitted selects all). Provide at most 50 Compose names of 1 to 128 ASCII
+omitted selects all). Compose names contain ASCII
 letters, digits, dots, underscores or hyphens. A leading hyphen could pass
 an option to Compose and is rejected. Destroy accepts `stop_time` in seconds
 (nonnegative, defaults to Core's timeout) and `remove_orphans` (default
@@ -434,7 +423,7 @@ enabled and force-deploy flags and `stacks_webhook_secret_write` sets a custom t
 or explicitly selects inheritance through the same partial update; and `stacks_file_write` writes
 one file through `WriteStackFileContents`. They never perform a full-resource
 read-modify-write cycle, send only the fields they set, validate their complete
-bounded input before the upstream call, and return the target, applied field
+input before the upstream call, and return the target, applied field
 names, and any reconciliation id — never the submitted contents or secret.
 `stacks_file_write` includes the selected path in its receipt. Same-field
 concurrent updates are last-writer-wins when Komodo
@@ -444,42 +433,19 @@ affected tool descriptions disclose that upstream behavior.
 
 ## Upstream failure details
 
-An unsuccessful Core response retains its HTTP status, named request, and bounded
+An unsuccessful Core response retains its HTTP status, named request, and
 diagnostic in the MCP error's `data.upstream`. Core's `error` and `trace` fields
 remain ordinary untrusted data. A UTF-8 text response uses the same diagnostic
-shape with an empty trace; an empty or non-UTF-8 response has a null diagnostic.
-The shared response limit applies before parsing. Diagnostic values never enter
-server logs or metrics.
+shape with an empty trace; an empty response has a null diagnostic, and
+`diagnosticUnavailable` gives the reason. The shared response limit applies
+before parsing. The same error is logged as a warning.
 
 The error message names the status and request and quotes Komodo's reason,
 for example `Komodo returned HTTP 500 to InspectContainer; Komodo refused:
 permission denied; Komodo reported: User does not have required permissions
-...`. The quote joins `error` and `trace` on one line and is cut to 300
-characters; `data.upstream` keeps the complete diagnostic. A diagnostic with a
-removed credential value is never quoted: the message points to the error data
-instead. Komodo Core 2.3.4 reports most refusals as HTTP 500, so the server also
+...`. The quote is complete and joins `error` and `trace` on one line. Komodo Core 2.3.4 reports most refusals as HTTP 500, so the server also
 recognizes its exact permission and missing-resource texts; see
 [compatibility](compatibility.md).
-
-Only literal values explicitly known from the request's API credentials or
-`UpdateStack.webhook_secret` receive the credential boundary. If a diagnostic
-echoes one of these values, its ordinary projection separates text around that value and reports
-`credentialValuesPresent: true`; `diagnosticFile` holds native metadata for the
-exact original response. Ordinary paths, addresses, configuration references, and
-text mentioning passwords or tokens do not trigger a speculative content scan.
-When native transfer or capacity is unavailable, `diagnosticFileUnavailable`
-explains that limitation while preserving the ordinary diagnostic projection.
-The original credential bytes never fall back into context. Changed text is an
-object with `segments`, rather than joining fragments that could reconstruct a
-credential. At most 256 segments per text field remain inline; an explicit
-`diagnosticUnavailable` reason directs the caller to the native original when
-that bound is exceeded. Received HTTP status and request survive interrupted or
-oversized failure bodies with an explicit body-availability reason.
-
-Credential-bearing failures use a standard MCP tool-error result (`isError:
-true`) whose structured content contains `code`, `message`, and `data`. The
-output schema includes that form, allowing the gateway to import its native file.
-Other failures retain JSON-RPC error responses.
 
 Submitted mutations retain their uncertain-outcome and reconciliation facts
 alongside the diagnostic. Authentication, authorization, and not-found responses
@@ -496,8 +462,6 @@ When no readable response arrives, the error message carries the reason:
   sent, and a write is not marked as having an unknown outcome.
 - An unreadable response names the Komodo request and the field or position.
 - Rejected arguments name the field that is wrong, missing or unknown.
-
-These messages omit the server URL, response values and submitted values.
 
 ## Metadata ownership
 

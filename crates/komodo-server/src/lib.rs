@@ -2,7 +2,6 @@
 
 pub mod auth;
 pub mod config;
-pub mod diagnostics;
 mod files;
 mod lifecycle;
 mod s3;

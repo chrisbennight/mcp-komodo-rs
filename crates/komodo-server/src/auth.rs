@@ -1,6 +1,6 @@
 use std::{
     sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -20,19 +20,15 @@ use tokio::sync::{Mutex, RwLock};
 use url::Url;
 use zeroize::Zeroizing;
 
+use komodo_api::errors::causes;
 use komodo_mcp::MCP_SERVER_NAME;
 
-use crate::diagnostics;
-
 const IDENTITY_HEADER: &str = "x-mcp-identity";
+/// Catches an empty or placeholder key at startup.
 const MINIMUM_BEARER_BYTES: usize = 32;
-const MAXIMUM_JWKS_BYTES: usize = 64 * 1024;
-const MAXIMUM_IDENTITY_ACTOR_BYTES: usize = 256;
 /// The one caller name for every request that sends only the shared key.
 const SHARED_KEY_CALLER: &str = "shared-key";
-const CLOCK_SKEW_SECONDS: i64 = 30;
-const MAXIMUM_IDENTITY_TOKEN_AGE_SECONDS: i64 = 240;
-const MAXIMUM_IDENTITY_TOKEN_LIFETIME_SECONDS: i64 = 300;
+const CLOCK_SKEW_SECONDS: u64 = 30;
 const MINIMUM_JWKS_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Current and optional previous gateway service credentials.
@@ -42,11 +38,11 @@ pub struct GatewayBearers {
 }
 
 impl GatewayBearers {
-    /// Construct a rotation set with minimum length and distinct values.
+    /// Construct a rotation set with a minimum length.
     ///
     /// # Errors
     ///
-    /// Returns an error for weak, whitespace-bearing, or duplicate values.
+    /// Returns an error for weak or whitespace-bearing values.
     pub fn new(current: String, previous: Option<String>) -> Result<Self, AuthConfigError> {
         Self::from_protected(Zeroizing::new(current), previous.map(Zeroizing::new))
     }
@@ -55,7 +51,7 @@ impl GatewayBearers {
     ///
     /// # Errors
     ///
-    /// Returns an error for weak, whitespace-bearing, or duplicate values.
+    /// Returns an error for weak or whitespace-bearing values.
     pub fn from_protected(
         current: Zeroizing<String>,
         previous: Option<Zeroizing<String>>,
@@ -63,9 +59,6 @@ impl GatewayBearers {
         validate_bearer(&current)?;
         if let Some(previous) = previous.as_deref() {
             validate_bearer(previous)?;
-            if constant_time_equal(current.as_bytes(), previous.as_bytes()).into() {
-                return Err(AuthConfigError::DuplicateBearers);
-            }
         }
         Ok(Self { current, previous })
     }
@@ -93,14 +86,14 @@ impl std::fmt::Debug for GatewayBearers {
 pub enum AuthConfigError {
     #[error("gateway bearer must contain at least 32 bytes and no whitespace")]
     InvalidBearer,
-    #[error("current and previous gateway bearers must differ")]
-    DuplicateBearers,
     #[error("identity JWKS URL must use HTTPS or loopback/private HTTP")]
     UnsafeJwksUrl,
-    #[error("identity issuer, actor, and timing bounds must be valid")]
+    #[error(
+        "identity issuer and actor must not be empty, and the actor must not have spaces around it"
+    )]
     InvalidIdentitySettings,
-    #[error("failed to construct the identity verification client")]
-    IdentityClient,
+    #[error("failed to construct the identity verification client: {0}")]
+    IdentityClient(String),
 }
 
 fn validate_bearer(value: &str) -> Result<(), AuthConfigError> {
@@ -139,7 +132,15 @@ pub struct IdentityVerifier {
     settings: Arc<IdentityVerifierSettings>,
     client: reqwest::Client,
     cache: Arc<RwLock<Option<CachedKeys>>>,
-    refresh: Arc<Mutex<Option<Instant>>>,
+    refresh: Arc<Mutex<Refresh>>,
+}
+
+#[derive(Debug, Default)]
+struct Refresh {
+    /// Earliest time of the next fetch.
+    next: Option<Instant>,
+    /// Why the last fetch failed.
+    failure: Option<IdentityError>,
 }
 
 #[derive(Debug)]
@@ -159,16 +160,6 @@ struct ActorClaim {
 #[derive(Debug, Deserialize)]
 struct IdentityClaims {
     sub: String,
-    iat: i64,
-    exp: i64,
-    #[serde(default)]
-    groups: Vec<String>,
-    act: ActorClaim,
-}
-
-#[derive(Debug, Deserialize)]
-struct AuthentikClaims {
-    sub: String,
     act: ActorClaim,
 }
 
@@ -177,7 +168,6 @@ struct AuthentikClaims {
 pub struct IdentityPrincipal {
     issuer: String,
     pub subject: String,
-    pub groups: Vec<String>,
     /// Program that made the call, when an Authentik token names one.
     program: Option<String>,
     /// Verified from an Authentik token, which only agentgateway sends.
@@ -190,7 +180,6 @@ impl IdentityPrincipal {
             // Configured issuers are never empty, so no token can name this caller.
             issuer: String::new(),
             subject: SHARED_KEY_CALLER.into(),
-            groups: Vec::new(),
             program: None,
             authentik: false,
         }
@@ -203,11 +192,11 @@ impl IdentityPrincipal {
     }
 }
 
-/// Messages are logged as rejection reasons, so they must stay fixed text.
-#[derive(Debug, Error, PartialEq, Eq)]
+/// Messages are logged and returned as rejection reasons.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum IdentityError {
-    #[error("identity token is invalid")]
-    Invalid,
+    #[error("identity token is invalid: {0}")]
+    Invalid(String),
     #[error("identity token has expired")]
     Expired,
     #[error("identity token has the wrong issuer")]
@@ -216,40 +205,39 @@ pub enum IdentityError {
     WrongAudience,
     #[error("identity token has the wrong actor")]
     WrongActor,
-    #[error("identity signing key is unavailable")]
+    #[error("the key server does not list the identity signing key")]
     KeyUnavailable,
-    #[error("identity key server is unavailable")]
-    Unavailable,
+    #[error("identity key server is unavailable: {0}")]
+    Unavailable(String),
 }
 
 impl IdentityError {
+    #[expect(clippy::needless_pass_by_value, reason = "passed to map_err")]
+    fn invalid(error: impl ToString) -> Self {
+        Self::Invalid(error.to_string())
+    }
+
     fn from_claims(error: &jsonwebtoken::errors::Error) -> Self {
         match error.kind() {
             ErrorKind::ExpiredSignature => Self::Expired,
             ErrorKind::InvalidIssuer => Self::WrongIssuer,
             ErrorKind::InvalidAudience => Self::WrongAudience,
-            _ => Self::Invalid,
+            _ => Self::Invalid(error.to_string()),
         }
     }
 }
 
 impl IdentityVerifier {
-    /// Construct a bounded, redirect-free JWKS verifier.
+    /// Construct a redirect-free JWKS verifier.
     ///
     /// # Errors
     ///
-    /// Returns an error for unsafe URLs, empty issuers, invalid bounds, or client failures.
+    /// Returns an error for unsafe URLs, an empty issuer or actor, or client failures.
     pub fn new(settings: IdentityVerifierSettings) -> Result<Self, AuthConfigError> {
         validate_jwks_url(&settings.jwks_url)?;
         if settings.issuer.trim().is_empty()
             || settings.actor.trim() != settings.actor
             || settings.actor.is_empty()
-            || settings.actor.len() > MAXIMUM_IDENTITY_ACTOR_BYTES
-            || settings.actor.chars().any(char::is_control)
-            || settings.request_timeout.is_zero()
-            || settings.request_timeout > Duration::from_secs(30)
-            || settings.cache_ttl.is_zero()
-            || settings.cache_ttl > Duration::from_hours(1)
         {
             return Err(AuthConfigError::InvalidIdentitySettings);
         }
@@ -258,140 +246,105 @@ impl IdentityVerifier {
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()
-            .map_err(|_| AuthConfigError::IdentityClient)?;
+            .map_err(|error| AuthConfigError::IdentityClient(causes(&error)))?;
         Ok(Self {
             settings: Arc::new(settings),
             client,
             cache: Arc::new(RwLock::new(None)),
-            refresh: Arc::new(Mutex::new(None)),
+            refresh: Arc::default(),
         })
     }
 
     /// Verify the identity JWT signature, audience, issuer, time, and actor.
     async fn verify(&self, token: &str) -> Result<IdentityPrincipal, IdentityError> {
-        self.verify_with_time(token, None).await
-    }
-
-    #[cfg(test)]
-    async fn verify_at(
-        &self,
-        token: &str,
-        timestamp: i64,
-    ) -> Result<IdentityPrincipal, IdentityError> {
-        self.verify_with_time(token, Some(timestamp)).await
-    }
-
-    async fn verify_with_time(
-        &self,
-        token: &str,
-        timestamp: Option<i64>,
-    ) -> Result<IdentityPrincipal, IdentityError> {
-        let header = decode_header(token).map_err(|_| IdentityError::Invalid)?;
+        let header = decode_header(token).map_err(IdentityError::invalid)?;
         if header.alg != Algorithm::EdDSA {
-            return Err(IdentityError::Invalid);
+            return Err(IdentityError::invalid("the algorithm is not EdDSA"));
         }
-        let key_id = header.kid.ok_or(IdentityError::Invalid)?;
+        let key_id = header
+            .kid
+            .ok_or_else(|| IdentityError::invalid("the key id is missing"))?;
         let key = self.key(&key_id).await?;
-        let decoding = DecodingKey::from_jwk(&key).map_err(|_| IdentityError::Invalid)?;
+        let decoding = DecodingKey::from_jwk(&key).map_err(IdentityError::invalid)?;
         let mut validation = Validation::new(Algorithm::EdDSA);
         validation.set_issuer(&[self.settings.issuer.as_str()]);
         validation.set_audience(&[MCP_SERVER_NAME]);
-        validation.set_required_spec_claims(&["exp", "iss", "aud", "sub", "iat"]);
-        validation.leeway = CLOCK_SKEW_SECONDS.unsigned_abs();
+        validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+        validation.validate_nbf = true;
+        validation.leeway = CLOCK_SKEW_SECONDS;
         let claims = decode::<IdentityClaims>(token, &decoding, &validation)
             .map_err(|error| IdentityError::from_claims(&error))?
             .claims;
         if claims.act.sub != self.settings.actor {
             return Err(IdentityError::WrongActor);
         }
-        let now = match timestamp {
-            Some(timestamp) => timestamp,
-            None => unix_timestamp().map_err(|_| IdentityError::Invalid)?,
-        };
-        let valid_lifetime = claims.exp.checked_sub(claims.iat).is_some_and(|lifetime| {
-            (1..=MAXIMUM_IDENTITY_TOKEN_LIFETIME_SECONDS).contains(&lifetime)
-        });
-        if claims.sub.is_empty()
-            || claims.iat
-                < now.saturating_sub(
-                    MAXIMUM_IDENTITY_TOKEN_AGE_SECONDS.saturating_add(CLOCK_SKEW_SECONDS),
-                )
-            || claims.iat > now.saturating_add(CLOCK_SKEW_SECONDS)
-            || claims.exp
-                > now.saturating_add(
-                    MAXIMUM_IDENTITY_TOKEN_LIFETIME_SECONDS.saturating_add(CLOCK_SKEW_SECONDS),
-                )
-            || !valid_lifetime
-            || claims.groups.len() > 256
-            || claims.groups.iter().any(|group| group.len() > 256)
-        {
-            return Err(IdentityError::Invalid);
+        if claims.sub.is_empty() {
+            return Err(IdentityError::invalid("the subject is empty"));
         }
         Ok(IdentityPrincipal {
             issuer: self.settings.issuer.clone(),
             subject: claims.sub,
-            groups: claims.groups,
             program: None,
             authentik: false,
         })
     }
 
     async fn key(&self, key_id: &str) -> Result<jsonwebtoken::jwk::Jwk, IdentityError> {
-        if let Some(key) = self.cached_key(key_id).await {
+        if let Some(key) = self.cached_key(key_id, Instant::now()).await {
             return Ok(key);
         }
-        let mut refresh_after = self.refresh.lock().await;
-        if let Some(key) = self.cached_key(key_id).await {
-            return Ok(key);
-        }
+        let mut refresh = self.refresh.lock().await;
         let now = Instant::now();
-        if refresh_after.is_some_and(|after| now < after) {
-            return Err(IdentityError::KeyUnavailable);
+        if let Some(key) = self.cached_key(key_id, now).await {
+            return Ok(key);
         }
-        // Bound all miss-triggered fetches, including unknown ids and failures,
-        // without retaining attacker-selected key identifiers.
-        *refresh_after = Some(now + MINIMUM_JWKS_REFRESH_INTERVAL.min(self.settings.cache_ttl));
-        let keys = self.fetch_keys().await?;
-        let key = keys.find(key_id).cloned();
-        *self.cache.write().await = Some(CachedKeys {
-            keys,
-            expires_at: Instant::now() + self.settings.cache_ttl,
-        });
-        key.ok_or(IdentityError::KeyUnavailable)
+        // Space out all fetches, including those for unknown ids and after failures.
+        if refresh.next.is_none_or(|next| next <= now) {
+            refresh.next = Some(now + MINIMUM_JWKS_REFRESH_INTERVAL.min(self.settings.cache_ttl));
+            match self.fetch_keys().await {
+                Ok(keys) => {
+                    *self.cache.write().await = Some(CachedKeys {
+                        keys,
+                        expires_at: now + self.settings.cache_ttl,
+                    });
+                    refresh.failure = None;
+                }
+                Err(error) => {
+                    tracing::warn!("{error}");
+                    refresh.failure = Some(error);
+                }
+            }
+        }
+        // While the key server fails, the last good keys stay valid.
+        if let Some(failure) = &refresh.failure {
+            let cache = self.cache.read().await;
+            let key = cache.as_ref().and_then(|cache| cache.keys.find(key_id));
+            return key.cloned().ok_or_else(|| failure.clone());
+        }
+        self.cached_key(key_id, now)
+            .await
+            .ok_or(IdentityError::KeyUnavailable)
     }
 
-    async fn cached_key(&self, key_id: &str) -> Option<jsonwebtoken::jwk::Jwk> {
+    async fn cached_key(&self, key_id: &str, now: Instant) -> Option<jsonwebtoken::jwk::Jwk> {
         self.cache
             .read()
             .await
             .as_ref()
-            .filter(|cache| cache.expires_at > Instant::now())
+            .filter(|cache| cache.expires_at > now)
             .and_then(|cache| cache.keys.find(key_id))
             .cloned()
     }
 
     async fn fetch_keys(&self) -> Result<JwkSet, IdentityError> {
-        let mut response = self
-            .client
-            .get(self.settings.jwks_url.clone())
-            .send()
-            .await
-            .map_err(|_| IdentityError::Unavailable)?;
+        let failed = |error: reqwest::Error| IdentityError::Unavailable(causes(&error));
+        let request = self.client.get(self.settings.jwks_url.clone());
+        let response = request.send().await.map_err(failed)?;
         if !response.status().is_success() {
-            return Err(IdentityError::Unavailable);
+            let status = response.status();
+            return Err(IdentityError::Unavailable(format!("HTTP {status}")));
         }
-        let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| IdentityError::Unavailable)?
-        {
-            if body.len().saturating_add(chunk.len()) > MAXIMUM_JWKS_BYTES {
-                return Err(IdentityError::Unavailable);
-            }
-            body.extend_from_slice(&chunk);
-        }
-        serde_json::from_slice(&body).map_err(|_| IdentityError::Unavailable)
+        response.json().await.map_err(failed)
     }
 }
 
@@ -417,32 +370,33 @@ impl AuthentikVerifier {
     }
 
     async fn verify(&self, token: &str) -> Result<IdentityPrincipal, IdentityError> {
-        let header = decode_header(token).map_err(|_| IdentityError::Invalid)?;
+        let header = decode_header(token).map_err(IdentityError::invalid)?;
         if header.alg != Algorithm::RS256 {
-            return Err(IdentityError::Invalid);
+            return Err(IdentityError::invalid("the algorithm is not RS256"));
         }
-        let key_id = header.kid.ok_or(IdentityError::Invalid)?;
+        let key_id = header
+            .kid
+            .ok_or_else(|| IdentityError::invalid("the key id is missing"))?;
         let key = self.identity.key(&key_id).await?;
-        let decoding = DecodingKey::from_jwk(&key).map_err(|_| IdentityError::Invalid)?;
+        let decoding = DecodingKey::from_jwk(&key).map_err(IdentityError::invalid)?;
         let mut validation = Validation::new(Algorithm::RS256);
         validation.set_issuer(&[self.identity.settings.issuer.as_str()]);
         validation.set_audience(&[self.audience.as_str()]);
         validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
         validation.validate_nbf = true;
-        validation.leeway = CLOCK_SKEW_SECONDS.unsigned_abs();
-        let claims = decode::<AuthentikClaims>(token, &decoding, &validation)
+        validation.leeway = CLOCK_SKEW_SECONDS;
+        let claims = decode::<IdentityClaims>(token, &decoding, &validation)
             .map_err(|error| IdentityError::from_claims(&error))?
             .claims;
         if claims.act.sub != self.identity.settings.actor {
             return Err(IdentityError::WrongActor);
         }
         if claims.sub.is_empty() {
-            return Err(IdentityError::Invalid);
+            return Err(IdentityError::invalid("the subject is empty"));
         }
         Ok(IdentityPrincipal {
             issuer: self.identity.settings.issuer.clone(),
             subject: claims.sub,
-            groups: Vec::new(),
             program: claims.act.act["sub"].as_str().map(str::to_owned),
             authentik: true,
         })
@@ -469,12 +423,6 @@ fn is_private_host(url: &Url) -> bool {
         Some(url::Host::Domain(domain)) => domain == "localhost" || !domain.contains('.'),
         None => false,
     }
-}
-
-fn unix_timestamp() -> Result<i64, std::time::SystemTimeError> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
 }
 
 #[derive(Clone)]
@@ -507,10 +455,10 @@ impl IngressAuth {
 
 #[derive(Serialize)]
 struct AuthFailure {
-    error: &'static str,
+    error: String,
 }
 
-/// Messages are logged as rejection reasons, so they must stay fixed text.
+/// Messages are logged and returned as rejection reasons.
 #[derive(Debug, Error, PartialEq, Eq)]
 enum IngressFailure {
     #[error("host is not allowed")]
@@ -531,22 +479,24 @@ pub async fn require_gateway(
     match authenticate(&auth, request.headers()).await {
         Ok(principal) => {
             tracing::info!(
-                target: diagnostics::TARGET,
                 user = principal.subject,
                 program = principal.program,
                 "gateway login accepted"
             );
+            // The MCP library logs complete requests at debug level, and nothing
+            // after this check needs the keys.
+            request.headers_mut().remove(header::AUTHORIZATION);
+            request.headers_mut().remove(IDENTITY_HEADER);
             request.extensions_mut().insert(principal);
             next.run(request).await
         }
         Err(failure) => {
-            tracing::warn!(target: diagnostics::TARGET, "gateway login rejected: {failure}");
-            let (status, error) = match failure {
-                IngressFailure::InvalidOrigin => {
-                    (StatusCode::FORBIDDEN, "gateway origin is not allowed")
-                }
-                _ => (StatusCode::UNAUTHORIZED, "gateway authentication required"),
+            tracing::warn!("gateway login rejected: {failure}");
+            let status = match failure {
+                IngressFailure::InvalidOrigin => StatusCode::FORBIDDEN,
+                _ => StatusCode::UNAUTHORIZED,
             };
+            let error = failure.to_string();
             (status, Json(AuthFailure { error })).into_response()
         }
     }
@@ -588,8 +538,11 @@ async fn authenticate(
     let Some(identity) = headers.get(IDENTITY_HEADER) else {
         return Ok(IdentityPrincipal::shared_key());
     };
-    let identity = identity.to_str().map_err(|_| IdentityError::Invalid)?;
-    let verifier = auth.verifier.as_ref().ok_or(IdentityError::Invalid)?;
+    let identity = identity.to_str().map_err(IdentityError::invalid)?;
+    let verifier = auth
+        .verifier
+        .as_ref()
+        .ok_or_else(|| IdentityError::invalid("no identity settings are configured"))?;
     Ok(verifier.verify(identity).await?)
 }
 
@@ -610,13 +563,18 @@ pub(crate) mod tests {
 
     use super::{
         AuthConfigError, AuthentikSettings, AuthentikVerifier, GatewayBearers, IdentityError,
-        IdentityVerifier, IdentityVerifierSettings, IngressAuth, IngressFailure,
-        MAXIMUM_IDENTITY_ACTOR_BYTES, MAXIMUM_JWKS_BYTES, authenticate, unix_timestamp,
+        IdentityVerifier, IdentityVerifierSettings, IngressAuth, IngressFailure, authenticate,
     };
 
     const CURRENT_BEARER: &str = "0123456789abcdef0123456789abcdef";
     const PREVIOUS_BEARER: &str = "fedcba9876543210fedcba9876543210";
     const EXPECTED_ACTOR: &str = "gateway.example.com";
+
+    fn unix_timestamp() -> i64 {
+        let now = std::time::SystemTime::now();
+        let age = now.duration_since(std::time::UNIX_EPOCH).expect("clock");
+        i64::try_from(age.as_secs()).expect("timestamp")
+    }
 
     #[derive(Clone, Serialize)]
     struct TestActorClaim {
@@ -628,9 +586,7 @@ pub(crate) mod tests {
         sub: String,
         iss: String,
         aud: String,
-        iat: i64,
         exp: i64,
-        groups: Vec<String>,
         act: TestActorClaim,
     }
 
@@ -639,14 +595,12 @@ pub(crate) mod tests {
     }
 
     fn valid_claims() -> TestIdentityClaims {
-        let now = unix_timestamp().expect("timestamp");
+        let now = unix_timestamp();
         TestIdentityClaims {
             sub: "user:codex".into(),
             iss: "https://gateway.test".into(),
             aud: "komodo".into(),
-            iat: now,
             exp: now + 300,
-            groups: vec!["komodo-admin".into()],
             act: TestActorClaim {
                 sub: EXPECTED_ACTOR.into(),
             },
@@ -718,7 +672,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn weak_or_duplicate_bearers_are_rejected() {
+    fn weak_bearers_are_rejected() {
         assert_eq!(
             GatewayBearers::new("short".into(), None).expect_err("weak bearer"),
             AuthConfigError::InvalidBearer
@@ -732,15 +686,10 @@ pub(crate) mod tests {
                 AuthConfigError::InvalidBearer
             );
         }
-        let value = CURRENT_BEARER;
-        assert_eq!(
-            GatewayBearers::new(value.into(), Some(value.into())).expect_err("duplicate"),
-            AuthConfigError::DuplicateBearers
-        );
     }
 
     #[test]
-    fn identity_verifier_url_and_timing_policy_is_exact() {
+    fn identity_verifier_refuses_unsafe_urls_and_empty_settings() {
         let urls = [
             ("https://gateway.example.com/jwks", true),
             ("http://gateway:8080/jwks", true),
@@ -766,53 +715,17 @@ pub(crate) mod tests {
             assert_eq!(result.is_ok(), accepted, "unexpected policy for {raw_url}");
         }
 
-        for (issuer, timeout, cache_ttl) in [
-            ("", Duration::from_secs(2), Duration::from_mins(1)),
-            (
-                "https://gateway.test",
-                Duration::ZERO,
-                Duration::from_mins(1),
-            ),
-            (
-                "https://gateway.test",
-                Duration::from_secs(31),
-                Duration::from_mins(1),
-            ),
-            (
-                "https://gateway.test",
-                Duration::from_secs(2),
-                Duration::ZERO,
-            ),
-            (
-                "https://gateway.test",
-                Duration::from_secs(2),
-                Duration::from_secs(3601),
-            ),
+        for (issuer, actor) in [
+            ("", EXPECTED_ACTOR),
+            ("https://gateway.test", ""),
+            ("https://gateway.test", " leading-space"),
+            ("https://gateway.test", "trailing-space "),
         ] {
             assert!(
                 IdentityVerifier::new(IdentityVerifierSettings {
                     jwks_url: Url::parse("https://gateway.example.com/jwks").expect("URL"),
                     issuer: issuer.into(),
-                    actor: EXPECTED_ACTOR.into(),
-                    request_timeout: timeout,
-                    cache_ttl,
-                })
-                .is_err()
-            );
-        }
-
-        for actor in [
-            String::new(),
-            " leading-space".into(),
-            "trailing-space ".into(),
-            "control\ncharacter".into(),
-            "x".repeat(MAXIMUM_IDENTITY_ACTOR_BYTES + 1),
-        ] {
-            assert!(
-                IdentityVerifier::new(IdentityVerifierSettings {
-                    jwks_url: Url::parse("https://gateway.example.com/jwks").expect("URL"),
-                    issuer: "https://gateway.test".into(),
-                    actor,
+                    actor: actor.into(),
                     request_timeout: Duration::from_secs(2),
                     cache_ttl: Duration::from_mins(1),
                 })
@@ -831,75 +744,15 @@ pub(crate) mod tests {
                 .await
                 .expect("valid identity");
             assert_eq!(principal.subject, "user:codex");
-            assert_eq!(principal.groups, ["komodo-admin"]);
         }
 
-        let now = unix_timestamp().expect("timestamp");
-        for boundary in [
-            TestIdentityClaims {
-                iat: now + 30,
-                ..claims.clone()
-            },
-            TestIdentityClaims {
-                iat: now + 30,
-                exp: now + 330,
-                ..claims.clone()
-            },
-            TestIdentityClaims {
-                iat: now - 270,
-                exp: now + 30,
-                ..claims.clone()
-            },
-            TestIdentityClaims {
-                groups: vec!["group".into(); 256],
-                ..claims.clone()
-            },
-            TestIdentityClaims {
-                groups: vec!["x".repeat(256)],
-                ..claims.clone()
-            },
-        ] {
-            assert!(
-                verifier
-                    .verify_at(&token(&signing, &boundary), now)
-                    .await
-                    .is_ok()
-            );
-        }
-
-        let mut invalid_claims = Vec::new();
+        let now = unix_timestamp();
+        // The expiry alone decides how long a token is valid.
+        let mut long_lived = claims.clone();
+        long_lived.exp = now + 86_400;
+        assert!(verifier.verify(&token(&signing, &long_lived)).await.is_ok());
         let mut empty_subject = claims.clone();
         empty_subject.sub.clear();
-        invalid_claims.push(empty_subject);
-        let mut future = claims.clone();
-        future.iat = now + 31;
-        invalid_claims.push(future);
-        let mut stale = claims.clone();
-        stale.iat = now - 271;
-        stale.exp = now + 29;
-        invalid_claims.push(stale);
-        let mut excessive_lifetime = claims.clone();
-        excessive_lifetime.exp = now + 301;
-        invalid_claims.push(excessive_lifetime);
-        let mut excessive_future = claims.clone();
-        excessive_future.iat = now + 30;
-        excessive_future.exp = now + 331;
-        invalid_claims.push(excessive_future);
-        let mut reversed_lifetime = claims.clone();
-        reversed_lifetime.exp = reversed_lifetime.iat;
-        invalid_claims.push(reversed_lifetime);
-        let mut too_many_groups = claims.clone();
-        too_many_groups.groups = vec!["group".into(); 257];
-        invalid_claims.push(too_many_groups);
-        let mut long_group = claims.clone();
-        long_group.groups = vec!["x".repeat(257)];
-        invalid_claims.push(long_group);
-        for invalid in invalid_claims {
-            assert!(matches!(
-                verifier.verify_at(&token(&signing, &invalid), now).await,
-                Err(IdentityError::Invalid)
-            ));
-        }
 
         let mut wrong_actor = claims.clone();
         wrong_actor.act.sub = "untrusted-proxy".into();
@@ -908,14 +761,18 @@ pub(crate) mod tests {
         let mut wrong_audience = claims.clone();
         wrong_audience.aud = "other-server".into();
         let mut expired = claims;
-        expired.exp = now - 31;
+        expired.exp = now - 60;
         for (rejected, reason) in [
+            (
+                empty_subject,
+                IdentityError::invalid("the subject is empty"),
+            ),
             (wrong_actor, IdentityError::WrongActor),
             (wrong_issuer, IdentityError::WrongIssuer),
             (wrong_audience, IdentityError::WrongAudience),
             (expired, IdentityError::Expired),
         ] {
-            let result = verifier.verify_at(&token(&signing, &rejected), now).await;
+            let result = verifier.verify(&token(&signing, &rejected)).await;
             assert_eq!(result.expect_err("rejected identity"), reason);
         }
     }
@@ -950,99 +807,29 @@ pub(crate) mod tests {
             .await;
         let identity = token_with_key_id(&rotated, &valid_claims(), "rotated");
         assert!(verifier.verify(&identity).await.is_err());
-        *verifier.refresh.lock().await = Some(std::time::Instant::now());
+        verifier.refresh.lock().await.next = None;
         assert!(verifier.verify(&identity).await.is_ok());
     }
 
     #[tokio::test]
     async fn failed_refreshes_also_suppress_repeated_fetches() {
-        let (verifier, _, server) = verifier().await;
+        let (verifier, signing, server) = verifier().await;
+        let identity = token(&signing, &valid_claims());
+        assert!(verifier.verify(&identity).await.is_ok());
+        verifier.refresh.lock().await.next = None;
         server.reset().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(503))
             .expect(1)
             .mount(&server)
             .await;
-        assert!(matches!(
-            verifier.key("missing").await,
-            Err(IdentityError::Unavailable)
-        ));
+        let error = verifier.key("missing").await.unwrap_err().to_string();
+        assert!(error.contains("503 Service Unavailable"), "{error}");
         assert!(verifier.key("another-missing").await.is_err());
+        // An expired cache still serves its keys while the key server fails.
+        verifier.cache.write().await.as_mut().unwrap().expires_at = std::time::Instant::now();
+        assert!(verifier.verify(&identity).await.is_ok());
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn identity_key_failures_are_bounded_and_safe() {
-        let signing = signing_key();
-        let claims = valid_claims();
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; 64 * 1024 + 1]))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let verifier = IdentityVerifier::new(IdentityVerifierSettings {
-            jwks_url: Url::parse(&server.uri()).expect("URL"),
-            issuer: claims.iss.clone(),
-            actor: EXPECTED_ACTOR.into(),
-            request_timeout: Duration::from_secs(2),
-            cache_ttl: Duration::from_mins(1),
-        })
-        .expect("verifier");
-        assert!(matches!(
-            verifier.verify(&token(&signing, &claims)).await,
-            Err(IdentityError::Unavailable)
-        ));
-
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "keys": []
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let verifier = IdentityVerifier::new(IdentityVerifierSettings {
-            jwks_url: Url::parse(&server.uri()).expect("URL"),
-            issuer: claims.iss.clone(),
-            actor: EXPECTED_ACTOR.into(),
-            request_timeout: Duration::from_secs(2),
-            cache_ttl: Duration::from_mins(1),
-        })
-        .expect("verifier");
-        assert!(matches!(
-            verifier.verify(&token(&signing, &claims)).await,
-            Err(IdentityError::KeyUnavailable)
-        ));
-
-        let server = MockServer::start().await;
-        let public_key = URL_SAFE_NO_PAD.encode(signing.verifying_key().as_bytes());
-        let mut bounded_jwks = serde_json::to_vec(&serde_json::json!({
-            "keys": [{
-                "kty": "OKP",
-                "use": "sig",
-                "crv": "Ed25519",
-                "x": public_key,
-                "kid": "test-key",
-                "alg": "EdDSA"
-            }]
-        }))
-        .expect("JWKS JSON");
-        bounded_jwks.resize(MAXIMUM_JWKS_BYTES, b' ');
-        Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(bounded_jwks))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let verifier = IdentityVerifier::new(IdentityVerifierSettings {
-            jwks_url: Url::parse(&server.uri()).expect("URL"),
-            issuer: claims.iss.clone(),
-            actor: EXPECTED_ACTOR.into(),
-            request_timeout: Duration::from_secs(2),
-            cache_ttl: Duration::from_mins(1),
-        })
-        .expect("verifier");
-        assert!(verifier.verify(&token(&signing, &claims)).await.is_ok());
     }
 
     #[tokio::test]
@@ -1147,10 +934,10 @@ pub(crate) mod tests {
             for invalid in [&b""[..], b"invalid", b"\xff"] {
                 let invalid = HeaderValue::from_bytes(invalid).expect("header");
                 headers.insert("x-mcp-identity", invalid);
-                assert_eq!(
-                    authenticate(&auth, &headers).await.expect_err("refused"),
-                    IngressFailure::Identity(IdentityError::Invalid)
-                );
+                assert!(matches!(
+                    authenticate(&auth, &headers).await,
+                    Err(IngressFailure::Identity(IdentityError::Invalid(_)))
+                ));
             }
         }
     }
@@ -1182,7 +969,7 @@ pub(crate) mod tests {
             },
             audience: "komodo-audience".into(),
         };
-        let now = unix_timestamp().expect("timestamp");
+        let now = unix_timestamp();
         let token_with = move |claim: &str, value: serde_json::Value| {
             let mut claims = serde_json::json!({
                 "iss": "https://auth.test/application/o/komodo/",
@@ -1220,7 +1007,7 @@ pub(crate) mod tests {
             );
             headers
         };
-        let now = unix_timestamp().expect("timestamp");
+        let now = unix_timestamp();
         let valid = request(&token_with("sub", "person".into()));
         let principal = authenticate(&auth, &valid).await.expect("Authentik caller");
         assert_eq!(principal.subject, "person");
@@ -1242,9 +1029,16 @@ pub(crate) mod tests {
             ),
             ("aud", "other".into(), IdentityError::WrongAudience),
             ("exp", (now - 120).into(), IdentityError::Expired),
-            ("nbf", (now + 120).into(), IdentityError::Invalid),
-            ("sub", "".into(), IdentityError::Invalid),
-            ("act", serde_json::Value::Null, IdentityError::Invalid),
+            (
+                "nbf",
+                (now + 120).into(),
+                IdentityError::invalid("ImmatureSignature"),
+            ),
+            (
+                "sub",
+                "".into(),
+                IdentityError::invalid("the subject is empty"),
+            ),
             (
                 "act",
                 serde_json::json!({"sub": "other", "act": {"sub": "gateway-exchange"}}),

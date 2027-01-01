@@ -12,7 +12,11 @@ use std::{
 
 use axum::body::Bytes;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use komodo_mcp::files::{CredentialFiles, FileValue};
+use komodo_api::errors::causes;
+use komodo_mcp::{
+    MAX_FILE_BYTES,
+    files::{CredentialFiles, FileValue},
+};
 use rmcp::{
     ErrorData,
     model::{CallToolResult, ContentBlock, ListToolsResult, Tool, ToolAnnotations},
@@ -24,15 +28,12 @@ use sha2::{Digest as _, Sha256};
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::{diagnostics, files::TransferFiles};
+use crate::files::TransferFiles;
 
 pub(crate) const PREPARE_UPLOAD: &str = "prepare_upload";
 pub(crate) const PREPARE_DOWNLOAD: &str = "prepare_download";
 const PREFIX: &str = "komodo-s3:";
 const GRANT: Duration = Duration::from_mins(2);
-/// Komodo Core accepts at most this much for a whole write request, so a
-/// larger file could never be written.
-pub(crate) const MAX_UPLOAD_BYTES: usize = 2 * 1024 * 1024;
 /// Write tools, the object holding the text argument, and that argument.
 /// The file argument is the text argument's name followed by `_file`.
 const TEXT_ARGUMENTS: [(&str, Option<&str>, &str); 5] = [
@@ -100,14 +101,24 @@ impl Signed {
     }
 }
 
-fn storage_failed(action: &str, status: Option<reqwest::StatusCode>) -> ErrorData {
-    // Report the status only: a request error can contain the signed link.
-    tracing::warn!(
-        target: diagnostics::TARGET,
-        status = status.map(|status| status.as_u16()),
-        "file storage {action} failed"
-    );
-    ErrorData::internal_error(format!("file storage {action} failed"), None)
+fn storage_failed(action: &str, reason: &str) -> ErrorData {
+    let message = format!("file storage {action} failed: {reason}");
+    tracing::warn!("{message}");
+    ErrorData::internal_error(message, None)
+}
+
+/// The signed link in a request error would give access to the file.
+fn unreachable(action: &str, error: reqwest::Error) -> ErrorData {
+    storage_failed(action, &causes(&error.without_url()))
+}
+
+async fn refused(action: &str, response: reqwest::Response) -> ErrorData {
+    let status = response.status();
+    let body = match response.text().await {
+        Ok(body) => body,
+        Err(error) => causes(&error.without_url()),
+    };
+    storage_failed(action, &format!("HTTP {status}: {body}"))
 }
 
 fn owner_key(owner: &str, direction: &str, id: &str) -> String {
@@ -115,8 +126,9 @@ fn owner_key(owner: &str, direction: &str, id: &str) -> String {
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(arguments: Map<String, Value>) -> Result<T, ErrorData> {
-    serde_json::from_value(Value::Object(arguments)).map_err(|_| {
-        ErrorData::invalid_params("arguments do not match the advertised schema", None)
+    komodo_api::errors::decode(Value::Object(arguments)).map_err(|reason| {
+        let message = format!("arguments do not match the advertised schema: {reason}");
+        ErrorData::invalid_params(message, None)
     })
 }
 
@@ -128,27 +140,27 @@ impl Storage {
         bucket: String,
         key: &str,
         timeout: Duration,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, String> {
         let local = match endpoint.host() {
             Some(url::Host::Ipv4(address)) => address.is_loopback(),
             Some(url::Host::Ipv6(address)) => address.is_loopback(),
             _ => false,
         };
         if endpoint.scheme() != "https" && !local {
-            return Err("endpoint must use HTTPS");
+            return Err("endpoint must use HTTPS".into());
         }
         let key: StorageKey = serde_json::from_str(key)
             .map_err(|_| "credentials must be JSON with accessKeyId and secretAccessKey")?;
         Ok(Self {
             bucket: Bucket::new(endpoint, UrlStyle::Path, bucket, region)
-                .map_err(|_| "endpoint or bucket is not usable")?,
+                .map_err(|error| format!("endpoint or bucket is not usable: {error}"))?,
             credentials: Credentials::new(key.access_key_id, key.secret_access_key),
             client: reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(timeout)
                 .build()
-                .map_err(|_| "client could not be built")?,
+                .map_err(|error| causes(&error))?,
         })
     }
 
@@ -164,9 +176,9 @@ impl Storage {
             .body(bytes)
             .send()
             .await
-            .map_err(|_| storage_failed("upload", None))?;
+            .map_err(|error| unreachable("upload", error))?;
         if !response.status().is_success() {
-            return Err(storage_failed("upload", Some(response.status())));
+            return Err(refused("upload", response).await);
         }
         Ok(())
     }
@@ -257,19 +269,19 @@ impl Storage {
             .get(url)
             .send()
             .await
-            .map_err(|_| storage_failed("download", None))?;
+            .map_err(|error| unreachable("download", error))?;
         match response.status() {
             reqwest::StatusCode::OK => {}
             reqwest::StatusCode::NOT_FOUND => return Err(unavailable()),
-            status => return Err(storage_failed("download", Some(status))),
+            _ => return Err(refused("download", response).await),
         }
         let mut bytes = Zeroizing::new(Vec::new());
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|_| storage_failed("download", None))?
+            .map_err(|error| unreachable("download", error))?
         {
-            if bytes.len() + chunk.len() > MAX_UPLOAD_BYTES {
+            if bytes.len() + chunk.len() > MAX_FILE_BYTES {
                 return Err(ErrorData::invalid_params(
                     "uploaded file exceeds Komodo's 2 MiB request limit",
                     None,
@@ -280,15 +292,14 @@ impl Storage {
         Ok(bytes)
     }
 
-    /// Replace file arguments with the uploaded text. Returns whether any
-    /// file was used, and the webhook token file for the handler to consume.
+    /// Replace file arguments with the uploaded text. Returns the webhook
+    /// token file for the handler to consume.
     pub(crate) async fn resolve(
         &self,
         tool: &str,
         owner: &str,
         arguments: &mut Map<String, Value>,
-    ) -> Result<(bool, Option<Upload>), ErrorData> {
-        let mut used = false;
+    ) -> Result<Option<Upload>, ErrorData> {
         for (_, parent, text) in TEXT_ARGUMENTS.iter().filter(|entry| entry.0 == tool) {
             let target = match parent {
                 Some(parent) => arguments.get_mut(*parent).and_then(Value::as_object_mut),
@@ -304,9 +315,9 @@ impl Storage {
                     None,
                 ));
             }
-            let file: Reference = serde_json::from_value(file).map_err(|_| {
+            let file: Reference = serde_json::from_value(file).map_err(|error| {
                 ErrorData::invalid_params(
-                    format!("{text}_file must be the file from {PREPARE_UPLOAD}"),
+                    format!("{text}_file must be the file from {PREPARE_UPLOAD}: {error}"),
                     None,
                 )
             })?;
@@ -315,20 +326,18 @@ impl Storage {
                 ErrorData::invalid_params("uploaded file must contain UTF-8 text", None)
             })?;
             target.insert((*text).to_owned(), content.into());
-            used = true;
         }
-        let token = match arguments
+        match arguments
             .get("secret")
             .and_then(|secret| secret.pointer("/file/uri"))
             .and_then(Value::as_str)
         {
-            Some(uri) if tool == "stacks_webhook_secret_write" => Some(Upload {
+            Some(uri) if tool == "stacks_webhook_secret_write" => Ok(Some(Upload {
                 uri: uri.to_owned(),
                 bytes: self.uploaded(owner, uri).await?,
-            }),
-            _ => None,
-        };
-        Ok((used || token.is_some(), token))
+            })),
+            _ => Ok(None),
+        }
     }
 
     /// Store a successful result as a JSON file and return its link instead.
@@ -342,8 +351,9 @@ impl Storage {
             return Ok(result);
         }
         result.content.clear();
-        let bytes = serde_json::to_vec(&result.structured_content.take())
-            .map_err(|_| ErrorData::internal_error("failed to serialize result file", None))?;
+        let bytes = serde_json::to_vec(&result.structured_content.take()).map_err(|error| {
+            ErrorData::internal_error(format!("failed to serialize result file: {error}"), None)
+        })?;
         let file = json!({
             "name": format!("{tool}.json"),
             "mimeType": "application/json",
@@ -477,13 +487,14 @@ pub(crate) fn catalog(mut catalog: ListToolsResult) -> ListToolsResult {
                 "type": "boolean",
                 "description": "Return the result as a JSON file with a download link."
             });
-            if let Some(branches) = tool
-                .output_schema
-                .as_mut()
-                .and_then(|schema| Arc::make_mut(schema).get_mut("anyOf"))
-                .and_then(Value::as_array_mut)
-            {
-                branches.push(transfer_schema("download"));
+            if let Some(schema) = &mut tool.output_schema {
+                let mut result = (**schema).clone();
+                let definitions = result.remove("$defs").unwrap_or_else(|| json!({}));
+                *schema = object(json!({
+                    "type": "object",
+                    "anyOf": [result, transfer_schema("download")],
+                    "$defs": definitions
+                }));
             }
         }
         for (_, parent, text) in TEXT_ARGUMENTS.iter().filter(|entry| entry.0 == tool.name) {

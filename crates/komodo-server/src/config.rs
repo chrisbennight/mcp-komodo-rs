@@ -11,15 +11,17 @@ use crate::{
     s3::Storage,
 };
 
-const MAXIMUM_SECRET_BYTES: usize = 16 * 1024;
 type EnvironmentLookup<'a> = dyn Fn(&'static str) -> Result<String, env::VarError> + 'a;
 
 /// Configuration needed by a local process using the read upstream identity.
 #[derive(Debug)]
 pub struct ReadSettings {
+    pub log_level: String,
     pub upstream_url: Url,
     pub upstream_timeout: Duration,
     pub request_timeout: Duration,
+    /// Largest Komodo response held in memory.
+    pub max_response_bytes: usize,
     pub credentials: Credentials,
 }
 
@@ -34,6 +36,7 @@ impl ReadSettings {
 
     fn from_environment(environment: &EnvironmentLookup<'_>) -> Result<Self, SettingsError> {
         Ok(Self {
+            log_level: value_or(environment, "KOMODO_MCP_LOG_LEVEL", "info"),
             credentials: Credentials::from_protected(
                 required_secret(environment, "KOMODO_MCP_READ_API_KEY")?,
                 required_secret(environment, "KOMODO_MCP_READ_API_SECRET")?,
@@ -46,16 +49,17 @@ impl ReadSettings {
                 environment,
                 "KOMODO_MCP_UPSTREAM_TIMEOUT_SECONDS",
                 20_u64,
-                1,
-                120,
             )?),
             request_timeout: Duration::from_secs(parse_number(
                 environment,
                 "KOMODO_MCP_REQUEST_TIMEOUT_SECONDS",
                 30_u64,
-                1,
-                120,
             )?),
+            max_response_bytes: parse_number(
+                environment,
+                "KOMODO_MCP_MAX_RESPONSE_BYTES",
+                komodo_api::DEFAULT_MAXIMUM_RESPONSE_BYTES,
+            )?,
         })
     }
 }
@@ -74,6 +78,8 @@ pub struct Settings {
     pub request_timeout: Duration,
     pub max_concurrent_requests: usize,
     pub max_body_bytes: usize,
+    /// Largest Komodo response, and the memory for waiting credential files.
+    pub max_response_bytes: usize,
     pub bearers: Arc<GatewayBearers>,
     pub identity: Option<IdentityVerifierSettings>,
     pub authentik: Option<AuthentikSettings>,
@@ -96,10 +102,10 @@ pub enum SettingsError {
         variable: &'static str,
         message: String,
     },
-    #[error("secret environment variable {0} is unavailable or invalid")]
+    #[error("secret environment variable {0} is missing, empty or not UTF-8")]
     SecretEnvironment(&'static str),
     #[error("invalid S3 settings: {0}")]
-    Storage(&'static str),
+    Storage(String),
     #[error(transparent)]
     Auth(#[from] AuthConfigError),
     #[error(transparent)]
@@ -111,7 +117,7 @@ impl Settings {
     ///
     /// # Errors
     ///
-    /// Returns an error when required values are absent, unsafe, malformed, or out of bounds.
+    /// Returns an error when required values are absent, unsafe, or malformed.
     pub fn from_env() -> Result<Self, SettingsError> {
         Self::from_environment(&|variable| env::var(variable))
     }
@@ -145,7 +151,7 @@ impl Settings {
         Ok(Self {
             host: listener.host,
             port: listener.port,
-            log_level: value_or(environment, "KOMODO_MCP_LOG_LEVEL", "info"),
+            log_level: read.log_level,
             upstream_url: read.upstream_url,
             upstream_timeout: read.upstream_timeout,
             read_credentials: read.credentials,
@@ -163,16 +169,13 @@ impl Settings {
                 environment,
                 "KOMODO_MCP_MAX_CONCURRENT_REQUESTS",
                 32_usize,
-                1,
-                256,
             )?,
             max_body_bytes: parse_number(
                 environment,
                 "KOMODO_MCP_MAX_BODY_BYTES",
-                1024_usize * 1024,
-                1024,
                 4 * 1024 * 1024,
             )?,
+            max_response_bytes: read.max_response_bytes,
             bearers: Arc::new(GatewayBearers::from_protected(current, previous)?),
             identity: identity_settings(environment)?,
             authentik: authentik_settings(environment)?,
@@ -194,7 +197,7 @@ impl Settings {
     ) -> Result<ListenerSettings, SettingsError> {
         Ok(ListenerSettings {
             host: value_or(environment, "KOMODO_MCP_HOST", "0.0.0.0"),
-            port: parse_number(environment, "KOMODO_MCP_PORT", 8000_u16, 1, u16::MAX)?,
+            port: parse_number(environment, "KOMODO_MCP_PORT", 8000_u16)?,
         })
     }
 }
@@ -317,7 +320,7 @@ fn validate_secret(
     variable: &'static str,
     value: String,
 ) -> Result<Zeroizing<String>, SettingsError> {
-    if value.is_empty() || value.len() > MAXIMUM_SECRET_BYTES {
+    if value.is_empty() {
         return Err(SettingsError::SecretEnvironment(variable));
     }
     Ok(Zeroizing::new(value))
@@ -348,45 +351,25 @@ fn value_or(environment: &EnvironmentLookup<'_>, variable: &'static str, default
     optional(environment, variable).unwrap_or_else(|| default.to_owned())
 }
 
+/// Read a positive number.
 fn parse_number<T>(
     environment: &EnvironmentLookup<'_>,
     variable: &'static str,
     default: T,
-    minimum: T,
-    maximum: T,
 ) -> Result<T, SettingsError>
 where
-    T: Copy + PartialOrd + std::str::FromStr,
+    T: Default + PartialEq + std::str::FromStr,
     T::Err: std::fmt::Display,
 {
-    let raw = optional(environment, variable);
-    parse_number_value(variable, raw.as_deref(), default, minimum, maximum)
-}
-
-fn parse_number_value<T>(
-    variable: &'static str,
-    raw: Option<&str>,
-    default: T,
-    minimum: T,
-    maximum: T,
-) -> Result<T, SettingsError>
-where
-    T: Copy + PartialOrd + std::str::FromStr,
-    T::Err: std::fmt::Display,
-{
-    let value = raw.map_or(Ok(default), |raw| {
-        raw.parse::<T>().map_err(|error| SettingsError::Invalid {
-            variable,
-            message: error.to_string(),
-        })
-    })?;
-    if value < minimum || value > maximum {
-        return Err(SettingsError::Invalid {
-            variable,
-            message: "value is outside the supported range".into(),
-        });
-    }
-    Ok(value)
+    let Some(raw) = optional(environment, variable) else {
+        return Ok(default);
+    };
+    let message = match raw.parse::<T>() {
+        Ok(value) if value != T::default() => return Ok(value),
+        Ok(_) => "the value must not be zero".to_owned(),
+        Err(error) => error.to_string(),
+    };
+    Err(SettingsError::Invalid { variable, message })
 }
 
 fn parse_url(variable: &'static str, value: &str) -> Result<Url, SettingsError> {
@@ -408,8 +391,8 @@ fn parse_csv(value: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAXIMUM_SECRET_BYTES, Settings, SettingsError, administrative_credentials,
-        authentik_settings, identity_settings, parse_csv, parse_number_value, validate_secret,
+        Settings, SettingsError, administrative_credentials, authentik_settings, identity_settings,
+        parse_csv, parse_number,
     };
 
     use crate::auth::{AuthConfigError, IdentityVerifier};
@@ -589,39 +572,12 @@ mod tests {
     }
 
     #[test]
-    fn environment_secrets_are_bounded_nonempty_and_preserve_values() {
-        let valid = validate_secret("TEST_SECRET", " secret-value ".into()).expect("valid secret");
-        assert_eq!(valid.as_str(), " secret-value ");
-        assert_eq!(
-            validate_secret("TEST_SECRET", "x".repeat(MAXIMUM_SECRET_BYTES))
-                .expect("maximum secret")
-                .len(),
-            MAXIMUM_SECRET_BYTES
-        );
-        for value in [String::new(), "x".repeat(MAXIMUM_SECRET_BYTES + 1)] {
-            assert!(matches!(
-                validate_secret("TEST_SECRET", value),
-                Err(SettingsError::SecretEnvironment("TEST_SECRET"))
-            ));
-        }
-    }
-
-    #[test]
-    fn bounded_numbers_accept_only_the_inclusive_contract() {
-        assert_eq!(
-            parse_number_value("TEST_NUMBER", None, 20_u64, 1, 120).expect("default"),
-            20
-        );
-        assert_eq!(
-            parse_number_value("TEST_NUMBER", Some("1"), 20_u64, 1, 120).expect("minimum"),
-            1
-        );
-        assert_eq!(
-            parse_number_value("TEST_NUMBER", Some("120"), 20_u64, 1, 120).expect("maximum"),
-            120
-        );
-        for invalid in ["0", "121", "not-a-number"] {
-            assert!(parse_number_value("TEST_NUMBER", Some(invalid), 20_u64, 1, 120).is_err());
+    fn numbers_are_positive_without_a_maximum() {
+        let read = |raw: &'static str| parse_number(&move |_| Ok(raw.to_owned()), "TEST", 20_u64);
+        assert_eq!(read("").expect("default"), 20);
+        assert_eq!(read("86400").expect("large value"), 86_400);
+        for invalid in ["0", "-1", "not-a-number"] {
+            assert!(read(invalid).is_err());
         }
     }
 

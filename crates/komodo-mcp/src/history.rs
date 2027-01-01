@@ -22,7 +22,7 @@ pub(super) struct HistoryDocument {
     /// Native metadata for the exact original credential-bearing document.
     original_file: Option<FileValue>,
     /// Why a credential-bearing original cannot currently be transferred.
-    original_file_unavailable: Option<&'static str>,
+    original_file_unavailable: Option<String>,
     /// Why no safe inline projection is available. The original remains file-only.
     #[serde(skip_serializing_if = "Option::is_none")]
     format_error: Option<HistoryFormatError>,
@@ -31,7 +31,7 @@ pub(super) struct HistoryDocument {
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct HistoryFormatError {
-    message: &'static str,
+    message: String,
     byte_range: Option<HistoryByteRange>,
 }
 
@@ -58,7 +58,7 @@ impl PreparedDocument {
                     credential_fields: Vec::new(),
                     original: Some(Zeroizing::new(original.into_bytes())),
                     format_error: Some(HistoryFormatError {
-                        message: "Core history document is not valid TOML",
+                        message: error.message().to_owned(),
                         byte_range: error.span().map(|span| HistoryByteRange {
                             start: span.start,
                             end: span.end,
@@ -107,12 +107,12 @@ impl PreparedDocument {
             if let Some((owner, files)) = &handler.credential_files {
                 match files.publish(owner, name, "application/toml", bytes) {
                     Ok(file) => result.original_file = Some(file),
-                    Err(_) => {
-                        result.original_file_unavailable = Some("native file capacity unavailable");
+                    Err(error) => {
+                        result.original_file_unavailable = Some(error.message.into_owned());
                     }
                 }
             } else {
-                result.original_file_unavailable = Some("native file transfer required");
+                result.original_file_unavailable = Some("native file transfer required".to_owned());
             }
         }
         result
@@ -680,13 +680,13 @@ mod tests {
     }
 
     #[test]
-    fn malformed_toml_is_an_explicit_format_failure_without_source_values() {
+    fn malformed_toml_is_an_explicit_format_failure() {
         let source = "[[stack]]\n[stack.config]\nwebhook_secret = 'synthetic-private-sentinel";
         let document = PreparedDocument::parse(source.into());
         assert!(document.toml.is_empty());
         assert_eq!(*document.original.unwrap(), source.as_bytes());
         let error = document.format_error.unwrap();
-        assert_eq!(error.message, "Core history document is not valid TOML");
+        assert!(error.message.contains("literal string"), "{error:?}");
         assert!(error.byte_range.is_some());
         assert!(!format!("{error:?}").contains("synthetic-private-sentinel"));
     }

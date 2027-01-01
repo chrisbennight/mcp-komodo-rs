@@ -33,18 +33,18 @@ and the fields in the
 
 Inventory searches use the native positive-limit pagination introduced by
 [Core 2.3](https://github.com/moghtech/komodo/blob/v2.3.3/client/core/rs/src/api/read/stack.rs).
-Older Core uses a bounded complete-inventory request on page zero; later pages
+Older Core uses a complete-inventory request on page zero; later pages
 are explicitly unsupported. Stable ObjectId selectors use the shared exact
 names/ids filter on both release forms. Newer Core name selectors use escaped,
 case-insensitive terms with local exact-match and ambiguity checks; older Core
-retains the legacy bounded name search. The shared transport body cap still
+retains the legacy name search. The shared transport body cap still
 applies to every response, including a single unusually large resource.
 
 Core uses `mogh_error` 1.0.4 for HTTP failures. Its
 [`Serror` source](https://docs.rs/mogh_error/1.0.4/src/mogh_error/serror.rs.html)
 defines the `error` and `trace` diagnostic fields retained by this adapter. HTTP
 status and the named request accompany those fields. UTF-8 non-JSON failures are
-represented as diagnostic text under the same upstream response bound. `error`
+represented as diagnostic text under the same response limit. `error`
 holds the outermost anyhow message and `trace` its causes.
 
 Core 2.3.4 turns almost every handler error into HTTP 500, including permission
