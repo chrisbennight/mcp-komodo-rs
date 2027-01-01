@@ -46,10 +46,10 @@ sensitive_paths:
   - deny.toml
   - .github/dependabot.yml
 impact_map:
-  crates/komodo-api/**: "Komodo credential, request, response-size, retry, and sensitive-field normalization boundary"
+  crates/komodo-api/**: "Komodo credential, request, response-bound, retry, and sensitive-field normalization boundary"
   crates/komodo-mcp/**: "Model-visible schemas, tool dispatch, annotations, and gateway classification registry"
   crates/komodo-server/src/auth.rs: "Private bearer and gateway identity JWT verification boundary"
-  crates/komodo-server/src/config.rs: "Environment-injected secret and runtime configuration boundary"
+  crates/komodo-server/src/config.rs: "Environment-injected secret and bounded runtime configuration boundary"
   Dockerfile: "Published non-root service image and build supply chain"
   .github/workflows/**: "CI and GHCR publication boundary"
   .gitea/pr-review/**: "AERB review and security policy"
