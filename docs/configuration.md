@@ -211,7 +211,7 @@ reason.
 Mode flags are mutually exclusive:
 
 - `--stdio` serves the selected local profile over stdin/stdout.
-  Initialization and output each have a 30-second deadline. See [stdio limits](quickstart.md#limits-and-failures).
+  See [stdio limits](quickstart.md#limits-and-failures).
 - `--emit-tools-json` prints the full standard MCP `tools/list` catalog without
   loading runtime credentials. Add `--tool-profile` to inspect the selected
   capability catalog. It includes schemas and annotations.

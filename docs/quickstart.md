@@ -94,7 +94,7 @@ upstream and does not create resources in Komodo.
 
 Input uses newline-delimited JSON. Malformed frames or duplicate pending request
 IDs close the connection. Partial frames survive normal task
-cancellation. Initialization and output each have a 30-second deadline.
+cancellation.
 Each tool call gets a fresh `KOMODO_MCP_REQUEST_TIMEOUT_SECONDS` deadline
 (default 30) covering resolution, retries and submission.
 If a write may have reached Core, [reconcile it](reconciliation.md) before another write.

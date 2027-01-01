@@ -180,11 +180,10 @@ async fn serve_stdio(profile: ToolProfile) -> Result<()> {
     .with_tool_profile(profile)
     .with_call_timeout(settings.request_timeout);
     let transport = komodo_server::stdio::Stdio::new(tokio::io::stdin(), tokio::io::stdout());
-    let service =
-        tokio::time::timeout(std::time::Duration::from_secs(30), handler.serve(transport))
-            .await
-            .context("MCP initialization timed out")?
-            .context("MCP initialization failed")?;
+    let service = handler
+        .serve(transport)
+        .await
+        .context("MCP initialization failed")?;
     service.waiting().await.context("MCP service failed")?;
     Ok(())
 }

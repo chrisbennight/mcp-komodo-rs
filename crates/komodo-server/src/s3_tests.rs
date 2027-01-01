@@ -350,14 +350,14 @@ async fn unusable_uploads_are_refused_before_any_write() {
     let binary = fixture.upload("person", vec![0xff]).await;
     for (arguments, reason) in [
         (json!({"contents":"x","contents_file":file}), "not both"),
-        (json!({"contents_file":missing}), "unavailable"),
+        (json!({"contents_file":missing}), "HTTP 404"),
         (
             json!({"contents_file":{"uri":"komodo-s3:../outputs/x"}}),
-            "unavailable",
+            "prepare_upload",
         ),
         (
             json!({"contents_file":{"uri":"mcp-file://komodo/x"}}),
-            "unavailable",
+            "prepare_upload",
         ),
         (json!({"contents_file":"x"}), "prepare_upload"),
         (json!({"contents_file":large}), "2 MiB"),

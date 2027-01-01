@@ -251,7 +251,7 @@ impl Storage {
 
     async fn uploaded(&self, owner: &str, uri: &str) -> Result<Zeroizing<Vec<u8>>, ErrorData> {
         let unavailable =
-            || ErrorData::invalid_params("uploaded file is unavailable for this caller", None);
+            || ErrorData::invalid_params("the file reference is not one from prepare_upload", None);
         let id = uri.strip_prefix(PREFIX).ok_or_else(unavailable)?;
         // An identifier is one path segment, so it cannot leave the owner's keys.
         if URL_SAFE_NO_PAD
@@ -272,7 +272,6 @@ impl Storage {
             .map_err(|error| unreachable("download", error))?;
         match response.status() {
             reqwest::StatusCode::OK => {}
-            reqwest::StatusCode::NOT_FOUND => return Err(unavailable()),
             _ => return Err(refused("download", response).await),
         }
         let mut bytes = Zeroizing::new(Vec::new());

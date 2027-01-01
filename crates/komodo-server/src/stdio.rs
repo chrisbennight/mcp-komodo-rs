@@ -1,6 +1,6 @@
 //! Newline-delimited MCP transport for a local process.
 
-use std::{io, sync::Arc, time::Duration};
+use std::{io, sync::Arc};
 
 use rmcp::{
     RoleServer,
@@ -14,8 +14,6 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     sync::Mutex,
 };
-
-const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Malformed input closes the stream. A partial input buffer survives
 /// cancellation of `receive`. This transport is local-only.
@@ -101,13 +99,10 @@ where
             };
             let mut bytes = serde_json::to_vec(&item).map_err(io::Error::other)?;
             bytes.push(b'\n');
-            tokio::time::timeout(WRITE_TIMEOUT, async {
-                let mut writer = write.lock().await;
-                writer.write_all(&bytes).await?;
-                writer.flush().await
-            })
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "MCP output timed out"))??;
+            let mut writer = write.lock().await;
+            writer.write_all(&bytes).await?;
+            writer.flush().await?;
+            drop(writer);
             if let Some(id) = id {
                 pending
                     .lock()
@@ -135,16 +130,14 @@ where
 
     async fn close(&mut self) -> Result<(), io::Error> {
         self.closed = true;
-        tokio::time::timeout(WRITE_TIMEOUT, async {
-            self.write.lock().await.shutdown().await
-        })
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "MCP close timed out"))?
+        self.write.lock().await.shutdown().await
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[tokio::test]
