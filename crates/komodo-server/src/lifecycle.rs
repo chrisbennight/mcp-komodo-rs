@@ -141,6 +141,34 @@ impl HttpBody for LifetimeBody {
 pub(crate) struct ScopedMcp {
     pub(crate) handler: KomodoMcp,
     pub(crate) files: Arc<crate::files::TransferFiles>,
+    /// Storage and tool definitions for agentgateway callers.
+    pub(crate) s3: Option<(Arc<crate::s3::Storage>, Arc<ListToolsResult>)>,
+}
+
+/// Stop waiting for storage when the request ends. Every use comes before a
+/// write or after a read, so no write can be left uncertain.
+async fn within<T>(
+    budget: &ExecutionBudget,
+    work: impl Future<Output = Result<T, ErrorData>>,
+) -> Result<T, ErrorData> {
+    tokio::select! {
+        biased;
+        () = budget.ended() => Err(budget.check().expect_err("the request has ended")),
+        result = work => result,
+    }
+}
+
+impl ScopedMcp {
+    /// S3 applies only to agentgateway callers. Waygate callers keep their
+    /// definitions and native transfers.
+    fn s3_for(
+        &self,
+        context: &RequestContext<RoleServer>,
+    ) -> Option<&(Arc<crate::s3::Storage>, Arc<ListToolsResult>)> {
+        let parts = context.extensions.get::<Parts>()?;
+        let principal = parts.extensions.get::<crate::auth::IdentityPrincipal>()?;
+        self.s3.as_ref().filter(|_| principal.authentik)
+    }
 }
 
 impl ServerHandler for ScopedMcp {
@@ -157,12 +185,15 @@ impl ServerHandler for ScopedMcp {
         params: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        if let Some((_, catalog)) = self.s3_for(&context) {
+            return Ok(ListToolsResult::clone(catalog));
+        }
         self.handler.list_tools(params, context).await
     }
 
     async fn call_tool(
         &self,
-        params: CallToolRequestParams,
+        mut params: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let lease = context
@@ -177,12 +208,45 @@ impl ServerHandler for ScopedMcp {
             .and_then(|parts| parts.extensions.get::<crate::auth::IdentityPrincipal>())
             .map(crate::auth::IdentityPrincipal::file_owner)
             .ok_or_else(|| ErrorData::internal_error("verified file owner unavailable", None))?;
-        self.handler
+        let handler = self
+            .handler
             .clone()
-            .with_execution_budget(lease.budget.clone())
-            .with_credential_files(owner, self.files.clone())
-            .call_tool(params, context)
-            .await
+            .with_execution_budget(lease.budget.clone());
+        // Unknown and disabled tools fall through to the handler's refusal.
+        let Some((storage, tool)) = self.s3_for(&context).and_then(|(storage, catalog)| {
+            let tool = catalog.tools.iter().find(|tool| tool.name == params.name)?;
+            Some((Arc::clone(storage), tool.clone()))
+        }) else {
+            return handler
+                .with_credential_files(owner, self.files.clone())
+                .call_tool(params, context)
+                .await;
+        };
+        let name = params.name.clone();
+        if [crate::s3::PREPARE_UPLOAD, crate::s3::PREPARE_DOWNLOAD].contains(&name.as_ref()) {
+            let prepared = storage.prepare(&name, &owner, params.arguments, &self.files);
+            return within(&lease.budget, prepared).await.map(Into::into);
+        }
+        let arguments = params.arguments.get_or_insert_default();
+        let to_file = crate::s3::wants_file(&tool, arguments);
+        let (uploaded, upload) =
+            within(&lease.budget, storage.resolve(&name, &owner, arguments)).await?;
+        let files = crate::s3::RequestFiles {
+            shared: self.files.clone(),
+            upload: std::sync::Mutex::new(upload),
+        };
+        let mut handler = handler.with_credential_files(owner.clone(), Arc::new(files));
+        if uploaded {
+            handler = handler.with_write_content_limit(crate::s3::MAX_UPLOAD_BYTES);
+        }
+        match handler.call_tool(params, context).await? {
+            CallToolResponse::Complete(result) if to_file => {
+                within(&lease.budget, storage.result_file(&name, &owner, result))
+                    .await
+                    .map(Into::into)
+            }
+            response => Ok(response),
+        }
     }
 
     async fn on_custom_request(

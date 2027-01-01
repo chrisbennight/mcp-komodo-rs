@@ -57,7 +57,7 @@ Follow `nextOffset` within that page before `nextPage`, resetting offset to zero
 when advancing. Local substring matching can produce an empty page that still
 has `nextPage`; follow it to continue the search. Core 2.1 uses its legacy
 complete-inventory request on page zero and explicitly rejects nonzero pages.
-Every response retains the two MiB body bound rather than silently truncating.
+Every response has a 16 MiB body bound. A larger one is refused, not truncated.
 Resource pages never advertise an offset beyond 10000. `truncated: true` means
 matching items remain beyond that supported local range; narrow the query.
 `operations_search` accepts the upstream unsigned page index and fetches one
@@ -207,7 +207,8 @@ Published input schemas include numeric ranges, collection sizes, and necessary
 string-length bounds and control-character exclusions. JSON Schema counts characters, while runtime string limits
 count UTF-8 bytes: 128 for selectors, operation ids, service names, and queries;
 512 for paths; and 262144 for written content, commands, and custom webhook
-secrets. Field descriptions state these byte limits. Unicode remains supported,
+secrets. Text supplied as an [S3 file](file-transfers.md#s3-links-for-agentgateway-callers)
+can be up to 2 MiB. Field descriptions state these byte limits. Unicode remains supported,
 but a multibyte value can satisfy `maxLength` and still exceed its byte budget.
 Runtime validation also checks control characters and whether a partial intent
 actually supplies a change. No schema check replaces that validation.
@@ -320,7 +321,7 @@ can shift offsets; reconcile important results against resource/operation IDs.
 
 Pagination does not shorten an individual file or log stage. Log-stage record
 limits differ from the line count accepted by `stacks_logs_tail`. The upstream
-two-MiB response limit still applies before local pagination; an oversized source
+16 MiB response limit still applies before local pagination; an oversized source
 fails explicitly and is never presented as a complete page.
 
 ## Mutation contract

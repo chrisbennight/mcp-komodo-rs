@@ -48,9 +48,9 @@ mod tests {
     async fn native_pages_and_exact_ids_do_not_download_the_complete_inventory() {
         let server = MockServer::start().await;
         let id = "0123456789abcdef01234567";
-        let all = vec![item(id, "application"); 2500];
+        let all = vec![item(id, "application"); crate::MAXIMUM_RESPONSE_BYTES / 800];
         assert!(serde_json::to_vec(&all).unwrap().len() > crate::MAXIMUM_RESPONSE_BYTES);
-        // The old unfiltered request would exceed the transport's unchanged body cap.
+        // The old unfiltered request would exceed the transport's body cap.
         Mock::given(body_json(
             json!({"type":"ListStacks","params":{"query":{},"limit":0}}),
         ))

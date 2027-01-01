@@ -173,6 +173,8 @@ pub struct IdentityPrincipal {
     issuer: String,
     pub subject: String,
     pub groups: Vec<String>,
+    /// Verified from an Authentik token, which only agentgateway sends.
+    pub(crate) authentik: bool,
 }
 
 impl IdentityPrincipal {
@@ -311,6 +313,7 @@ impl IdentityVerifier {
             issuer: self.settings.issuer.clone(),
             subject: claims.sub,
             groups: claims.groups,
+            authentik: false,
         })
     }
 
@@ -421,6 +424,7 @@ impl AuthentikVerifier {
             issuer: self.identity.settings.issuer.clone(),
             subject: claims.sub,
             groups: Vec::new(),
+            authentik: true,
         })
     }
 }

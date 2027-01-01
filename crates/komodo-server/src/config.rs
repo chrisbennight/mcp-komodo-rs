@@ -6,7 +6,10 @@ use zeroize::Zeroizing;
 
 use komodo_api::Credentials;
 
-use crate::auth::{AuthConfigError, AuthentikSettings, GatewayBearers, IdentityVerifierSettings};
+use crate::{
+    auth::{AuthConfigError, AuthentikSettings, GatewayBearers, IdentityVerifierSettings},
+    s3::Storage,
+};
 
 const MAXIMUM_SECRET_BYTES: usize = 16 * 1024;
 type EnvironmentLookup<'a> = dyn Fn(&'static str) -> Result<String, env::VarError> + 'a;
@@ -74,6 +77,8 @@ pub struct Settings {
     pub bearers: Arc<GatewayBearers>,
     pub identity: IdentityVerifierSettings,
     pub authentik: Option<AuthentikSettings>,
+    /// File storage for agentgateway callers.
+    pub s3: Option<Arc<Storage>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +98,8 @@ pub enum SettingsError {
     },
     #[error("secret environment variable {0} is unavailable or invalid")]
     SecretEnvironment(&'static str),
+    #[error("invalid S3 settings: {0}")]
+    Storage(&'static str),
     #[error(transparent)]
     Auth(#[from] AuthConfigError),
     #[error(transparent)]
@@ -179,6 +186,7 @@ impl Settings {
                 cache_ttl: Duration::from_mins(5),
             },
             authentik: authentik_settings(environment)?,
+            s3: storage(environment, read.upstream_timeout)?,
         })
     }
 
@@ -225,6 +233,27 @@ fn authentik_settings(
         },
         audience: required(environment, AUDIENCE)?,
     }))
+}
+
+/// Storage is off until its credentials are supplied. Then every setting is required.
+fn storage(
+    environment: &EnvironmentLookup<'_>,
+    timeout: Duration,
+) -> Result<Option<Arc<Storage>>, SettingsError> {
+    const CREDENTIALS: &str = "KOMODO_MCP_AGW_S3_CREDENTIALS";
+    const ENDPOINT: &str = "KOMODO_MCP_S3_ENDPOINT";
+    let Some(credentials) = optional_secret(environment, CREDENTIALS)? else {
+        return Ok(None);
+    };
+    Storage::new(
+        parse_url(ENDPOINT, &required(environment, ENDPOINT)?)?,
+        required(environment, "KOMODO_MCP_S3_REGION")?,
+        required(environment, "KOMODO_MCP_AGW_S3_BUCKET")?,
+        &credentials,
+        timeout,
+    )
+    .map(|storage| Some(Arc::new(storage)))
+    .map_err(SettingsError::Storage)
 }
 
 fn required_secret(
@@ -371,6 +400,53 @@ mod tests {
     };
 
     use crate::auth::{AuthConfigError, IdentityVerifier};
+
+    #[test]
+    fn storage_is_off_without_credentials_and_complete_with_them() {
+        let configured = |change: Option<(&'static str, &'static str)>| {
+            super::storage(
+                &move |variable| {
+                    let value = match (variable, change) {
+                        (name, Some((changed, value))) if name == changed => value,
+                        ("KOMODO_MCP_AGW_S3_CREDENTIALS", _) => {
+                            r#"{"accessKeyId":"key","secretAccessKey":"synthetic-secret"}"#
+                        }
+                        ("KOMODO_MCP_S3_ENDPOINT", _) => "https://s3.example.com",
+                        ("KOMODO_MCP_S3_REGION", _) => "garage",
+                        ("KOMODO_MCP_AGW_S3_BUCKET", _) => "komodo-files",
+                        _ => return Err(std::env::VarError::NotPresent),
+                    };
+                    Ok(value.to_owned())
+                },
+                std::time::Duration::from_secs(1),
+            )
+        };
+        let storage = configured(None).unwrap().unwrap();
+        assert!(!format!("{storage:?}").contains("synthetic-secret"));
+        assert!(
+            configured(Some(("KOMODO_MCP_AGW_S3_CREDENTIALS", "")))
+                .unwrap()
+                .is_none()
+        );
+        for name in [
+            "KOMODO_MCP_S3_ENDPOINT",
+            "KOMODO_MCP_S3_REGION",
+            "KOMODO_MCP_AGW_S3_BUCKET",
+        ] {
+            assert!(matches!(
+                configured(Some((name, ""))),
+                Err(SettingsError::Missing(missing)) if missing == name
+            ));
+        }
+        for (name, value) in [
+            ("KOMODO_MCP_S3_ENDPOINT", "http://s3.example.com"),
+            ("KOMODO_MCP_AGW_S3_CREDENTIALS", "synthetic-secret"),
+        ] {
+            let error = configured(Some((name, value))).unwrap_err();
+            assert!(matches!(error, SettingsError::Storage(_)));
+            assert!(!error.to_string().contains("synthetic-secret"));
+        }
+    }
 
     #[test]
     fn administrative_credentials_are_optional_but_a_supplied_pair_must_be_complete() {

@@ -66,11 +66,18 @@ pub fn build_router(
     });
     let handler_files = files.clone();
     let handler = handler.with_inspection_limit(settings.max_concurrent_requests);
+    let s3 = settings.s3.clone().map(|storage| {
+        (
+            storage,
+            Arc::new(crate::s3::catalog(handler.available_tools())),
+        )
+    });
     let service = StreamableHttpService::new(
         move || {
             Ok(ScopedMcp {
                 handler: handler.clone(),
                 files: handler_files.clone(),
+                s3: s3.clone(),
             })
         },
         Arc::new(LocalSessionManager::default()),
@@ -348,6 +355,7 @@ mod tests {
                 cache_ttl: Duration::from_mins(1),
             },
             authentik: None,
+            s3: None,
         }
     }
 

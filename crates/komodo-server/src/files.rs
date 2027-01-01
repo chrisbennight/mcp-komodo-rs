@@ -30,9 +30,10 @@ use zeroize::Zeroizing;
 const URI_PREFIX: &str = "mcp-file://komodo/";
 const HTTP_PREFIX: &str = "/file-transfers/";
 const MAX_UPLOAD_BYTES: usize = 256 * 1024;
-const MAX_DOWNLOAD_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ENTRIES: usize = 64;
 const MAX_STORED_BYTES: usize = 16 * 1024 * 1024;
+/// One original may use the whole store, so no result loses it by size alone.
+const MAX_DOWNLOAD_BYTES: usize = MAX_STORED_BYTES;
 const FILE_TTL: Duration = Duration::from_mins(5);
 const GRANT_TTL: Duration = Duration::from_mins(1);
 
@@ -77,7 +78,7 @@ struct Grant {
 struct Entry {
     owner: String,
     file: FileValue,
-    bytes: Option<StoredBytes>,
+    bytes: Option<Arc<StoredBytes>>,
     expected_digest: Option<[u8; 32]>,
     expected_size: Option<u64>,
     expires: Instant,
@@ -110,8 +111,47 @@ impl StoredBytes {
     }
 }
 
+/// Shares stored bytes without copying them, and keeps their capacity in use.
+struct SharedBytes(Arc<StoredBytes>);
+
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+/// One waiting download held by a single request. Dropping it without
+/// [`Self::delivered`] makes the file available again, so a failed or
+/// cancelled delivery can be repeated.
+pub(crate) struct ClaimedDownload<'a> {
+    files: &'a TransferFiles,
+    id: String,
+    entry: Option<Entry>,
+    pub(crate) file: FileValue,
+    pub(crate) bytes: Bytes,
+}
+
+impl ClaimedDownload<'_> {
+    pub(crate) fn delivered(mut self) -> FileValue {
+        self.entry = None;
+        self.file.clone()
+    }
+}
+
+impl Drop for ClaimedDownload<'_> {
+    fn drop(&mut self) {
+        if let Some(entry) = self.entry.take() {
+            self.files
+                .entries
+                .lock()
+                .expect("credential transfer registry poisoned")
+                .insert(std::mem::take(&mut self.id), entry);
+        }
+    }
+}
+
 struct DownloadBody {
-    stored: StoredBytes,
+    stored: Arc<StoredBytes>,
     offset: usize,
 }
 
@@ -141,7 +181,7 @@ impl HttpBody for DownloadBody {
     }
 }
 
-fn random_id() -> Result<String, ErrorData> {
+pub(crate) fn random_id() -> Result<String, ErrorData> {
     let mut bytes = [0_u8; 32];
     getrandom::fill(&mut bytes)
         .map_err(|_| ErrorData::internal_error("file authorization entropy unavailable", None))?;
@@ -209,7 +249,7 @@ pub(crate) fn supports_http(meta: &MetaObject, direction: &str) -> bool {
 }
 
 impl TransferFiles {
-    fn store_bytes(&self, bytes: Zeroizing<Vec<u8>>) -> Result<StoredBytes, ErrorData> {
+    fn store_bytes(&self, bytes: Zeroizing<Vec<u8>>) -> Result<Arc<StoredBytes>, ErrorData> {
         let amount = u32::try_from(bytes.len()).expect("bounded credential transfer size");
         let capacity = self
             .capacity
@@ -218,10 +258,10 @@ impl TransferFiles {
             .map_err(|_| {
                 ErrorData::internal_error("credential transfer capacity unavailable", None)
             })?;
-        Ok(StoredBytes {
+        Ok(Arc::new(StoredBytes {
             bytes,
             _capacity: capacity,
-        })
+        }))
     }
 
     fn admits_grant(&self, id: &str, token: &str, direction: Direction) -> bool {
@@ -253,6 +293,33 @@ impl TransferFiles {
             }
         }
     }
+    /// Take one waiting download for its verified owner.
+    pub(crate) fn claim_download(
+        &self,
+        owner: &str,
+        uri: &str,
+    ) -> Result<ClaimedDownload<'_>, ErrorData> {
+        let id = file_id(uri)?;
+        let mut entries = self
+            .entries
+            .lock()
+            .expect("credential transfer registry poisoned");
+        prune(&mut entries);
+        let bytes = entries
+            .get(id)
+            .filter(|entry| entry.owner == owner && !entry.uploaded)
+            .and_then(|entry| entry.bytes.clone())
+            .ok_or_else(unavailable)?;
+        let entry = entries.remove(id).ok_or_else(unavailable)?;
+        Ok(ClaimedDownload {
+            files: self,
+            id: id.to_owned(),
+            file: entry.file.clone(),
+            entry: Some(entry),
+            bytes: Bytes::from_owner(SharedBytes(bytes)),
+        })
+    }
+
     pub(crate) fn authorize_upload(
         &self,
         owner: &str,
@@ -387,7 +454,7 @@ impl TransferFiles {
         Ok(())
     }
 
-    fn download(&self, id: &str, token: &str) -> Result<StoredBytes, ErrorData> {
+    fn download(&self, id: &str, token: &str) -> Result<Arc<StoredBytes>, ErrorData> {
         let mut entries = self
             .entries
             .lock()
@@ -480,6 +547,7 @@ impl CredentialFiles for TransferFiles {
         entries
             .remove(id)
             .and_then(|entry| entry.bytes)
+            .and_then(Arc::into_inner)
             .map(|stored| stored.bytes)
             .ok_or_else(unavailable)
     }
@@ -585,13 +653,14 @@ mod tests {
 
     #[test]
     fn pending_downloads_keep_their_byte_capacity_after_leaving_the_registry() {
+        const SHARE: usize = MAX_STORED_BYTES / 8;
         let files = TransferFiles::default();
         let file = files
             .publish(
                 "alice",
                 "token",
                 "text/plain",
-                Zeroizing::new(vec![1; MAX_DOWNLOAD_BYTES]),
+                Zeroizing::new(vec![1; SHARE]),
             )
             .unwrap();
         let authorization = files
@@ -611,17 +680,14 @@ mod tests {
             )
             .unwrap();
         assert!(files.entries.lock().unwrap().is_empty());
-        assert_eq!(
-            files.capacity.available_permits(),
-            MAX_STORED_BYTES - MAX_DOWNLOAD_BYTES
-        );
-        for _ in 1..MAX_STORED_BYTES / MAX_DOWNLOAD_BYTES {
+        assert_eq!(files.capacity.available_permits(), MAX_STORED_BYTES - SHARE);
+        for _ in 1..MAX_STORED_BYTES / SHARE {
             files
                 .publish(
                     "alice",
                     "token",
                     "text/plain",
-                    Zeroizing::new(vec![1; MAX_DOWNLOAD_BYTES]),
+                    Zeroizing::new(vec![1; SHARE]),
                 )
                 .unwrap();
         }
