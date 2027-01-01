@@ -81,7 +81,6 @@ pub struct Settings {
     /// Largest Komodo response, and the memory for waiting credential files.
     pub max_response_bytes: usize,
     pub bearers: Arc<GatewayBearers>,
-    pub identity: Option<IdentityVerifierSettings>,
     pub authentik: Option<AuthentikSettings>,
     /// File storage for agentgateway callers.
     pub s3: Option<Arc<Storage>>,
@@ -177,7 +176,6 @@ impl Settings {
             )?,
             max_response_bytes: read.max_response_bytes,
             bearers: Arc::new(GatewayBearers::from_protected(current, previous)?),
-            identity: identity_settings(environment)?,
             authentik: authentik_settings(environment)?,
             s3: storage(environment, read.upstream_timeout)?,
         })
@@ -200,29 +198,6 @@ impl Settings {
             port: parse_number(environment, "KOMODO_MCP_PORT", 8000_u16)?,
         })
     }
-}
-
-/// Read the three settings for the gateway's separate identity token, which must
-/// be all present or all absent.
-fn identity_settings(
-    environment: &EnvironmentLookup<'_>,
-) -> Result<Option<IdentityVerifierSettings>, SettingsError> {
-    const JWKS_URL: &str = "KOMODO_MCP_IDENTITY_JWKS_URL";
-    const ISSUER: &str = "KOMODO_MCP_IDENTITY_ISSUER";
-    const ACTOR: &str = "KOMODO_MCP_IDENTITY_ACTOR";
-    if [JWKS_URL, ISSUER, ACTOR]
-        .iter()
-        .all(|variable| optional(environment, variable).is_none())
-    {
-        return Ok(None);
-    }
-    Ok(Some(IdentityVerifierSettings {
-        jwks_url: parse_url(JWKS_URL, &required(environment, JWKS_URL)?)?,
-        issuer: required(environment, ISSUER)?,
-        actor: required_unmodified(environment, ACTOR)?,
-        request_timeout: Duration::from_secs(3),
-        cache_ttl: Duration::from_mins(5),
-    }))
 }
 
 /// Read the four Authentik settings, which must be all present or all absent.
@@ -391,8 +366,8 @@ fn parse_csv(value: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Settings, SettingsError, administrative_credentials, authentik_settings, identity_settings,
-        parse_csv, parse_number,
+        Settings, SettingsError, administrative_credentials, authentik_settings, parse_csv,
+        parse_number,
     };
 
     use crate::auth::{AuthConfigError, IdentityVerifier};
@@ -470,9 +445,6 @@ mod tests {
                 "KOMODO_MCP_READ_API_KEY" => "synthetic-read-key",
                 "KOMODO_MCP_READ_API_SECRET" => "synthetic-read-secret",
                 "KOMODO_MCP_GATEWAY_BEARER_CURRENT" => "0123456789abcdef0123456789abcdef",
-                "KOMODO_MCP_IDENTITY_JWKS_URL" => "http://127.0.0.1:65533/jwks",
-                "KOMODO_MCP_IDENTITY_ISSUER" => "https://gateway.test",
-                "KOMODO_MCP_IDENTITY_ACTOR" => "gateway.test",
                 _ => return Err(std::env::VarError::NotPresent),
             };
             Ok(value.to_owned())
@@ -521,29 +493,6 @@ mod tests {
     }
 
     #[test]
-    fn identity_settings_are_all_or_none() {
-        const NAMES: [&str; 3] = [
-            "KOMODO_MCP_IDENTITY_JWKS_URL",
-            "KOMODO_MCP_IDENTITY_ISSUER",
-            "KOMODO_MCP_IDENTITY_ACTOR",
-        ];
-        let absent = |_| Err(std::env::VarError::NotPresent);
-        assert!(identity_settings(&absent).unwrap().is_none());
-        for missing in NAMES {
-            let partial = |variable| {
-                if variable == missing {
-                    Err(std::env::VarError::NotPresent)
-                } else {
-                    Ok("https://gateway.test/value".to_owned())
-                }
-            };
-            assert!(
-                matches!(identity_settings(&partial), Err(SettingsError::Missing(name)) if name == missing)
-            );
-        }
-    }
-
-    #[test]
     fn padded_actor_fails_the_complete_settings_and_verifier_path() {
         let environment = |variable| {
             let value = match variable {
@@ -552,15 +501,16 @@ mod tests {
                 "KOMODO_MCP_ADMIN_API_KEY" => "test-admin-key",
                 "KOMODO_MCP_ADMIN_API_SECRET" => "test-admin-secret",
                 "KOMODO_MCP_GATEWAY_BEARER_CURRENT" => "0123456789abcdef0123456789abcdef",
-                "KOMODO_MCP_IDENTITY_JWKS_URL" => "http://127.0.0.1:65533/jwks",
-                "KOMODO_MCP_IDENTITY_ISSUER" => "https://gateway.test",
-                "KOMODO_MCP_IDENTITY_ACTOR" => " padded-gateway-actor ",
+                "KOMODO_MCP_AUTHENTIK_JWKS_URL" => "http://127.0.0.1:65533/jwks",
+                "KOMODO_MCP_AUTHENTIK_ISSUER" => "https://auth.test",
+                "KOMODO_MCP_AUTHENTIK_AUDIENCE" => "komodo-audience",
+                "KOMODO_MCP_AUTHENTIK_ACTOR" => " padded-gateway-actor ",
                 _ => return Err(std::env::VarError::NotPresent),
             };
             Ok(value.to_owned())
         };
         let settings = Settings::from_environment(&environment).expect("complete settings");
-        let identity = settings.identity.expect("identity settings");
+        let identity = settings.authentik.expect("Authentik settings").identity;
         assert_eq!(
             identity.actor, " padded-gateway-actor ",
             "the production settings path must not normalize the trust anchor"

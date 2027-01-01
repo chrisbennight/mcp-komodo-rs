@@ -73,41 +73,32 @@ settings are not used for Komodo or JWKS requests.
 | --- | --- | --- |
 | `KOMODO_MCP_GATEWAY_BEARER_CURRENT` | Required | At least 32 bytes, no ASCII whitespace |
 | `KOMODO_MCP_GATEWAY_BEARER_PREVIOUS` | Absent | Optional rotation bearer, same rules; empty means absent |
-| `KOMODO_MCP_IDENTITY_JWKS_URL` | Optional | Ed25519 JWKS URL, HTTPS or the private/loopback HTTP forms above; no user information, query, or fragment |
-| `KOMODO_MCP_IDENTITY_ISSUER` | Optional | Nonempty exact JWT issuer, trimmed during configuration loading |
-| `KOMODO_MCP_IDENTITY_ACTOR` | Optional | Exact `act.sub`, not empty, no leading/trailing whitespace; never normalized |
 
-The three `KOMODO_MCP_IDENTITY_*` settings allow a gateway to identify the user
-in a signed `X-MCP-Identity` token sent with the shared key. Set all three
-settings or none; setting only some of them prevents startup. A request with the
-shared key and no `X-MCP-Identity` header is accepted. All such requests are
-treated as a single caller named `shared-key`, so they share files. A request
-with an invalid `X-MCP-Identity` token is rejected, as is any request with that
-header when the three settings are not set.
-
-JWKS fetches have a three-second timeout, and there is at most one fetch per
-thirty seconds. Loaded keys are used for five minutes, also while fetches fail.
-After that, logins are refused until a fetch succeeds, and the reason names the
-last fetch error. A new signing key is found on the next fetch. The checks on identity tokens are in
-[the architecture](architecture.md#request-path). A previous bearer remains
-valid until removed from configuration and the process restarted. Generate
-bearers with a trusted secret manager or platform cryptographic random generator.
-The example placeholders are not credentials to deploy.
+All requests with the shared key are treated as a single caller named
+`shared-key`, so they share files. A previous bearer remains valid until removed
+from configuration and the process restarted. Generate bearers with a trusted
+secret manager or platform cryptographic random generator. The example
+placeholders are not credentials to deploy.
 
 ## Authentik tokens
 
-Set all four variables to also accept an Authentik access token as the bearer,
-sent without `X-MCP-Identity`. Setting only some of them stops startup.
+Set all four variables to also accept an Authentik access token as the bearer.
+Setting only some of them stops startup.
 
 | Variable | Contract |
 | --- | --- |
 | `KOMODO_MCP_AUTHENTIK_ISSUER` | Exact `iss`, including any trailing slash |
-| `KOMODO_MCP_AUTHENTIK_JWKS_URL` | The provider's key set; same URL rules and caching as the identity JWKS |
+| `KOMODO_MCP_AUTHENTIK_JWKS_URL` | The provider's key set; HTTPS or the private/loopback HTTP forms above; no user information, query, or fragment |
 | `KOMODO_MCP_AUTHENTIK_AUDIENCE` | Value `aud` must contain |
-| `KOMODO_MCP_AUTHENTIK_ACTOR` | Exact outermost `act.sub`; same rules as the identity actor |
+| `KOMODO_MCP_AUTHENTIK_ACTOR` | Exact outermost `act.sub`, not empty, no leading/trailing whitespace; never normalized |
 
-Tokens must be RS256. The verified `sub` is the caller. The `identity …` reasons
-under [rejected gateway logins](#rejected-gateway-logins) then refer to these settings.
+Tokens must be RS256. The verified `sub` is the caller. The checks on tokens are
+in [the architecture](architecture.md#request-path).
+
+JWKS fetches have a three-second timeout, and there is at most one fetch per
+thirty seconds. Loaded keys are used for five minutes, also while fetches fail.
+After that, token logins are refused until a fetch succeeds, and the reason names
+the last fetch error. A new signing key is found on the next fetch.
 
 ## S3 file storage
 
@@ -148,7 +139,7 @@ empty entries removed. Host
 matching is case-insensitive; incoming Origin is compared exactly to the
 normalized list. List values are not wildcards. Optional numeric values use
 their defaults when absent or blank. Most ordinary string settings are trimmed;
-credential values and the identity actor are not.
+credential values and the Authentik actor are not.
 
 Logs are JSON on stderr, in HTTP and stdio mode. They are filtered by level only
 and include events from the libraries. At `info`, they report listener startup,
@@ -200,12 +191,12 @@ reason.
 | `host is not allowed` | `KOMODO_MCP_ALLOWED_HOSTS` |
 | `origin is not allowed` | `KOMODO_MCP_ALLOWED_ORIGINS` |
 | `gateway bearer is missing or wrong` | `KOMODO_MCP_GATEWAY_BEARER_CURRENT` and the bearer the gateway sends |
-| `identity key server is unavailable` | `KOMODO_MCP_IDENTITY_JWKS_URL` is reachable and returns a valid key set. The message includes the cause |
-| `the key server does not list the identity signing key` | The key set contains the gateway's signing key. A new key can take up to thirty seconds to be found |
-| `identity token has expired` | Clocks on both hosts, and the gateway's token lifetime |
-| `identity token has the wrong issuer` | `KOMODO_MCP_IDENTITY_ISSUER` |
-| `identity token has the wrong audience` | The gateway issues tokens for `komodo` |
-| `identity token has the wrong actor` | `KOMODO_MCP_IDENTITY_ACTOR` |
+| `identity key server is unavailable` | `KOMODO_MCP_AUTHENTIK_JWKS_URL` is reachable and returns a valid key set. The message includes the cause |
+| `the key server does not list the identity signing key` | The key set contains the key that signed the token. A new key can take up to thirty seconds to be found |
+| `identity token has expired` | Clocks on both hosts, and the token's lifetime |
+| `identity token has the wrong issuer` | `KOMODO_MCP_AUTHENTIK_ISSUER` |
+| `identity token has the wrong audience` | `KOMODO_MCP_AUTHENTIK_AUDIENCE` |
+| `identity token has the wrong actor` | `KOMODO_MCP_AUTHENTIK_ACTOR` |
 | `identity token is invalid` | Token format, signature, and [claims and times](architecture.md#request-path). The message includes the cause |
 
 ## Command-line modes

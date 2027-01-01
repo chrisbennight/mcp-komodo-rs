@@ -97,7 +97,6 @@ impl S3Fixture {
 
     async fn send(&self, mut request: Request<Body>, subject: Option<&str>) -> Value {
         if let Some(subject) = subject {
-            request.headers_mut().remove("x-mcp-identity");
             request.headers_mut().insert(
                 "authorization",
                 format!("Bearer {}", (self.token_for)(subject))
@@ -156,7 +155,6 @@ impl S3Fixture {
     /// Call as an agentgateway user and return only the HTTP status.
     async fn status(&self, tool: &str, arguments: &Value) -> StatusCode {
         let mut request = self.server.request(tool, arguments);
-        request.headers_mut().remove("x-mcp-identity");
         request.headers_mut().insert(
             "authorization",
             format!("Bearer {}", (self.token_for)("person"))

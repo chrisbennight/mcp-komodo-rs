@@ -16,19 +16,17 @@ tools are rejected even if called by name. The HTTP transport follows the reques
 ## Request path
 
 The MCP gateway authenticates the caller, applies its authorization rules, and
-calls the private Streamable HTTP endpoint using the shared key. It can also
-send a short-lived `X-MCP-Identity` JWT for the audience `komodo`. Before MCP
-dispatch, the server verifies the shared key and the Host and Origin policy. If
-an identity token is present, the server also verifies its signature, issuer,
-audience, times, subject, and exact gateway actor, rejecting the request if any
-check fails. Without an identity token, all shared-key requests are treated as a
-single caller named `shared-key`.
+calls the private Streamable HTTP endpoint using the shared key. Before MCP
+dispatch, the server verifies the shared key and the Host and Origin policy. All
+shared-key requests are treated as a single caller named `shared-key`.
+
+When configured, the gateway can send an
+[Authentik token](configuration.md#authentik-tokens) instead of the shared key.
+The server verifies its signature, issuer, audience, times, subject, and exact
+actor, and rejects the request if any check fails.
 
 A token is valid until its `exp` and not before its `nbf`, with 30 seconds of
 clock tolerance. The issuer decides its lifetime.
-
-When configured, an [Authentik token](configuration.md#authentik-tokens) replaces
-the bearer and identity JWT. The same time checks apply.
 
 `komodo-mcp` parses the exact Rust-derived input schema and validates values
 before choosing a read-only or administrative API client. `komodo-api`

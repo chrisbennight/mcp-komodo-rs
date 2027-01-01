@@ -19,7 +19,7 @@ use tower_http::trace::TraceLayer;
 use komodo_mcp::KomodoMcp;
 
 use crate::{
-    auth::{AuthentikVerifier, IdentityVerifier, IngressAuth, require_gateway},
+    auth::{AuthentikVerifier, IngressAuth, require_gateway},
     config::Settings,
     lifecycle::{RequestLimits, ScopedMcp, admit, refuse},
 };
@@ -34,17 +34,12 @@ struct HealthResponse {
 ///
 /// # Errors
 ///
-/// Returns an error when the identity verifier cannot be constructed safely.
+/// Returns an error when the Authentik verifier cannot be constructed safely.
 pub fn build_router(
     settings: &Settings,
     handler: KomodoMcp,
     cancellation: &CancellationToken,
 ) -> Result<Router, crate::auth::AuthConfigError> {
-    let verifier = settings
-        .identity
-        .clone()
-        .map(IdentityVerifier::new)
-        .transpose()?;
     let authentik = settings
         .authentik
         .clone()
@@ -52,7 +47,6 @@ pub fn build_router(
         .transpose()?;
     let auth = IngressAuth::new(
         Arc::clone(&settings.bearers),
-        verifier,
         authentik,
         settings.allowed_hosts.clone(),
         settings.allowed_origins.clone(),
@@ -202,7 +196,7 @@ mod tests {
     use url::Url;
 
     use crate::{
-        auth::{GatewayBearers, IdentityVerifierSettings},
+        auth::GatewayBearers,
         config::Settings,
         server::{build_router, enforce_body_limit},
     };
@@ -359,13 +353,6 @@ mod tests {
                 GatewayBearers::new("0123456789abcdef0123456789abcdef".into(), None)
                     .expect("bearer"),
             ),
-            identity: Some(IdentityVerifierSettings {
-                jwks_url: Url::parse("http://127.0.0.1:65534/jwks").expect("JWKS URL"),
-                issuer: "https://gateway.test".into(),
-                actor: "gateway.example.com".into(),
-                request_timeout: Duration::from_secs(1),
-                cache_ttl: Duration::from_mins(1),
-            }),
             authentik: None,
             s3: None,
         }
@@ -482,9 +469,6 @@ mod tests {
         reason = "Keep the complete HTTP boundary scenario visible in one test"
     )]
     async fn authenticated_http_transport_reaches_only_the_read_upstream_for_status() {
-        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-        use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
-        use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
         use serde_json::json;
         use wiremock::{
             Mock, MockServer, ResponseTemplate,
@@ -500,35 +484,7 @@ mod tests {
             .expect(2)
             .mount(&upstream)
             .await;
-        let jwks = MockServer::start().await;
-        let signing = SigningKey::from_bytes(&[7; 32]);
-        Mock::given(method("GET"))
-            .and(path("/jwks"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"keys":[{
-                "kty":"OKP", "use":"sig", "crv":"Ed25519", "kid":"test-key", "alg":"EdDSA",
-                "x":URL_SAFE_NO_PAD.encode(signing.verifying_key().as_bytes())
-            }]})))
-            .mount(&jwks)
-            .await;
-        let mut config = settings();
-        let identity = config.identity.as_mut().unwrap();
-        identity.jwks_url = Url::parse(&format!("{}/jwks", jwks.uri())).unwrap();
-        identity.actor = "gateway.test".into();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let claims = json!({"sub":"test-user", "iss":"https://gateway.test", "aud":"komodo",
-            "iat":now, "exp":now+60, "groups":[], "act":{"sub":"gateway.test"}});
-        let mut token_header = Header::new(Algorithm::EdDSA);
-        token_header.kid = Some("test-key".into());
-        let key = signing.to_pkcs8_der().unwrap();
-        let token = encode(
-            &token_header,
-            &claims,
-            &EncodingKey::from_ed_der(key.as_bytes()),
-        )
-        .unwrap();
+        let config = settings();
         let read = komodo_api::Client::new(
             Url::parse(&upstream.uri()).unwrap(),
             config.read_credentials.clone(),
@@ -541,18 +497,9 @@ mod tests {
             &CancellationToken::new(),
         )
         .unwrap();
-        for (bearer, identity, expected) in [
-            ("wrong", token.as_str(), StatusCode::UNAUTHORIZED),
-            (
-                "0123456789abcdef0123456789abcdef",
-                "invalid",
-                StatusCode::UNAUTHORIZED,
-            ),
-            (
-                "0123456789abcdef0123456789abcdef",
-                token.as_str(),
-                StatusCode::OK,
-            ),
+        for (bearer, expected) in [
+            ("wrong", StatusCode::UNAUTHORIZED),
+            ("0123456789abcdef0123456789abcdef", StatusCode::OK),
         ] {
             let response = router
                 .clone()
@@ -564,7 +511,6 @@ mod tests {
                         .header(header::CONTENT_TYPE, "application/json")
                         .header(header::ACCEPT, "application/json, text/event-stream")
                         .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
-                        .header("X-MCP-Identity", identity)
                         .header("MCP-Protocol-Version", "2025-11-25")
                         .body(Body::from(
                             json!({"jsonrpc":"2.0", "id":1,"method":"tools/call",
@@ -610,7 +556,6 @@ mod tests {
                             header::AUTHORIZATION,
                             "Bearer 0123456789abcdef0123456789abcdef",
                         )
-                        .header("X-MCP-Identity", token.as_str())
                         .header("MCP-Protocol-Version", version)
                         .header("Mcp-Method", "tools/call")
                         .header("Mcp-Name", "system_status")

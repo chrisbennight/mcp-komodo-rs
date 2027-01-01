@@ -23,8 +23,8 @@ and chacha20 to 0.10.2. The latter replaces a yanked release.
 The JWT library's supported AWS-LC provider replaces its RustCrypto provider,
 removing the unused RSA implementation affected by
 [RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071.html).
-AWS-LC was already used by rustls. Identity verification still accepts only
-EdDSA; positive and negative identity tests cover the provider change.
+AWS-LC was already used by rustls. Positive and negative token tests cover the
+provider change.
 No dependency vulnerability is suppressed. Multiple dependency versions remain
 warnings because supported transitive dependencies require different major
 versions; the gate still rejects advisories and unknown sources.

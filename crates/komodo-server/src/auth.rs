@@ -21,9 +21,7 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use komodo_api::errors::causes;
-use komodo_mcp::MCP_SERVER_NAME;
 
-const IDENTITY_HEADER: &str = "x-mcp-identity";
 /// Catches an empty or placeholder key at startup.
 const MINIMUM_BEARER_BYTES: usize = 32;
 /// The one caller name for every request that sends only the shared key.
@@ -255,40 +253,6 @@ impl IdentityVerifier {
         })
     }
 
-    /// Verify the identity JWT signature, audience, issuer, time, and actor.
-    async fn verify(&self, token: &str) -> Result<IdentityPrincipal, IdentityError> {
-        let header = decode_header(token).map_err(IdentityError::invalid)?;
-        if header.alg != Algorithm::EdDSA {
-            return Err(IdentityError::invalid("the algorithm is not EdDSA"));
-        }
-        let key_id = header
-            .kid
-            .ok_or_else(|| IdentityError::invalid("the key id is missing"))?;
-        let key = self.key(&key_id).await?;
-        let decoding = DecodingKey::from_jwk(&key).map_err(IdentityError::invalid)?;
-        let mut validation = Validation::new(Algorithm::EdDSA);
-        validation.set_issuer(&[self.settings.issuer.as_str()]);
-        validation.set_audience(&[MCP_SERVER_NAME]);
-        validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
-        validation.validate_nbf = true;
-        validation.leeway = CLOCK_SKEW_SECONDS;
-        let claims = decode::<IdentityClaims>(token, &decoding, &validation)
-            .map_err(|error| IdentityError::from_claims(&error))?
-            .claims;
-        if claims.act.sub != self.settings.actor {
-            return Err(IdentityError::WrongActor);
-        }
-        if claims.sub.is_empty() {
-            return Err(IdentityError::invalid("the subject is empty"));
-        }
-        Ok(IdentityPrincipal {
-            issuer: self.settings.issuer.clone(),
-            subject: claims.sub,
-            program: None,
-            authentik: false,
-        })
-    }
-
     async fn key(&self, key_id: &str) -> Result<jsonwebtoken::jwk::Jwk, IdentityError> {
         if let Some(key) = self.cached_key(key_id).await {
             return Ok(key);
@@ -443,7 +407,6 @@ fn is_private_host(url: &Url) -> bool {
 #[derive(Clone)]
 pub struct IngressAuth {
     bearers: Arc<GatewayBearers>,
-    verifier: Option<IdentityVerifier>,
     authentik: Option<AuthentikVerifier>,
     allowed_hosts: Arc<[String]>,
     allowed_origins: Arc<[String]>,
@@ -453,14 +416,12 @@ impl IngressAuth {
     #[must_use]
     pub fn new(
         bearers: Arc<GatewayBearers>,
-        verifier: Option<IdentityVerifier>,
         authentik: Option<AuthentikVerifier>,
         allowed_hosts: Vec<String>,
         allowed_origins: Vec<String>,
     ) -> Self {
         Self {
             bearers,
-            verifier,
             authentik,
             allowed_hosts: allowed_hosts.into(),
             allowed_origins: allowed_origins.into(),
@@ -499,9 +460,8 @@ pub async fn require_gateway(
                 "gateway login accepted"
             );
             // The MCP library logs complete requests at debug level, and nothing
-            // after this check needs the keys.
+            // after this check needs the key.
             request.headers_mut().remove(header::AUTHORIZATION);
-            request.headers_mut().remove(IDENTITY_HEADER);
             request.extensions_mut().insert(principal);
             next.run(request).await
         }
@@ -541,24 +501,12 @@ async fn authenticate(
         .and_then(|value| value.strip_prefix("Bearer "))
         .ok_or(IngressFailure::InvalidBearer)?;
     if !auth.bearers.accepts(bearer.as_bytes()) {
-        // An Authentik token names the caller itself, so it cannot be combined
-        // with the gateway's separate identity token.
         return match &auth.authentik {
-            Some(authentik) if !headers.contains_key(IDENTITY_HEADER) => {
-                Ok(authentik.verify(bearer).await?)
-            }
-            _ => Err(IngressFailure::InvalidBearer),
+            Some(authentik) => Ok(authentik.verify(bearer).await?),
+            None => Err(IngressFailure::InvalidBearer),
         };
     }
-    let Some(identity) = headers.get(IDENTITY_HEADER) else {
-        return Ok(IdentityPrincipal::shared_key());
-    };
-    let identity = identity.to_str().map_err(IdentityError::invalid)?;
-    let verifier = auth
-        .verifier
-        .as_ref()
-        .ok_or_else(|| IdentityError::invalid("no identity settings are configured"))?;
-    Ok(verifier.verify(identity).await?)
+    Ok(IdentityPrincipal::shared_key())
 }
 
 #[cfg(test)]
@@ -566,15 +514,9 @@ pub(crate) mod tests {
     use std::{sync::Arc, time::Duration};
 
     use axum::http::{HeaderMap, HeaderValue, header};
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode, jwk::Jwk};
-    use serde::Serialize;
     use url::Url;
-    use wiremock::{
-        Mock, MockServer, ResponseTemplate,
-        matchers::{method, path},
-    };
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
     use super::{
         AuthConfigError, AuthentikSettings, AuthentikVerifier, GatewayBearers, IdentityError,
@@ -589,87 +531,6 @@ pub(crate) mod tests {
         let now = std::time::SystemTime::now();
         let age = now.duration_since(std::time::UNIX_EPOCH).expect("clock");
         i64::try_from(age.as_secs()).expect("timestamp")
-    }
-
-    #[derive(Clone, Serialize)]
-    struct TestActorClaim {
-        sub: String,
-    }
-
-    #[derive(Clone, Serialize)]
-    struct TestIdentityClaims {
-        sub: String,
-        iss: String,
-        aud: String,
-        exp: i64,
-        act: TestActorClaim,
-    }
-
-    fn signing_key() -> SigningKey {
-        SigningKey::from_bytes(&[7_u8; 32])
-    }
-
-    fn valid_claims() -> TestIdentityClaims {
-        let now = unix_timestamp();
-        TestIdentityClaims {
-            sub: "user:codex".into(),
-            iss: "https://gateway.test".into(),
-            aud: "komodo".into(),
-            exp: now + 300,
-            act: TestActorClaim {
-                sub: EXPECTED_ACTOR.into(),
-            },
-        }
-    }
-
-    fn token(signing: &SigningKey, claims: &TestIdentityClaims) -> String {
-        token_with_key_id(signing, claims, "test-key")
-    }
-
-    fn token_with_key_id(
-        signing: &SigningKey,
-        claims: &TestIdentityClaims,
-        key_id: &str,
-    ) -> String {
-        let mut header = Header::new(Algorithm::EdDSA);
-        header.kid = Some(key_id.into());
-        let document = signing.to_pkcs8_der().expect("PKCS#8 test key");
-        encode(
-            &header,
-            claims,
-            &EncodingKey::from_ed_der(document.as_bytes()),
-        )
-        .expect("identity token")
-    }
-
-    async fn verifier() -> (IdentityVerifier, SigningKey, MockServer) {
-        let signing = signing_key();
-        let server = MockServer::start().await;
-        let public_key = URL_SAFE_NO_PAD.encode(signing.verifying_key().as_bytes());
-        Mock::given(method("GET"))
-            .and(path("/jwks"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "keys": [{
-                    "kty": "OKP",
-                    "use": "sig",
-                    "crv": "Ed25519",
-                    "x": public_key,
-                    "kid": "test-key",
-                    "alg": "EdDSA"
-                }]
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let verifier = IdentityVerifier::new(IdentityVerifierSettings {
-            jwks_url: Url::parse(&format!("{}/jwks", server.uri())).expect("JWKS URL"),
-            issuer: "https://gateway.test".into(),
-            actor: EXPECTED_ACTOR.into(),
-            request_timeout: Duration::from_secs(2),
-            cache_ttl: Duration::from_mins(1),
-        })
-        .expect("verifier");
-        (verifier, signing, server)
     }
 
     #[test]
@@ -750,85 +611,48 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn identity_verification_pins_signature_claims_actor_and_cache() {
-        let (verifier, signing, _server) = verifier().await;
-        let claims = valid_claims();
-        for _ in 0..2 {
-            let principal = verifier
-                .verify(&token(&signing, &claims))
-                .await
-                .expect("valid identity");
-            assert_eq!(principal.subject, "user:codex");
-        }
-
-        let now = unix_timestamp();
-        // The expiry alone decides how long a token is valid.
-        let mut long_lived = claims.clone();
-        long_lived.exp = now + 86_400;
-        assert!(verifier.verify(&token(&signing, &long_lived)).await.is_ok());
-        let mut empty_subject = claims.clone();
-        empty_subject.sub.clear();
-
-        let mut wrong_actor = claims.clone();
-        wrong_actor.act.sub = "untrusted-proxy".into();
-        let mut wrong_issuer = claims.clone();
-        wrong_issuer.iss = "https://other.test".into();
-        let mut wrong_audience = claims.clone();
-        wrong_audience.aud = "other-server".into();
-        let mut expired = claims;
-        expired.exp = now - 60;
-        for (rejected, reason) in [
-            (
-                empty_subject,
-                IdentityError::invalid("the subject is empty"),
-            ),
-            (wrong_actor, IdentityError::WrongActor),
-            (wrong_issuer, IdentityError::WrongIssuer),
-            (wrong_audience, IdentityError::WrongAudience),
-            (expired, IdentityError::Expired),
-        ] {
-            let result = verifier.verify(&token(&signing, &rejected)).await;
-            assert_eq!(result.expect_err("rejected identity"), reason);
-        }
-    }
-
-    #[tokio::test]
     async fn unknown_keys_share_refresh_and_published_rotation_remains_available() {
-        let (verifier, signing, server) = verifier().await;
-        assert!(verifier.key("unknown-first").await.is_err());
+        let (server, settings, token_with) = authentik_fixture().await;
+        let published: serde_json::Value = reqwest::get(server.uri())
+            .await
+            .expect("key server")
+            .json()
+            .await
+            .expect("key set");
+        let mut before_rotation = published.clone();
+        before_rotation["keys"][0]["kid"] = "old".into();
+        let publish = async |keys: serde_json::Value| {
+            server.reset().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(keys))
+                .mount(&server)
+                .await;
+        };
+        publish(before_rotation).await;
+        let verifier = AuthentikVerifier::new(settings).expect("verifier");
+        let keys = &verifier.identity;
+        assert!(keys.key("unknown-first").await.is_err());
         let (first, second, third) = tokio::join!(
-            verifier.key("missing-a"),
-            verifier.key("missing-b"),
-            verifier.key("missing-c"),
+            keys.key("missing-a"),
+            keys.key("missing-b"),
+            keys.key("missing-c"),
         );
         assert!(first.is_err() && second.is_err() && third.is_err());
-        assert!(
-            verifier
-                .verify(&token(&signing, &valid_claims()))
-                .await
-                .is_ok()
-        );
+        assert!(keys.key("old").await.is_ok());
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
 
-        server.reset().await;
-        let rotated = SigningKey::from_bytes(&[9_u8; 32]);
-        Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "keys": [{"kty":"OKP", "crv":"Ed25519", "kid":"rotated", "alg":"EdDSA",
-                    "x":URL_SAFE_NO_PAD.encode(rotated.verifying_key().as_bytes())}]
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let identity = token_with_key_id(&rotated, &valid_claims(), "rotated");
-        assert!(verifier.verify(&identity).await.is_err());
-        verifier.refresh.lock().await.next = None;
-        assert!(verifier.verify(&identity).await.is_ok());
+        publish(published).await;
+        let token = token_with("sub", "person".into());
+        assert!(verifier.verify(&token).await.is_err());
+        keys.refresh.lock().await.next = None;
+        assert!(verifier.verify(&token).await.is_ok());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
     async fn an_interrupted_fetch_still_spaces_out_the_next_one() {
-        let (verifier, _, server) = verifier().await;
+        let (server, settings, _) = authentik_fixture().await;
+        let verifier = IdentityVerifier::new(settings.identity).expect("verifier");
         server.reset().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_mins(1)))
@@ -843,44 +667,43 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn failed_refreshes_also_suppress_repeated_fetches() {
-        let (verifier, signing, server) = verifier().await;
-        let identity = token(&signing, &valid_claims());
-        assert!(verifier.verify(&identity).await.is_ok());
-        verifier.refresh.lock().await.next = None;
+        let (server, settings, token_with) = authentik_fixture().await;
+        let verifier = AuthentikVerifier::new(settings).expect("verifier");
+        let keys = &verifier.identity;
+        let token = token_with("sub", "person".into());
+        assert!(verifier.verify(&token).await.is_ok());
+        keys.refresh.lock().await.next = None;
         server.reset().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(503))
             .expect(1)
             .mount(&server)
             .await;
-        let error = verifier.key("missing").await.unwrap_err().to_string();
+        let error = keys.key("missing").await.unwrap_err().to_string();
         assert!(error.contains("503 Service Unavailable"), "{error}");
-        assert!(verifier.key("another-missing").await.is_err());
+        assert!(keys.key("another-missing").await.is_err());
         assert!(
-            verifier.verify(&identity).await.is_ok(),
+            verifier.verify(&token).await.is_ok(),
             "the keys are still fresh"
         );
-        verifier.cache.write().await.as_mut().unwrap().expires_at = std::time::Instant::now();
-        let error = verifier.verify(&identity).await.unwrap_err().to_string();
+        keys.cache.write().await.as_mut().unwrap().expires_at = std::time::Instant::now();
+        let error = verifier.verify(&token).await.unwrap_err().to_string();
         assert!(error.contains("older than 60 seconds"), "{error}");
         assert!(error.contains("503 Service Unavailable"), "{error}");
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
-    async fn ingress_auth_requires_exact_host_origin_bearer_and_identity() {
-        let (verifier, signing, _server) = verifier().await;
+    async fn ingress_auth_requires_exact_host_origin_and_bearer() {
         let auth = IngressAuth::new(
             Arc::new(
                 GatewayBearers::new(CURRENT_BEARER.into(), Some(PREVIOUS_BEARER.into()))
                     .expect("bearers"),
             ),
-            Some(verifier),
             None,
             vec!["komodo-mcp:8000".into()],
             vec!["https://gateway.test".into()],
         );
-        let identity = token(&signing, &valid_claims());
         let mut valid = HeaderMap::new();
         valid.insert(header::HOST, HeaderValue::from_static("komodo-mcp:8000"));
         valid.insert(
@@ -891,12 +714,9 @@ pub(crate) mod tests {
             header::AUTHORIZATION,
             HeaderValue::from_str(&format!("Bearer {CURRENT_BEARER}")).expect("authorization"),
         );
-        valid.insert(
-            "x-mcp-identity",
-            HeaderValue::from_str(&identity).expect("identity"),
-        );
-        let principal = authenticate(&auth, &valid).await.expect("authenticated");
-        assert_eq!(principal.subject, "user:codex");
+        let principal = authenticate(&auth, &valid).await.expect("shared key");
+        assert_eq!(principal.file_owner(), r#"["","shared-key"]"#);
+        assert!(!principal.authentik);
 
         let mut previous = valid.clone();
         previous.insert(
@@ -936,44 +756,6 @@ pub(crate) mod tests {
             invalid.remove(missing);
             let result = authenticate(&auth, &invalid).await;
             assert_eq!(result.expect_err("rejected login"), reason);
-        }
-    }
-
-    #[tokio::test]
-    async fn shared_key_alone_is_one_fixed_caller_with_or_without_identity_settings() {
-        let (verifier, signing, _server) = verifier().await;
-        let identity = HeaderValue::from_str(&token(&signing, &valid_claims())).expect("identity");
-        for (verifier, accepts_identity) in [(Some(verifier), true), (None, false)] {
-            let auth = IngressAuth::new(
-                Arc::new(GatewayBearers::new(CURRENT_BEARER.into(), None).expect("bearers")),
-                verifier,
-                None,
-                vec!["komodo-mcp:8000".into()],
-                Vec::new(),
-            );
-            let mut headers = HeaderMap::new();
-            headers.insert(header::HOST, HeaderValue::from_static("komodo-mcp:8000"));
-            headers.insert(
-                header::AUTHORIZATION,
-                HeaderValue::from_str(&format!("Bearer {CURRENT_BEARER}")).expect("authorization"),
-            );
-            let principal = authenticate(&auth, &headers).await.expect("shared key");
-            assert_eq!(principal.file_owner(), r#"["","shared-key"]"#);
-            assert!(!principal.authentik);
-
-            headers.insert("x-mcp-identity", identity.clone());
-            assert_eq!(
-                authenticate(&auth, &headers).await.is_ok(),
-                accepts_identity
-            );
-            for invalid in [&b""[..], b"invalid", b"\xff"] {
-                let invalid = HeaderValue::from_bytes(invalid).expect("header");
-                headers.insert("x-mcp-identity", invalid);
-                assert!(matches!(
-                    authenticate(&auth, &headers).await,
-                    Err(IngressFailure::Identity(IdentityError::Invalid(_)))
-                ));
-            }
         }
     }
 
@@ -1025,10 +807,8 @@ pub(crate) mod tests {
     async fn ingress_takes_the_caller_from_an_authentik_token() {
         let (_keys, settings, token_with) = authentik_fixture().await;
         let authentik = AuthentikVerifier::new(settings).expect("Authentik verifier");
-        let (verifier, gateway_signing, _gateway_keys) = verifier().await;
         let auth = IngressAuth::new(
             Arc::new(GatewayBearers::new(CURRENT_BEARER.into(), None).expect("bearers")),
-            Some(verifier),
             Some(authentik),
             vec!["komodo-mcp:8000".into()],
             Vec::new(),
@@ -1055,6 +835,10 @@ pub(crate) mod tests {
             let principal = authenticate(&auth, &direct).await.expect("no program");
             assert_eq!(principal.program, None);
         }
+
+        // The expiry alone decides how long a token is valid.
+        let long_lived = request(&token_with("exp", (now + 86_400).into()));
+        assert!(authenticate(&auth, &long_lived).await.is_ok());
 
         for (claim, value, reason) in [
             (
@@ -1087,15 +871,7 @@ pub(crate) mod tests {
             );
         }
 
-        let identity =
-            HeaderValue::from_str(&token(&gateway_signing, &valid_claims())).expect("identity");
-        let mut both = valid;
-        both.insert("x-mcp-identity", identity.clone());
-        assert!(authenticate(&auth, &both).await.is_err());
-
-        let mut gateway = request(CURRENT_BEARER);
-        gateway.insert("x-mcp-identity", identity);
-        let principal = authenticate(&auth, &gateway).await.expect("gateway caller");
-        assert_eq!(principal.subject, "user:codex");
+        let shared = authenticate(&auth, &request(CURRENT_BEARER)).await;
+        assert_eq!(shared.expect("shared key").subject, "shared-key");
     }
 }

@@ -5,9 +5,6 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
-use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use komodo_api::Client;
 use komodo_mcp::KomodoMcp;
 use serde_json::{Value, json};
@@ -29,7 +26,6 @@ mod s3;
 struct Fixture {
     upstream: MockServer,
     router: Router,
-    token: String,
     cancellation: CancellationToken,
 }
 
@@ -54,32 +50,7 @@ impl Fixture {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"version":"2.3.3"})))
             .mount(&upstream)
             .await;
-        let signing = SigningKey::from_bytes(&[7; 32]);
-        Mock::given(method("GET"))
-            .and(path("/jwks"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"keys":[{
-                "kty":"OKP", "use":"sig", "crv":"Ed25519", "kid":"test-key", "alg":"EdDSA",
-                "x":URL_SAFE_NO_PAD.encode(signing.verifying_key().as_bytes())
-            }]})))
-            .mount(&upstream)
-            .await;
-        let identity = config.identity.as_mut().unwrap();
-        identity.jwks_url = Url::parse(&format!("{}/jwks", upstream.uri())).unwrap();
-        identity.actor = "gateway.test".into();
         config.request_timeout = timeout;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let mut header = Header::new(Algorithm::EdDSA);
-        header.kid = Some("test-key".into());
-        let token = encode(
-            &header,
-            &json!({"sub":"test-user", "iss":"https://gateway.test", "aud":"komodo",
-                "iat":now, "exp":now+240, "groups":[], "act":{"sub":"gateway.test"}}),
-            &EncodingKey::from_ed_der(signing.to_pkcs8_der().unwrap().as_bytes()),
-        )
-        .unwrap();
         let make_client = |credentials| {
             Arc::new(
                 Client::new(
@@ -100,11 +71,11 @@ impl Fixture {
         Self {
             upstream,
             router,
-            token,
             cancellation,
         }
     }
 
+    #[expect(clippy::unused_self, reason = "Called on a fixture everywhere")]
     fn request(&self, tool: &str, arguments: &Value) -> Request<Body> {
         Request::builder()
             .method("POST")
@@ -113,7 +84,6 @@ impl Fixture {
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream")
             .header("authorization", "Bearer 0123456789abcdef0123456789abcdef")
-            .header("x-mcp-identity", &self.token)
             .header("mcp-protocol-version", "2025-11-25")
             .body(Body::from(
                 json!({"jsonrpc":"2.0", "id":1,"method":"tools/call",
@@ -228,22 +198,18 @@ async fn native_file_authorization_keeps_gateway_authentication_and_subject_owne
             .status(),
         StatusCode::UNAUTHORIZED
     );
-    let mut invalid_identity = fixture.file_request("files/authorizeUpload", json!({}));
-    invalid_identity
-        .headers_mut()
-        .insert("x-mcp-identity", "invalid".parse().unwrap());
-    assert_eq!(
-        fixture
-            .router
-            .clone()
-            .oneshot(invalid_identity)
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
+    let as_caller = |subject: &str, mut request: Request<Body>| {
+        let bearer = token_with("sub", subject.into());
+        request
+            .headers_mut()
+            .insert("authorization", format!("Bearer {bearer}").parse().unwrap());
+        request
+    };
     let upload = fixture
-        .json_response(fixture.file_request("files/authorizeUpload", json!({"size":13})))
+        .json_response(as_caller(
+            "shared-key",
+            fixture.file_request("files/authorizeUpload", json!({"size":13})),
+        ))
         .await;
     let upload = &upload["result"];
     let path = Url::parse(upload["upload"]["url"].as_str().unwrap()).unwrap();
@@ -267,44 +233,16 @@ async fn native_file_authorization_keeps_gateway_authentication_and_subject_owne
         .unwrap();
     assert_eq!(uploaded.status(), StatusCode::NO_CONTENT);
     let params = json!({"uri":upload["file"]["uri"]});
-    let mut foreign = fixture.file_request("files/authorizeDownload", params.clone());
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let mut header = Header::new(Algorithm::EdDSA);
-    header.kid = Some("test-key".into());
-    let token = encode(
-        &header,
-        &json!({"sub":"other-user","iss":"https://gateway.test",
-        "aud":"komodo","iat":now,"exp":now+60,"groups":[],"act":{"sub":"gateway.test"}}),
-        &EncodingKey::from_ed_der(
-            SigningKey::from_bytes(&[7; 32])
-                .to_pkcs8_der()
-                .unwrap()
-                .as_bytes(),
-        ),
-    )
-    .unwrap();
-    foreign
-        .headers_mut()
-        .insert("x-mcp-identity", token.parse().unwrap());
-    assert!(fixture.json_response(foreign).await.get("error").is_some());
-    let mut other_issuer = fixture.file_request("files/authorizeDownload", params.clone());
-    other_issuer.headers_mut().remove("x-mcp-identity");
-    let bearer = token_with("sub", "test-user".into());
-    other_issuer
-        .headers_mut()
-        .insert("authorization", format!("Bearer {bearer}").parse().unwrap());
-    assert!(
-        fixture
-            .json_response(other_issuer)
-            .await
-            .get("error")
-            .is_some()
-    );
+    let download_request = || fixture.file_request("files/authorizeDownload", params.clone());
+    // Neither another user nor the gateway caller of the same name owns the file.
+    for foreign in [
+        as_caller("other-user", download_request()),
+        download_request(),
+    ] {
+        assert!(fixture.json_response(foreign).await.get("error").is_some());
+    }
     let authorized = fixture
-        .json_response(fixture.file_request("files/authorizeDownload", params))
+        .json_response(as_caller("shared-key", download_request()))
         .await;
     let download = &authorized["result"]["download"];
     let path = Url::parse(download["url"].as_str().unwrap()).unwrap();

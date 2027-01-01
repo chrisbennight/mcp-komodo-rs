@@ -128,7 +128,7 @@ excluded mutations against a loopback fake Core.
 | Resource and operation metadata | 2.1.2 and 2.3.3 list/detail fields | Version-pinned source comparison and loopback metadata regressions |
 | Network reads | Versioned 2.1.2 and 2.3.3 named requests and typed addressing facts | Loopback wire tests and MCP discovery, detail, and pagination regressions |
 | MCP | 2025-11-25 and 2026-07-28 | Pinned rmcp SDK, HTTP router tests and binary stdio integration tests for both versions |
-| HTTP access | Gateway bearer alone or with a verified identity JWT, or a verified Authentik token | Production-router status call with loopback JWKS/Core and rejected bearer/JWT tests |
+| HTTP access | Gateway bearer or a verified Authentik token | Production-router status call with loopback Core, and rejected bearer and token tests with loopback JWKS |
 | Local access | Selected stdio capability profile, process-owner trust | Binary initialization, discovery, content read and mutation denial tests |
 | Container build target | Linux amd64 | Source-image liveness smoke test |
 | Source builds | Pinned Rust toolchain on Linux | Hosted Ubuntu checks; other operating systems unverified |

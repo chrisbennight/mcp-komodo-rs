@@ -30,16 +30,13 @@ reach Core and the gateway without publishing it to the Internet. The example
 network layout in [architecture](architecture.md#network-boundary) is optional;
 the authentication requirements are not.
 
-The gateway sends `Authorization: Bearer …` on every `/mcp` request. It can also
-send `X-MCP-Identity` to identify the user: an Ed25519 JWT with a recognized
-`kid`, the configured issuer and actor, audience `komodo`, and an
-unexpired `exp`. The Host header must
+The gateway sends `Authorization: Bearer …` on every `/mcp` request. The Host header must
 match the server's allowlist. The gateway owns user authentication, tool-level
 authorization, approval, and safe audit storage. Membership in a network is not
 authorization.
 
 A gateway that exchanges the caller's token at Authentik sends that token as the
-bearer instead, without `X-MCP-Identity`. See [Authentik tokens](configuration.md#authentik-tokens).
+bearer instead. See [Authentik tokens](configuration.md#authentik-tokens).
 
 Export the standard MCP catalog for a gateway that consumes tool schemas and
 annotations:
@@ -118,7 +115,7 @@ use. Test mutations only against disposable resources. Follow
 never automatically repeat a timed-out write.
 
 An HTTP 403 from `/mcp` indicates a rejected Origin. An HTTP 401 can indicate a Host mismatch, bearer mismatch,
-unverifiable identity token, stale timestamps, or JWKS failure. The response and the server log
+unverifiable Authentik token, stale timestamps, or JWKS failure. The response and the server log
 [name the reason](configuration.md#rejected-gateway-logins). Inspect the
 configuration names and clock synchronization without logging tokens. A Komodo
 authentication/permission error after a valid MCP call concerns the upstream
