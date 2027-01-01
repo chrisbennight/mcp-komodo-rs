@@ -152,8 +152,9 @@ credential values and the identity actor are not.
 Logs are JSON on stderr, in HTTP and stdio mode. They are filtered by level only
 and include events from the libraries. At `info`, they report listener startup,
 gateway logins, and failed tool calls with their cause. `debug` and `trace` add
-HTTP status and duration, and can include tool arguments, results, and the values
-in them, so restrict who can read them. The server does not log its own keys.
+HTTP status and duration, and can include tool arguments and results, with any
+credentials that callers send. Keep production at `info`, and restrict who can
+read the logs. The server does not log its own keys.
 Stdout is reserved for protocol responses in stdio mode. An invalid filter
 expression stops startup with an error naming `KOMODO_MCP_LOG_LEVEL`.
 

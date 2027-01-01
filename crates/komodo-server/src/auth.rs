@@ -299,9 +299,15 @@ impl IdentityVerifier {
         }
         // Space out all fetches, including those for unknown ids and after failures.
         if refresh.next.is_none_or(|next| next <= Instant::now()) {
+            let pause = MINIMUM_JWKS_REFRESH_INTERVAL.min(self.settings.cache_ttl);
+            // Recorded first, so a caller that is cancelled during the fetch still
+            // spaces out the next one.
+            refresh.next = Some(Instant::now() + pause);
+            let interrupted = "the last fetch was interrupted".into();
+            refresh.failure = Some(IdentityError::Unavailable(interrupted));
             let fetched = self.fetch_keys().await;
             let now = Instant::now();
-            refresh.next = Some(now + MINIMUM_JWKS_REFRESH_INTERVAL.min(self.settings.cache_ttl));
+            refresh.next = Some(now + pause);
             match fetched {
                 Ok(keys) => {
                     *self.cache.write().await = Some(CachedKeys {
@@ -807,6 +813,21 @@ pub(crate) mod tests {
         assert!(verifier.verify(&identity).await.is_err());
         verifier.refresh.lock().await.next = None;
         assert!(verifier.verify(&identity).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_fetch_still_spaces_out_the_next_one() {
+        let (verifier, _, server) = verifier().await;
+        server.reset().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_mins(1)))
+            .mount(&server)
+            .await;
+        let caller = tokio::time::timeout(Duration::from_millis(200), verifier.key("any"));
+        assert!(caller.await.is_err(), "the caller leaves during the fetch");
+        let error = verifier.key("any").await.unwrap_err().to_string();
+        assert!(error.contains("interrupted"), "{error}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
