@@ -135,6 +135,38 @@ impl S3Fixture {
         prepared["file"].clone()
     }
 
+    /// Read a credential and return the arguments that prepare its download.
+    async fn waiting_credential(&self) -> Value {
+        self.answer(
+            "GetStack",
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"config":{"webhook_secret":"fixture-read-token"}})),
+        )
+        .await;
+        let read = self
+            .call(
+                "person",
+                "stacks_webhook_secret_read",
+                json!({"selector":"stack"}),
+            )
+            .await;
+        json!({"file":read["result"]["structuredContent"]["file"]})
+    }
+
+    /// Call as an agentgateway user and return only the HTTP status.
+    async fn status(&self, tool: &str, arguments: &Value) -> StatusCode {
+        let mut request = self.server.request(tool, arguments);
+        request.headers_mut().remove("x-mcp-identity");
+        request.headers_mut().insert(
+            "authorization",
+            format!("Bearer {}", (self.token_for)("person"))
+                .parse()
+                .unwrap(),
+        );
+        let response = self.server.router.clone().oneshot(request).await;
+        response.unwrap().status()
+    }
+
     async fn updates(&self) -> Vec<Value> {
         let mut requests = self.server.requests().await;
         requests.retain(|request| request["type"] == "UpdateStack");
@@ -476,21 +508,7 @@ async fn storage_failures_do_not_reveal_links() {
 #[tokio::test]
 async fn a_failed_delivery_keeps_the_credential_file() {
     let fixture = S3Fixture::with_endpoint("http://127.0.0.1:9", Objects::default()).await;
-    fixture
-        .answer(
-            "GetStack",
-            ResponseTemplate::new(200)
-                .set_body_json(json!({"config":{"webhook_secret":"fixture-read-token"}})),
-        )
-        .await;
-    let read = fixture
-        .call(
-            "person",
-            "stacks_webhook_secret_read",
-            json!({"selector":"stack"}),
-        )
-        .await;
-    let request = json!({"file":read["result"]["structuredContent"]["file"]});
+    let request = fixture.waiting_credential().await;
     for _ in 0..2 {
         let failed = fixture
             .call("person", "prepare_download", request.clone())
@@ -513,17 +531,32 @@ async fn stalled_storage_releases_its_request_slot_at_the_deadline() {
     });
     // The fixture admits four requests at a time.
     for _ in 0..5 {
-        let mut request = fixture.server.request("stacks_compose_write", &arguments);
-        request.headers_mut().remove("x-mcp-identity");
-        request.headers_mut().insert(
-            "authorization",
-            format!("Bearer {}", (fixture.token_for)("person"))
-                .parse()
-                .unwrap(),
-        );
-        let response = fixture.server.router.clone().oneshot(request).await;
-        assert_eq!(response.unwrap().status(), StatusCode::REQUEST_TIMEOUT);
+        let status = fixture.status("stacks_compose_write", &arguments).await;
+        assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(fixture.updates().await.is_empty());
+}
+
+#[tokio::test]
+async fn one_request_at_a_time_delivers_a_credential_file() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // Connections are accepted by the system, and no reply is ever sent.
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let fixture =
+        S3Fixture::with_timeout(&endpoint, Objects::default(), Duration::from_secs(1)).await;
+    let request = fixture.waiting_credential().await;
+    let (stalled, second) = tokio::join!(fixture.status("prepare_download", &request), async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        fixture
+            .call("person", "prepare_download", request.clone())
+            .await
+    });
+    assert_eq!(stalled, StatusCode::REQUEST_TIMEOUT);
+    let message = second["error"]["message"].as_str().unwrap();
+    assert!(message.contains("unavailable"), "{message}");
+    // The stalled request ended, so the file can be prepared again.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let status = fixture.status("prepare_download", &request).await;
+    assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
 }

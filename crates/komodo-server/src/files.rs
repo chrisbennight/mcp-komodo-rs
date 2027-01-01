@@ -78,7 +78,7 @@ struct Grant {
 struct Entry {
     owner: String,
     file: FileValue,
-    bytes: Option<StoredBytes>,
+    bytes: Option<Arc<StoredBytes>>,
     expected_digest: Option<[u8; 32]>,
     expected_size: Option<u64>,
     expires: Instant,
@@ -111,8 +111,47 @@ impl StoredBytes {
     }
 }
 
+/// Shares stored bytes without copying them, and keeps their capacity in use.
+struct SharedBytes(Arc<StoredBytes>);
+
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+/// One waiting download held by a single request. Dropping it without
+/// [`Self::delivered`] makes the file available again, so a failed or
+/// cancelled delivery can be repeated.
+pub(crate) struct ClaimedDownload<'a> {
+    files: &'a TransferFiles,
+    id: String,
+    entry: Option<Entry>,
+    pub(crate) file: FileValue,
+    pub(crate) bytes: Bytes,
+}
+
+impl ClaimedDownload<'_> {
+    pub(crate) fn delivered(mut self) -> FileValue {
+        self.entry = None;
+        self.file.clone()
+    }
+}
+
+impl Drop for ClaimedDownload<'_> {
+    fn drop(&mut self) {
+        if let Some(entry) = self.entry.take() {
+            self.files
+                .entries
+                .lock()
+                .expect("credential transfer registry poisoned")
+                .insert(std::mem::take(&mut self.id), entry);
+        }
+    }
+}
+
 struct DownloadBody {
-    stored: StoredBytes,
+    stored: Arc<StoredBytes>,
     offset: usize,
 }
 
@@ -210,7 +249,7 @@ pub(crate) fn supports_http(meta: &MetaObject, direction: &str) -> bool {
 }
 
 impl TransferFiles {
-    fn store_bytes(&self, bytes: Zeroizing<Vec<u8>>) -> Result<StoredBytes, ErrorData> {
+    fn store_bytes(&self, bytes: Zeroizing<Vec<u8>>) -> Result<Arc<StoredBytes>, ErrorData> {
         let amount = u32::try_from(bytes.len()).expect("bounded credential transfer size");
         let capacity = self
             .capacity
@@ -219,10 +258,10 @@ impl TransferFiles {
             .map_err(|_| {
                 ErrorData::internal_error("credential transfer capacity unavailable", None)
             })?;
-        Ok(StoredBytes {
+        Ok(Arc::new(StoredBytes {
             bytes,
             _capacity: capacity,
-        })
+        }))
     }
 
     fn admits_grant(&self, id: &str, token: &str, direction: Direction) -> bool {
@@ -254,34 +293,31 @@ impl TransferFiles {
             }
         }
     }
-    /// Copy one waiting download for its verified owner. It stays available
-    /// until [`Self::discard`], so a failed delivery can be repeated.
-    pub(crate) fn waiting_download(
+    /// Take one waiting download for its verified owner.
+    pub(crate) fn claim_download(
         &self,
         owner: &str,
         uri: &str,
-    ) -> Result<(FileValue, Zeroizing<Vec<u8>>), ErrorData> {
+    ) -> Result<ClaimedDownload<'_>, ErrorData> {
         let id = file_id(uri)?;
         let mut entries = self
             .entries
             .lock()
             .expect("credential transfer registry poisoned");
         prune(&mut entries);
-        entries
+        let bytes = entries
             .get(id)
             .filter(|entry| entry.owner == owner && !entry.uploaded)
-            .and_then(|entry| Some((entry.file.clone(), entry.bytes.as_ref()?.bytes.clone())))
-            .ok_or_else(unavailable)
-    }
-
-    /// Erase one delivered download.
-    pub(crate) fn discard(&self, file: &FileValue) {
-        if let Ok(id) = file_id(&file.uri) {
-            self.entries
-                .lock()
-                .expect("credential transfer registry poisoned")
-                .remove(id);
-        }
+            .and_then(|entry| entry.bytes.clone())
+            .ok_or_else(unavailable)?;
+        let entry = entries.remove(id).ok_or_else(unavailable)?;
+        Ok(ClaimedDownload {
+            files: self,
+            id: id.to_owned(),
+            file: entry.file.clone(),
+            entry: Some(entry),
+            bytes: Bytes::from_owner(SharedBytes(bytes)),
+        })
     }
 
     pub(crate) fn authorize_upload(
@@ -418,7 +454,7 @@ impl TransferFiles {
         Ok(())
     }
 
-    fn download(&self, id: &str, token: &str) -> Result<StoredBytes, ErrorData> {
+    fn download(&self, id: &str, token: &str) -> Result<Arc<StoredBytes>, ErrorData> {
         let mut entries = self
             .entries
             .lock()
@@ -511,6 +547,7 @@ impl CredentialFiles for TransferFiles {
         entries
             .remove(id)
             .and_then(|entry| entry.bytes)
+            .and_then(Arc::into_inner)
             .map(|stored| stored.bytes)
             .ok_or_else(unavailable)
     }

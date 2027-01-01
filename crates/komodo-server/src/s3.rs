@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use axum::body::Bytes;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use komodo_mcp::files::{CredentialFiles, FileValue};
 use rmcp::{
@@ -151,7 +152,7 @@ impl Storage {
         })
     }
 
-    async fn put(&self, key: &str, mime_type: &str, bytes: Vec<u8>) -> Result<(), ErrorData> {
+    async fn put(&self, key: &str, mime_type: &str, bytes: Bytes) -> Result<(), ErrorData> {
         let url = self
             .bucket
             .put_object(Some(&self.credentials), key)
@@ -210,11 +211,11 @@ impl Storage {
         files: &TransferFiles,
     ) -> Result<Value, ErrorData> {
         let params: PrepareDownload = parse(arguments)?;
-        let (mut file, bytes) = files.waiting_download(owner, &params.file.uri)?;
+        let claimed = files.claim_download(owner, &params.file.uri)?;
         let key = owner_key(owner, "outputs", &crate::files::random_id()?);
-        self.put(&key, "application/octet-stream", bytes.to_vec())
+        self.put(&key, "application/octet-stream", claimed.bytes.clone())
             .await?;
-        files.discard(&file);
+        let mut file = claimed.delivered();
         file.size = None;
         Ok(json!({"file": file, "download": self.download(&key)}))
     }
@@ -350,7 +351,7 @@ impl Storage {
             "sha256": format!("{:x}", Sha256::digest(&bytes)),
         });
         let key = owner_key(owner, "outputs", &crate::files::random_id()?);
-        self.put(&key, "application/json", bytes).await?;
+        self.put(&key, "application/json", bytes.into()).await?;
         let value = json!({"file": file, "download": self.download(&key)});
         result.content = vec![ContentBlock::text(value.to_string())];
         result.structured_content = Some(value);
