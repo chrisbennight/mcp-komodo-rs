@@ -41,7 +41,11 @@ pub fn build_router(
     handler: KomodoMcp,
     cancellation: &CancellationToken,
 ) -> Result<Router, crate::auth::AuthConfigError> {
-    let verifier = IdentityVerifier::new(settings.identity.clone())?;
+    let verifier = settings
+        .identity
+        .clone()
+        .map(IdentityVerifier::new)
+        .transpose()?;
     let authentik = settings
         .authentik
         .clone()
@@ -347,13 +351,13 @@ mod tests {
                 GatewayBearers::new("0123456789abcdef0123456789abcdef".into(), None)
                     .expect("bearer"),
             ),
-            identity: IdentityVerifierSettings {
+            identity: Some(IdentityVerifierSettings {
                 jwks_url: Url::parse("http://127.0.0.1:65534/jwks").expect("JWKS URL"),
                 issuer: "https://gateway.test".into(),
                 actor: "gateway.example.com".into(),
                 request_timeout: Duration::from_secs(1),
                 cache_ttl: Duration::from_mins(1),
-            },
+            }),
             authentik: None,
             s3: None,
         }
@@ -499,8 +503,9 @@ mod tests {
             .mount(&jwks)
             .await;
         let mut config = settings();
-        config.identity.jwks_url = Url::parse(&format!("{}/jwks", jwks.uri())).unwrap();
-        config.identity.actor = "gateway.test".into();
+        let identity = config.identity.as_mut().unwrap();
+        identity.jwks_url = Url::parse(&format!("{}/jwks", jwks.uri())).unwrap();
+        identity.actor = "gateway.test".into();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

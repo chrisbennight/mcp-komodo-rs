@@ -51,4 +51,4 @@ send such values must disclose that upstream limitation before approval.
 
 The unauthenticated `/healthz` endpoint reports only service status and build
 version and never calls Komodo. The `/mcp` endpoint is private, bearer-protected,
-identity-verified, body-bounded, concurrency-bounded, and deadline-bounded.
+body-bounded, concurrency-bounded, and deadline-bounded.

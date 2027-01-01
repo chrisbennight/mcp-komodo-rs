@@ -30,9 +30,10 @@ reach Core and the gateway without publishing it to the Internet. The example
 network layout in [architecture](architecture.md#network-boundary) is optional;
 the authentication requirements are not.
 
-The gateway sends both `Authorization: Bearer …` and `X-MCP-Identity` on every
-`/mcp` request. The latter is an Ed25519 JWT with a recognized `kid`, the configured
-issuer and actor, audience `komodo`, and bounded timestamps. The Host header must
+The gateway sends `Authorization: Bearer …` on every `/mcp` request. It can also
+send `X-MCP-Identity` to identify the user: an Ed25519 JWT with a recognized
+`kid`, the configured issuer and actor, audience `komodo`, and bounded
+timestamps. The Host header must
 match the server's allowlist. The gateway owns user authentication, tool-level
 authorization, approval, and safe audit storage. Membership in a network is not
 authorization.

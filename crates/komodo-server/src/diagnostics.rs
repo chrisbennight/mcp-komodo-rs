@@ -5,8 +5,8 @@ use tracing_subscriber::{
 };
 
 /// Only events using this target may reach the executable's diagnostic output.
-/// Fields at these call sites must contain fixed messages or operational numbers,
-/// never request headers, URLs, tool arguments, upstream content, or errors.
+/// Fields at these call sites must contain fixed messages, operational numbers, or
+/// the user and program of an accepted login, never request headers, URLs, tool arguments, upstream content, or errors.
 pub const TARGET: &str = "komodo_server::diagnostics";
 
 /// Install JSON diagnostics on stderr with an unconditional target boundary.

@@ -15,11 +15,14 @@ tools are rejected even if called by name. The HTTP transport follows the reques
 
 ## Request path
 
-The MCP gateway authenticates the caller, applies Cedar authorization, mints a
-short-lived `X-MCP-Identity` JWT audienced to `komodo`, and calls the private
-Streamable HTTP endpoint with the per-upstream bearer. The server independently
-verifies the bearer, Host and Origin policy, JWT signature, issuer, audience,
-times, subject, and the configured exact gateway actor before MCP dispatch.
+The MCP gateway authenticates the caller, applies its authorization rules, and
+calls the private Streamable HTTP endpoint using the shared key. It can also
+send a short-lived `X-MCP-Identity` JWT for the audience `komodo`. Before MCP
+dispatch, the server verifies the shared key and the Host and Origin policy. If
+an identity token is present, the server also verifies its signature, issuer,
+audience, times, subject, and exact gateway actor, rejecting the request if any
+check fails. Without an identity token, all shared-key requests are treated as a
+single caller named `shared-key`.
 
 Identity tokens may be issued at most 240 seconds before verification, allow
 30 seconds of clock skew, and must have a positive lifetime no longer than 300

@@ -159,7 +159,7 @@ async fn within<T>(
 }
 
 impl ScopedMcp {
-    /// S3 applies only to agentgateway callers. Waygate callers keep their
+    /// S3 applies only to agentgateway callers. Shared-key callers keep their
     /// definitions and native transfers.
     fn s3_for(
         &self,

@@ -450,11 +450,9 @@ fn assert_diagnostics(bytes: &[u8], filter: &str, identity: &str) {
     for event in &events {
         assert_eq!(event["target"], komodo_server::diagnostics::TARGET);
         let fields = event["fields"].as_object().unwrap();
-        assert!(
-            fields
-                .keys()
-                .all(|name| ["message", "status", "duration_ms"].contains(&name.as_str()))
-        );
+        assert!(fields.keys().all(|name| {
+            ["message", "status", "duration_ms", "user", "program"].contains(&name.as_str())
+        }));
     }
     if filter.contains("debug") || filter == "trace" || filter.starts_with("trace,") {
         assert!(
@@ -470,6 +468,8 @@ fn assert_diagnostics(bytes: &[u8], filter: &str, identity: &str) {
                 .iter()
                 .any(|event| event["fields"]["message"] == "Komodo MCP listening")
         );
+        assert!(events.iter().any(|event| event["fields"]
+            == json!({"message":"gateway login accepted", "user":"synthetic-user"})));
     }
     if ["off", "error", "warn", "off,rmcp=trace"].contains(&filter) {
         assert!(events.is_empty());
@@ -601,7 +601,6 @@ async fn each_rejected_login_logs_one_fixed_reason_and_keeps_its_response() {
         ("host", "synthetic-host", "host is not allowed"),
         ("origin", "https://synthetic.test", "origin is not allowed"),
         ("authorization", "", "gateway bearer is missing or wrong"),
-        (identity_header, "", "identity token is missing"),
         (identity_header, &expired, "identity token has expired"),
         (
             identity_header,

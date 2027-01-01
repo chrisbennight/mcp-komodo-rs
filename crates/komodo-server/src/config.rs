@@ -75,7 +75,7 @@ pub struct Settings {
     pub max_concurrent_requests: usize,
     pub max_body_bytes: usize,
     pub bearers: Arc<GatewayBearers>,
-    pub identity: IdentityVerifierSettings,
+    pub identity: Option<IdentityVerifierSettings>,
     pub authentik: Option<AuthentikSettings>,
     /// File storage for agentgateway callers.
     pub s3: Option<Arc<Storage>>,
@@ -141,10 +141,6 @@ impl Settings {
         };
         let current = required_secret(environment, "KOMODO_MCP_GATEWAY_BEARER_CURRENT")?;
         let previous = optional_secret(environment, "KOMODO_MCP_GATEWAY_BEARER_PREVIOUS")?;
-        let jwks_url = parse_url(
-            "KOMODO_MCP_IDENTITY_JWKS_URL",
-            &required(environment, "KOMODO_MCP_IDENTITY_JWKS_URL")?,
-        )?;
 
         Ok(Self {
             host: listener.host,
@@ -178,13 +174,7 @@ impl Settings {
                 4 * 1024 * 1024,
             )?,
             bearers: Arc::new(GatewayBearers::from_protected(current, previous)?),
-            identity: IdentityVerifierSettings {
-                jwks_url,
-                issuer: required(environment, "KOMODO_MCP_IDENTITY_ISSUER")?,
-                actor: required_unmodified(environment, "KOMODO_MCP_IDENTITY_ACTOR")?,
-                request_timeout: Duration::from_secs(3),
-                cache_ttl: Duration::from_mins(5),
-            },
+            identity: identity_settings(environment)?,
             authentik: authentik_settings(environment)?,
             s3: storage(environment, read.upstream_timeout)?,
         })
@@ -207,6 +197,29 @@ impl Settings {
             port: parse_number(environment, "KOMODO_MCP_PORT", 8000_u16, 1, u16::MAX)?,
         })
     }
+}
+
+/// Read the three settings for the gateway's separate identity token, which must
+/// be all present or all absent.
+fn identity_settings(
+    environment: &EnvironmentLookup<'_>,
+) -> Result<Option<IdentityVerifierSettings>, SettingsError> {
+    const JWKS_URL: &str = "KOMODO_MCP_IDENTITY_JWKS_URL";
+    const ISSUER: &str = "KOMODO_MCP_IDENTITY_ISSUER";
+    const ACTOR: &str = "KOMODO_MCP_IDENTITY_ACTOR";
+    if [JWKS_URL, ISSUER, ACTOR]
+        .iter()
+        .all(|variable| optional(environment, variable).is_none())
+    {
+        return Ok(None);
+    }
+    Ok(Some(IdentityVerifierSettings {
+        jwks_url: parse_url(JWKS_URL, &required(environment, JWKS_URL)?)?,
+        issuer: required(environment, ISSUER)?,
+        actor: required_unmodified(environment, ACTOR)?,
+        request_timeout: Duration::from_secs(3),
+        cache_ttl: Duration::from_mins(5),
+    }))
 }
 
 /// Read the four Authentik settings, which must be all present or all absent.
@@ -396,7 +409,7 @@ fn parse_csv(value: &str) -> Vec<String> {
 mod tests {
     use super::{
         MAXIMUM_SECRET_BYTES, Settings, SettingsError, administrative_credentials,
-        authentik_settings, parse_csv, parse_number_value, validate_secret,
+        authentik_settings, identity_settings, parse_csv, parse_number_value, validate_secret,
     };
 
     use crate::auth::{AuthConfigError, IdentityVerifier};
@@ -525,6 +538,29 @@ mod tests {
     }
 
     #[test]
+    fn identity_settings_are_all_or_none() {
+        const NAMES: [&str; 3] = [
+            "KOMODO_MCP_IDENTITY_JWKS_URL",
+            "KOMODO_MCP_IDENTITY_ISSUER",
+            "KOMODO_MCP_IDENTITY_ACTOR",
+        ];
+        let absent = |_| Err(std::env::VarError::NotPresent);
+        assert!(identity_settings(&absent).unwrap().is_none());
+        for missing in NAMES {
+            let partial = |variable| {
+                if variable == missing {
+                    Err(std::env::VarError::NotPresent)
+                } else {
+                    Ok("https://gateway.test/value".to_owned())
+                }
+            };
+            assert!(
+                matches!(identity_settings(&partial), Err(SettingsError::Missing(name)) if name == missing)
+            );
+        }
+    }
+
+    #[test]
     fn padded_actor_fails_the_complete_settings_and_verifier_path() {
         let environment = |variable| {
             let value = match variable {
@@ -541,12 +577,13 @@ mod tests {
             Ok(value.to_owned())
         };
         let settings = Settings::from_environment(&environment).expect("complete settings");
+        let identity = settings.identity.expect("identity settings");
         assert_eq!(
-            settings.identity.actor, " padded-gateway-actor ",
+            identity.actor, " padded-gateway-actor ",
             "the production settings path must not normalize the trust anchor"
         );
         assert_eq!(
-            IdentityVerifier::new(settings.identity).err(),
+            IdentityVerifier::new(identity).err(),
             Some(AuthConfigError::InvalidIdentitySettings)
         );
     }
