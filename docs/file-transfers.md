@@ -141,7 +141,8 @@ Limits:
 
 - Uploaded files can be up to 2 MiB. Because Komodo accepts at most 2 MiB for
   an entire write request, it can still reject text just below that limit.
-- Responses from Komodo can be up to 16 MiB for all callers. The server buffers
-  and parses each response in memory. One 15 MiB log peaked at about 105 MiB of
-  memory, so allocate at least 512 MiB for the container.
+- Komodo responses can be up to 16 MiB for all callers, and the server buffers
+  and parses each in memory. In a test, 32 simultaneous reads of a 15 MiB log
+  peaked at about 1.7 GiB and killed a 512 MiB container. Set the container
+  memory limit to 3 GiB for the default of 32 concurrent requests.
 - Inline text keeps its 256 KiB limit.
