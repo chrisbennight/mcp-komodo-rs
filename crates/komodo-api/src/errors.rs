@@ -93,10 +93,15 @@ impl UpstreamFailure {
         if bytes.is_empty() {
             return Self::without_body(status, request, "the response body is empty".into());
         }
-        let diagnostic = serde_json::from_slice(bytes).unwrap_or_else(|_| ReportedError {
-            error: String::from_utf8_lossy(bytes).into_owned(),
-            trace: Vec::new(),
-        });
+        // Anything but Core's own two-field format is repeated as text, so nothing is lost.
+        let diagnostic = serde_json::from_slice::<serde_json::Map<_, _>>(bytes)
+            .ok()
+            .filter(|body| body.keys().all(|key| key == "error" || key == "trace"))
+            .and_then(|body| serde_json::from_value(body.into()).ok())
+            .unwrap_or_else(|| ReportedError {
+                error: String::from_utf8_lossy(bytes).into_owned(),
+                trace: Vec::new(),
+            });
         Self {
             status,
             request,
@@ -361,6 +366,13 @@ mod tests {
                 "Komodo returned HTTP 500 to UpdateStack; Komodo reported: Cannot attach Stack to this Server: {REFUSED}: line\nbreak"
             )
         );
+
+        let proxy = failure(
+            502,
+            "GetStack",
+            &json!({"error":"bad gateway","detail":"no route"}),
+        );
+        assert!(proxy.to_string().contains("no route"), "{proxy}");
 
         // Long and non-JSON answers are repeated in full.
         let long = "é".repeat(400);

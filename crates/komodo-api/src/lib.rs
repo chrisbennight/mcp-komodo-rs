@@ -1341,7 +1341,7 @@ mod tests {
         for (status, attempts) in [(503, 2), (408, 1), (429, 1), (400, 8)] {
             Mock::given(body_json(version.clone()))
                 .respond_with(
-                    ResponseTemplate::new(status).set_body_json(json!({"error":"read-secret"})),
+                    ResponseTemplate::new(status).set_body_json(json!({"error":"version outage"})),
                 )
                 .expect(attempts)
                 .mount(&server)
