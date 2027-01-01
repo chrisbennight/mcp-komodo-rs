@@ -7,7 +7,7 @@ shares schema allocations. It never caches credentials, resource inventories,
 or tool results in that catalog.
 
 With the connected gateway, request `komodo.searchTools` in `operations` mode
-with `detail: "nameDescription"` and a bounded limit. Load selected input/output
+with `detail: "nameDescription"` and a small limit. Load selected input/output
 type handles in `types` mode. These are gateway discovery capabilities; the MCP
 server still publishes standard `tools/list`. Discovery visibility and process
 profiles do not replace execution authorization.
@@ -21,7 +21,7 @@ Keep large governed content in gateway artifacts where that integration is
 available. References must preserve the original sensitivity, caller access,
 expiration, and audit rules; a URI alone is not an authorization mechanism.
 This server does not create gateway artifacts or promise their retention.
-Its typed content reads remain available with bounded upstream responses.
+Its typed content reads remain available without extra restrictions.
 
 ## Choose summary or detail
 

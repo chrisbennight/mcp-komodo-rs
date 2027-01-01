@@ -37,18 +37,19 @@ Security-sensitive surfaces include:
 - generated gateway classifications, which must remain exact with
   `tools/list`.
 
-Sensitive MCP capabilities must use bounded typed schemas and accurate tool and
+Sensitive MCP capabilities must use typed schemas and accurate tool and
 result annotations. The gateway, not the upstream server's annotations, owns
 risk classification, authorization, approval, disclosure, and audit policy.
 Annotations are security-relevant claims and disappearance or drift must fail
 closed at the gateway.
 
 Secret and sensitive values may cross the MCP response boundary only for an
-explicitly authorized capability. They must never enter this server's logs,
-errors, metrics, health output, or operation receipts. Komodo Core may retain
+explicitly authorized capability. This server never logs its own keys or puts
+them in an error. It does not filter other log or error content, so logs can
+contain request data and Komodo's answers; restrict who can read them. Komodo Core may retain
 values submitted through its own API in traces or operation history; tools that
 send such values must disclose that upstream limitation before approval.
 
 The unauthenticated `/healthz` endpoint reports only service status and build
-version and never calls Komodo. The `/mcp` endpoint is private, bearer-protected,
-body-bounded, concurrency-bounded, and deadline-bounded.
+version and never calls Komodo. The `/mcp` endpoint is private and requires a
+bearer. Settings limit its body size, concurrency, and request time.

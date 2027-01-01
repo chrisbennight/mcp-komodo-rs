@@ -41,23 +41,14 @@ pub const MCP_ENDPOINT: &str = "/mcp";
 /// MCP 2026-07-28, which has no `initialize` handshake.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
 
-const MAX_QUERY_BYTES: usize = 128;
-const MAX_SELECTOR_BYTES: usize = 128;
-const MAX_OFFSET: u16 = 10_000;
-/// Default Compose files and operation-log records selected from a bounded response.
+/// Default Compose files and operation-log records selected from a response.
 const DEFAULT_CONTENT_ITEMS: usize = 250;
-const MAX_COLLECTION_OFFSET: u32 = 2_097_152;
-/// Maximum byte length accepted for a single written content or command field.
-const MAX_WRITE_CONTENT_BYTES: usize = 256 * 1024;
-/// Maximum entries accepted in a written Compose-file-path list.
-const MAX_WRITE_PATHS: usize = 50;
-/// Maximum byte length accepted for a single written path field.
-const MAX_WRITE_PATH_BYTES: usize = 512;
-/// Maximum services per log tail, stack start or stack destroy request.
-const MAX_SELECTED_SERVICES: usize = 50;
-/// Inclusive line bounds for a bounded log-tail request.
 const MIN_LOG_TAIL: u64 = 1;
+/// Komodo Core documents this maximum for `GetStackLog`.
 const MAX_LOG_TAIL: u64 = 5_000;
+/// Komodo Core accepts at most this much for a whole write request, so a
+/// larger uploaded file could never be written.
+pub const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 /// Default log-tail line count when the caller omits one.
 const DEFAULT_LOG_TAIL: u64 = 100;
 const TRUST_ANNOTATIONS_KEY: &str = "io.modelcontextprotocol/trust-annotations";
@@ -271,7 +262,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
     read_spec(
         ToolKind::ServersNetworksSearch,
         "servers_networks_search",
-        "Search a server's Docker network inventory, retaining names, identifiers, drivers, IPAM subnets and gateways, and attachment flags reported by Core. Results use bounded collection pages.",
+        "Search a server's Docker network inventory, retaining names, identifiers, drivers, IPAM subnets and gateways, and attachment flags reported by Core. Results are paged.",
     ),
     read_spec(
         ToolKind::ServersNetworksRead,
@@ -326,7 +317,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
     read_spec(
         ToolKind::StacksLogsTail,
         "stacks_logs_tail",
-        "Tail one stack's container logs (1-5000 lines, up to 50 named services). Returns bounded stdout and stderr as reported by Core; stack configuration has its own typed reads.",
+        "Tail one stack's container logs (1-5000 lines, all or named services). Returns stdout and stderr as reported by Core; stack configuration has its own typed reads.",
     ),
     read_spec(
         ToolKind::DeploymentsSearch,
@@ -361,7 +352,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
     read_spec(
         ToolKind::OperationsSearch,
         "operations_search",
-        "Search one bounded operation page, optionally filtering by exact resource target, operation kind, normalized outcome, and start-time range. Retains correlation, initiating user, version, operation-specific data, and configuration history. Ordinary history remains inline; explicit credential fields use native original files.",
+        "Search one operation page, optionally filtering by exact resource target, operation kind, normalized outcome, and start-time range. Retains correlation, initiating user, version, operation-specific data, and configuration history. Ordinary history remains inline; explicit credential fields use native original files.",
     ),
     read_spec(
         ToolKind::OperationsStatus,
@@ -523,14 +514,13 @@ struct SearchInput {
     #[serde(default)]
     page: u32,
     /// ASCII-case-insensitive substring matched against resource name or id.
-    /// At most 128 UTF-8 bytes before trimming; no control characters.
-    #[schemars(length(max = MAX_QUERY_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    /// No control characters.
+    #[schemars(pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     query: Option<String>,
     /// Zero-based offset within the filtered, name-sorted Core page.
     #[serde(default)]
-    #[schemars(range(max = MAX_OFFSET))]
-    offset: u16,
-    /// Maximum results from the bounded Core page; defaults to 20.
+    offset: usize,
+    /// Maximum results from the Core page; defaults to 20.
     #[serde(default = "default_limit")]
     #[schemars(range(min = 1))]
     limit: usize,
@@ -565,8 +555,8 @@ enum Projection {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct StatusInput {
-    /// Exact Komodo resource name or id, 1 to 128 UTF-8 bytes without controls.
-    #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    /// Exact Komodo resource name or id, without control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     selector: String,
     /// Detail retains all supported facts; summary omits the nested Core resource.
     #[serde(default)]
@@ -577,8 +567,8 @@ struct StatusInput {
 #[serde(deny_unknown_fields)]
 struct SelectorInput {
     /// Exact Komodo resource name or id.
-    /// Must be 1 to 128 UTF-8 bytes with no control characters.
-    #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    /// Must not be empty or contain control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     selector: String,
 }
 
@@ -586,12 +576,12 @@ struct SelectorInput {
 #[serde(deny_unknown_fields)]
 struct StartInput {
     /// Exact stack name or id.
-    /// Must be 1 to 128 UTF-8 bytes with no control characters.
-    #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    /// Must not be empty or contain control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     selector: String,
-    /// Select up to 50 Compose service names. Empty starts all services.
+    /// Select Compose service names. Empty starts all services.
     #[serde(default)]
-    #[schemars(length(max = MAX_SELECTED_SERVICES), inner(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[a-zA-Z0-9._][a-zA-Z0-9._-]*$")))]
+    #[schemars(inner(length(min = 1), pattern(r"^[a-zA-Z0-9._][a-zA-Z0-9._-]*$")))]
     services: Vec<String>,
 }
 
@@ -599,12 +589,12 @@ struct StartInput {
 #[serde(deny_unknown_fields)]
 struct DestroyInput {
     /// Exact stack name or id.
-    /// Must be 1 to 128 UTF-8 bytes with no control characters.
-    #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    /// Must not be empty or contain control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     selector: String,
-    /// Select up to 50 Compose service names. Empty takes down the entire stack.
+    /// Select Compose service names. Empty takes down the entire stack.
     #[serde(default)]
-    #[schemars(length(max = MAX_SELECTED_SERVICES), inner(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[a-zA-Z0-9._][a-zA-Z0-9._-]*$")))]
+    #[schemars(inner(length(min = 1), pattern(r"^[a-zA-Z0-9._][a-zA-Z0-9._-]*$")))]
     services: Vec<String>,
     /// Also remove containers for services missing from the current Compose file.
     #[serde(default)]
@@ -613,8 +603,8 @@ struct DestroyInput {
     #[schemars(range(min = 0))]
     stop_time: Option<i32>,
     /// Exact server name or id checked before submission. This does not lock placement.
-    /// Must be 1 to 128 UTF-8 bytes with no control characters.
-    #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    /// Must not be empty or contain control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     expected_server: Option<String>,
 }
 
@@ -635,13 +625,13 @@ enum ComposeSource {
 #[serde(deny_unknown_fields)]
 struct ComposeReadInput {
     /// Exact Komodo stack name or id.
-    /// Must be 1 to 128 UTF-8 bytes with no control characters.
-    #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    /// Must not be empty or contain control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     selector: String,
     /// Which Compose revision to read; defaults to the configured contents.
     #[serde(default)]
     source: ComposeSource,
-    /// Select a bounded file page from the current upstream response.
+    /// Select a file page from the current upstream response.
     #[serde(default)]
     window: CollectionWindow,
 }
@@ -651,9 +641,8 @@ struct ComposeReadInput {
 struct CollectionWindow {
     /// Offset within the current response; later requests are not snapshots.
     #[serde(default)]
-    #[schemars(range(max = 2_097_152))]
     offset: u32,
-    /// Maximum records per collection from a bounded upstream response; defaults to 250.
+    /// Maximum records per collection from one upstream response; defaults to 250.
     #[serde(default = "default_content_limit")]
     #[schemars(range(min = 1))]
     limit: usize,
@@ -674,13 +663,7 @@ impl Default for CollectionWindow {
 
 impl CollectionWindow {
     fn validate(self) -> Result<(), McpError> {
-        if self.offset > MAX_COLLECTION_OFFSET || self.limit == 0 {
-            return Err(McpError::invalid_params(
-                "collection window is outside its supported range",
-                None,
-            ));
-        }
-        Ok(())
+        validate_limit(self.limit)
     }
 }
 
@@ -688,7 +671,7 @@ impl CollectionWindow {
 #[serde(deny_unknown_fields)]
 struct StackConfigInput {
     /// Exact Komodo stack name or id.
-    #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     selector: String,
     /// Page the summary's file paths.
     #[serde(default)]
@@ -701,11 +684,8 @@ struct StackConfigInput {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct CollectionReadInput {
-    /// Exact Komodo stack name or id, 1 to 128 UTF-8 bytes without controls.
-    #[schemars(
-        length(min = 1, max = 128),
-        regex(pattern = r"^[^\u0000-\u001F\u007F-\u009F]*$")
-    )]
+    /// Exact Komodo stack name or id, without control characters.
+    #[schemars(length(min = 1), regex(pattern = r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     selector: String,
     /// Apply this page independently to each returned collection.
     #[serde(default)]
@@ -716,13 +696,13 @@ struct CollectionReadInput {
 #[serde(deny_unknown_fields)]
 struct LogTailInput {
     /// Exact Komodo stack name or id.
-    /// Must be 1 to 128 UTF-8 bytes with no control characters.
-    #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    /// Must not be empty or contain control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     selector: String,
     /// Restrict logs to these services; empty includes all services.
     #[serde(default)]
-    /// At most 50 names, each 1 to 128 UTF-8 bytes with no control characters.
-    #[schemars(length(max = MAX_SELECTED_SERVICES), inner(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$")))]
+    /// Names must not be empty or contain control characters.
+    #[schemars(inner(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$")))]
     services: Vec<String>,
     /// Number of trailing log lines to return; accepted range is 1 through 5000.
     #[serde(default = "default_log_tail")]
@@ -741,10 +721,10 @@ const fn default_log_tail() -> u64 {
 #[serde(deny_unknown_fields)]
 struct OperationLogsInput {
     /// Exact operation id returned by `operations_search`.
-    /// Must be 1 to 128 UTF-8 bytes with no control characters.
-    #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    /// Must not be empty or contain control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     operation_id: String,
-    /// Select a bounded stage page; individual stage text is not shortened.
+    /// Select a stage page; individual stage text is not shortened.
     #[serde(default)]
     window: CollectionWindow,
 }
@@ -753,26 +733,26 @@ struct OperationLogsInput {
 #[serde(deny_unknown_fields)]
 struct ConfigPatchInput {
     /// Exact Komodo stack name or id.
-    /// Must be 1 to 128 UTF-8 bytes with no control characters.
-    #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    /// Must not be empty or contain control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     selector: String,
     /// Whether the stack sources its files from the host rather than the UI.
     #[serde(default)]
     files_on_host: Option<bool>,
     /// Working directory used before running Compose.
     #[serde(default)]
-    /// When supplied, 1 to 512 UTF-8 bytes with no control characters.
-    #[schemars(length(min = 1, max = MAX_WRITE_PATH_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    /// When supplied, not empty and without control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     run_directory: Option<String>,
     /// Configured Compose file paths, relative to the run directory.
     #[serde(default)]
-    /// At most 50 paths, each 1 to 512 UTF-8 bytes with no control characters.
-    #[schemars(length(max = MAX_WRITE_PATHS), inner(length(min = 1, max = MAX_WRITE_PATH_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$")))]
+    /// Paths must not be empty or contain control characters.
+    #[schemars(inner(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$")))]
     file_paths: Option<Vec<String>>,
     /// Path of the written environment file.
     #[serde(default)]
-    /// When supplied, 1 to 512 UTF-8 bytes with no control characters.
-    #[schemars(length(min = 1, max = MAX_WRITE_PATH_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    /// When supplied, not empty and without control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     env_file_path: Option<String>,
 }
 
@@ -780,12 +760,10 @@ struct ConfigPatchInput {
 #[serde(deny_unknown_fields)]
 struct ComposeWriteInput {
     /// Exact Komodo stack name or id.
-    /// Must be 1 to 128 UTF-8 bytes with no control characters.
-    #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    /// Must not be empty or contain control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     selector: String,
     /// New inline Compose contents.
-    /// At most 262144 UTF-8 bytes; empty text is allowed.
-    #[schemars(length(max = MAX_WRITE_CONTENT_BYTES))]
     contents: String,
 }
 
@@ -793,12 +771,10 @@ struct ComposeWriteInput {
 #[serde(deny_unknown_fields)]
 struct EnvironmentWriteInput {
     /// Exact Komodo stack name or id.
-    /// Must be 1 to 128 UTF-8 bytes with no control characters.
-    #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    /// Must not be empty or contain control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     selector: String,
     /// New environment variable block; may contain secrets.
-    /// At most 262144 UTF-8 bytes; empty text is allowed.
-    #[schemars(length(max = MAX_WRITE_CONTENT_BYTES))]
     environment: String,
 }
 
@@ -810,12 +786,10 @@ struct CommandInput {
     shell_mode: Option<bool>,
     /// Working directory for the command.
     #[serde(default)]
-    /// At most 512 UTF-8 bytes with no control characters; empty is allowed.
-    #[schemars(length(max = MAX_WRITE_PATH_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    /// No control characters; empty is allowed.
+    #[schemars(pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     path: String,
     /// The command to run.
-    /// At most 262144 UTF-8 bytes; empty text is allowed.
-    #[schemars(length(max = MAX_WRITE_CONTENT_BYTES))]
     command: String,
 }
 
@@ -823,8 +797,8 @@ struct CommandInput {
 #[serde(deny_unknown_fields)]
 struct CommandsWriteInput {
     /// Exact Komodo stack name or id.
-    /// Must be 1 to 128 UTF-8 bytes with no control characters.
-    #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    /// Must not be empty or contain control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     selector: String,
     /// New pre-deploy command, when set.
     #[serde(default)]
@@ -838,16 +812,14 @@ struct CommandsWriteInput {
 #[serde(deny_unknown_fields)]
 struct FileWriteInput {
     /// Exact Komodo stack name or id.
-    /// Must be 1 to 128 UTF-8 bytes with no control characters.
-    #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    /// Must not be empty or contain control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     selector: String,
     /// File path relative to the stack run directory, or an absolute path.
-    /// Must be 1 to 512 UTF-8 bytes with no control characters.
-    #[schemars(length(min = 1, max = MAX_WRITE_PATH_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    /// Must not be empty or contain control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     file_path: String,
     /// New file contents.
-    /// At most 262144 UTF-8 bytes; empty text is allowed.
-    #[schemars(length(max = MAX_WRITE_CONTENT_BYTES))]
     contents: String,
 }
 
@@ -855,8 +827,8 @@ struct FileWriteInput {
 #[serde(deny_unknown_fields)]
 struct WebhookUpdateInput {
     /// Exact Komodo stack name or id.
-    /// Must be 1 to 128 UTF-8 bytes with no control characters.
-    #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    /// Must not be empty or contain control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     selector: String,
     /// Whether inbound webhooks trigger action, when set.
     #[serde(default)]
@@ -870,8 +842,8 @@ struct WebhookUpdateInput {
 #[serde(deny_unknown_fields)]
 struct WebhookSecretWriteInput {
     /// Exact Komodo stack name or id.
-    /// Must be 1 to 128 UTF-8 bytes with no control characters.
-    #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    /// Must not be empty or contain control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     selector: String,
     /// Select inheritance explicitly or supply a completed native credential file.
     secret: WebhookSecretInput,
@@ -885,7 +857,7 @@ enum WebhookSecretInput {
     /// Set a custom token using native file transfer outside model context.
     Custom {
         #[schemars(extend("x-mcp-file" = serde_json::json!({
-            "maxSize": MAX_WRITE_CONTENT_BYTES, "transferModes": ["upload"]
+            "maxSize": MAX_FILE_BYTES, "transferModes": ["upload"]
         })))]
         file: files::FileValue,
     },
@@ -899,17 +871,16 @@ struct OperationsSearchInput {
     projection: Projection,
     /// Offset within this page's filtered results; reset to zero when advancing page.
     #[serde(default)]
-    #[schemars(range(max = MAX_OFFSET))]
-    offset: u16,
-    /// Komodo update page; page zero is newest. Each request fetches one bounded page.
+    offset: usize,
+    /// Komodo update page; page zero is newest. Each request fetches one page.
     #[serde(default)]
     #[schemars(range(max = u32::MAX))]
     page: u32,
     /// ASCII-case-insensitive substring matched against operation id or kind.
-    /// At most 128 UTF-8 bytes before trimming; no control characters.
-    #[schemars(length(max = MAX_QUERY_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    /// No control characters.
+    #[schemars(pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     query: Option<String>,
-    /// Maximum results to return from the bounded upstream page; defaults to 20.
+    /// Maximum results to return from the upstream page; defaults to 20.
     #[serde(default = "default_limit")]
     #[schemars(range(min = 1))]
     limit: usize,
@@ -922,11 +893,8 @@ struct OperationsSearchInput {
 struct OperationSearchFilter {
     /// Resource type and stable id, not a resource name or caller identity.
     target: Option<OperationTargetFilter>,
-    /// Exact Core operation kind, 1 to 128 UTF-8 bytes without controls.
-    #[schemars(
-        length(min = 1, max = 128),
-        pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$")
-    )]
+    /// Exact Core operation kind, without control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     operation: Option<String>,
     /// Normalized outcome; pending states never match completed failure.
     outcome: Option<OperationOutcome>,
@@ -942,16 +910,10 @@ struct OperationSearchFilter {
 #[serde(deny_unknown_fields)]
 struct OperationTargetFilter {
     /// Exact Core resource type, including supported future kinds.
-    #[schemars(
-        length(min = 1, max = 128),
-        pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$")
-    )]
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     kind: String,
-    /// Exact stable resource id, 1 to 128 UTF-8 bytes without controls.
-    #[schemars(
-        length(min = 1, max = 128),
-        pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$")
-    )]
+    /// Exact stable resource id, without control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     id: String,
 }
 
@@ -1009,8 +971,8 @@ struct OperationStatusInput {
     #[serde(default)]
     projection: Projection,
     /// Exact operation id returned by `operations_search`.
-    /// Must be 1 to 128 UTF-8 bytes with no control characters.
-    #[schemars(length(min = 1, max = MAX_SELECTOR_BYTES), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    /// Must not be empty or contain control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     operation_id: String,
     /// Deprecated and ignored: the operation is now looked up by its stable id.
     /// Retained for one release so existing callers do not break.
@@ -1027,7 +989,7 @@ struct OperationStatusInput {
 struct SystemStatusOutput {
     /// Running Komodo Core version.
     version: String,
-    /// Indicates that the bounded version request succeeded.
+    /// Indicates that the version request succeeded.
     reachable: bool,
 }
 
@@ -1215,7 +1177,7 @@ struct StackDiagnostics {
     /// Whether the deployed commit matches the latest available commit, when
     /// both are known; null for stacks without repository hashes.
     up_to_date: Option<bool>,
-    /// Bounded per-service image and update signals.
+    /// Per-service image and update signals.
     services: Vec<ServiceDiagnostic>,
     /// Completeness of the service collection in this response.
     services_page: CollectionPage,
@@ -1228,7 +1190,7 @@ struct CollectionPage {
     available: bool,
     /// Number of records in this returned page.
     returned: usize,
-    /// Number observed in the bounded upstream response, or null when unavailable.
+    /// Number observed in the upstream response, or null when unavailable.
     total_observed: Option<usize>,
     /// Some observed records are outside this page, including earlier records.
     truncated: bool,
@@ -1335,7 +1297,7 @@ struct ComposeView {
     provenance: komodo_api::stacks::StackComposeProvenance,
     /// The requested source: configured, latest, or deployed.
     source: String,
-    /// Bounded Compose files for the requested source.
+    /// Compose files for the requested source.
     files: Vec<ComposeFileView>,
     /// Source availability and completeness of this file page.
     files_page: CollectionPage,
@@ -1431,7 +1393,7 @@ struct LogRecordView {
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct OperationLogsView {
-    /// Bounded per-stage command logs for the operation.
+    /// Per-stage command logs for the operation.
     logs: Vec<LogRecordView>,
     /// Completeness of this stage page; a later failure may require another page.
     logs_page: CollectionPage,
@@ -1442,14 +1404,12 @@ macro_rules! search_output {
         #[derive(Debug, Serialize, JsonSchema)]
         #[serde(rename_all = "camelCase")]
         struct $name {
-            /// Bounded result items.
+            /// Result items.
             items: Vec<$item>,
             /// Next Core inventory page after exhausting nextOffset, including empty filtered pages.
             next_page: Option<u32>,
-            /// Offset to request next, or null when no further supported page exists.
-            next_offset: Option<u16>,
-            /// More matches exist beyond the supported offset range; narrow the query.
-            truncated: bool,
+            /// Offset to request next, or null when this page has no more matches.
+            next_offset: Option<usize>,
         }
     };
 }
@@ -1463,14 +1423,12 @@ search_output!(RepoSearchOutput, RepoStatus);
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct OperationSearchOutput {
-    /// One bounded page of typed operation facts reported by Core.
+    /// One page of typed operation facts reported by Core.
     items: Vec<OperationStatus>,
     /// Next Komodo update page after the current page is exhausted.
     next_page: Option<u32>,
     /// Continue within the current filtered page before requesting another page.
-    next_offset: Option<u16>,
-    /// More matches remain beyond the supported local offset range.
-    truncated: bool,
+    next_offset: Option<usize>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -1533,7 +1491,6 @@ pub struct KomodoMcp {
     profile: ToolProfile,
     inspections: Arc<tokio::sync::Semaphore>,
     credential_files: Option<(String, Arc<dyn files::CredentialFiles>)>,
-    write_content_limit: usize,
 }
 
 impl KomodoMcp {
@@ -1548,9 +1505,8 @@ impl KomodoMcp {
             rpc_cancellation: None,
             write_started: None,
             profile: ToolProfile::Full,
-            inspections: Arc::new(tokio::sync::Semaphore::new(docker::MAX_INSPECTIONS)),
+            inspections: Arc::new(tokio::sync::Semaphore::new(docker::DEFAULT_INSPECTIONS)),
             credential_files: None,
-            write_content_limit: MAX_WRITE_CONTENT_BYTES,
         }
     }
 
@@ -1565,9 +1521,8 @@ impl KomodoMcp {
             rpc_cancellation: None,
             write_started: None,
             profile: ToolProfile::Status,
-            inspections: Arc::new(tokio::sync::Semaphore::new(docker::MAX_INSPECTIONS)),
+            inspections: Arc::new(tokio::sync::Semaphore::new(docker::DEFAULT_INSPECTIONS)),
             credential_files: None,
-            write_content_limit: MAX_WRITE_CONTENT_BYTES,
         }
     }
 
@@ -1606,13 +1561,6 @@ impl KomodoMcp {
         files: Arc<dyn files::CredentialFiles>,
     ) -> Self {
         self.credential_files = Some((owner, files));
-        self
-    }
-
-    /// Raise the written text bound for a call whose text came from a file.
-    #[must_use]
-    pub fn with_write_content_limit(mut self, bytes: usize) -> Self {
-        self.write_content_limit = bytes;
         self
     }
 
@@ -1784,7 +1732,7 @@ impl KomodoMcp {
                 .read
                 .version()
                 .await
-                .map_err(|error| self.api_error(error))?,
+                .map_err(|error| Self::api_error(&error))?,
             reachable: true,
         })
     }
@@ -1799,7 +1747,7 @@ impl KomodoMcp {
             .read
             .servers_inventory(InventoryRequest::Page(input.page))
             .await
-            .map_err(|error| self.api_error(error))?;
+            .map_err(|error| Self::api_error(&error))?;
         let next_page = page.next_page;
         let items = input.filter_health(page.items, server_health);
         let output = search(items, &input, |item| {
@@ -1813,7 +1761,6 @@ impl KomodoMcp {
             items: output.items,
             next_page,
             next_offset: output.next_offset,
-            truncated: output.truncated,
         })
     }
 
@@ -1827,7 +1774,7 @@ impl KomodoMcp {
             self.read
                 .servers_inventory(InventoryRequest::Selector(&input.selector))
                 .await
-                .map_err(|error| self.api_error(error))?
+                .map_err(|error| Self::api_error(&error))?
                 .items,
             &input.selector,
         )?;
@@ -1848,7 +1795,7 @@ impl KomodoMcp {
             .read
             .stacks_inventory(InventoryRequest::Page(input.page))
             .await
-            .map_err(|error| self.api_error(error))?;
+            .map_err(|error| Self::api_error(&error))?;
         let next_page = page.next_page;
         let items = input.filter_health(page.items, |info| {
             stack_health(&info.state, info.project_missing)
@@ -1864,7 +1811,6 @@ impl KomodoMcp {
             items: output.items,
             next_page,
             next_offset: output.next_offset,
-            truncated: output.truncated,
         })
     }
 
@@ -1878,7 +1824,7 @@ impl KomodoMcp {
             self.read
                 .stacks_inventory(InventoryRequest::Selector(&input.selector))
                 .await
-                .map_err(|error| self.api_error(error))?
+                .map_err(|error| Self::api_error(&error))?
                 .items,
             &input.selector,
         )?;
@@ -1900,7 +1846,7 @@ impl KomodoMcp {
             self.read
                 .stacks_inventory(InventoryRequest::Selector(&input.selector))
                 .await
-                .map_err(|error| self.api_error(error))?
+                .map_err(|error| Self::api_error(&error))?
                 .items,
             &input.selector,
         )?;
@@ -1918,7 +1864,7 @@ impl KomodoMcp {
             self.read
                 .stacks_inventory(InventoryRequest::Selector(&input.selector))
                 .await
-                .map_err(|error| self.api_error(error))?
+                .map_err(|error| Self::api_error(&error))?
                 .items,
             &input.selector,
         )?;
@@ -1926,7 +1872,7 @@ impl KomodoMcp {
             .read
             .stack_detail(&item.id)
             .await
-            .map_err(|error| self.api_error(error))?;
+            .map_err(|error| Self::api_error(&error))?;
         structured(normalize_stack_config(
             item.name,
             detail,
@@ -1946,7 +1892,7 @@ impl KomodoMcp {
             self.read
                 .stacks_inventory(InventoryRequest::Selector(&input.selector))
                 .await
-                .map_err(|error| self.api_error(error))?
+                .map_err(|error| Self::api_error(&error))?
                 .items,
             &input.selector,
         )?;
@@ -1954,7 +1900,7 @@ impl KomodoMcp {
             .read
             .stack_detail(&item.id)
             .await
-            .map_err(|error| self.api_error(error))?;
+            .map_err(|error| Self::api_error(&error))?;
         structured(normalize_compose(input.source, detail, input.window))
     }
 
@@ -1968,7 +1914,7 @@ impl KomodoMcp {
             self.read
                 .stacks_inventory(InventoryRequest::Selector(&input.selector))
                 .await
-                .map_err(|error| self.api_error(error))?
+                .map_err(|error| Self::api_error(&error))?
                 .items,
             &input.selector,
         )?;
@@ -1976,7 +1922,7 @@ impl KomodoMcp {
             .read
             .stack_detail(&item.id)
             .await
-            .map_err(|error| self.api_error(error))?;
+            .map_err(|error| Self::api_error(&error))?;
         structured(EnvironmentView {
             environment: detail.config.environment,
         })
@@ -1992,7 +1938,7 @@ impl KomodoMcp {
             self.read
                 .stacks_inventory(InventoryRequest::Selector(&input.selector))
                 .await
-                .map_err(|error| self.api_error(error))?
+                .map_err(|error| Self::api_error(&error))?
                 .items,
             &input.selector,
         )?;
@@ -2000,7 +1946,7 @@ impl KomodoMcp {
             .read
             .stack_detail(&item.id)
             .await
-            .map_err(|error| self.api_error(error))?;
+            .map_err(|error| Self::api_error(&error))?;
         structured(normalize_commands(detail.config))
     }
 
@@ -2014,7 +1960,7 @@ impl KomodoMcp {
             self.read
                 .stacks_inventory(InventoryRequest::Selector(&input.selector))
                 .await
-                .map_err(|error| self.api_error(error))?
+                .map_err(|error| Self::api_error(&error))?
                 .items,
             &input.selector,
         )?;
@@ -2022,7 +1968,7 @@ impl KomodoMcp {
             .read
             .stack_detail(&item.id)
             .await
-            .map_err(|error| self.api_error(error))?;
+            .map_err(|error| Self::api_error(&error))?;
         structured(normalize_webhook_status(&detail.config))
     }
 
@@ -2036,7 +1982,7 @@ impl KomodoMcp {
             self.read
                 .stacks_inventory(InventoryRequest::Selector(&input.selector))
                 .await
-                .map_err(|error| self.api_error(error))?
+                .map_err(|error| Self::api_error(&error))?
                 .items,
             &input.selector,
         )?;
@@ -2044,7 +1990,7 @@ impl KomodoMcp {
             .read
             .stack_detail(&item.id)
             .await
-            .map_err(|error| self.api_error(error))?;
+            .map_err(|error| Self::api_error(&error))?;
         structured(normalize_webhook_secret(
             detail.config.webhook_secret,
             self.credential_files.as_ref(),
@@ -2061,7 +2007,7 @@ impl KomodoMcp {
             self.read
                 .stacks_inventory(InventoryRequest::Selector(&input.selector))
                 .await
-                .map_err(|error| self.api_error(error))?
+                .map_err(|error| Self::api_error(&error))?
                 .items,
             &input.selector,
         )?;
@@ -2069,7 +2015,7 @@ impl KomodoMcp {
             .read
             .stack_log(&item.id, &input.services, input.tail, input.timestamps)
             .await
-            .map_err(|error| self.api_error(error))?;
+            .map_err(|error| Self::api_error(&error))?;
         structured(LogTailView {
             stage: log.stage,
             command: log.command,
@@ -2091,7 +2037,7 @@ impl KomodoMcp {
             .read
             .deployments_inventory(InventoryRequest::Page(input.page))
             .await
-            .map_err(|error| self.api_error(error))?;
+            .map_err(|error| Self::api_error(&error))?;
         let next_page = page.next_page;
         let items = input.filter_health(page.items, deployment_health);
         let output = search(items, &input, |item| {
@@ -2105,7 +2051,6 @@ impl KomodoMcp {
             items: output.items,
             next_page,
             next_offset: output.next_offset,
-            truncated: output.truncated,
         })
     }
 
@@ -2119,7 +2064,7 @@ impl KomodoMcp {
             self.read
                 .deployments_inventory(InventoryRequest::Selector(&input.selector))
                 .await
-                .map_err(|error| self.api_error(error))?
+                .map_err(|error| Self::api_error(&error))?
                 .items,
             &input.selector,
         )?;
@@ -2140,7 +2085,7 @@ impl KomodoMcp {
             .read
             .builds_inventory(InventoryRequest::Page(input.page))
             .await
-            .map_err(|error| self.api_error(error))?;
+            .map_err(|error| Self::api_error(&error))?;
         let next_page = page.next_page;
         let items = input.filter_health(page.items, build_health);
         let output = search(items, &input, |item| {
@@ -2154,7 +2099,6 @@ impl KomodoMcp {
             items: output.items,
             next_page,
             next_offset: output.next_offset,
-            truncated: output.truncated,
         })
     }
 
@@ -2168,7 +2112,7 @@ impl KomodoMcp {
             self.read
                 .builds_inventory(InventoryRequest::Selector(&input.selector))
                 .await
-                .map_err(|error| self.api_error(error))?
+                .map_err(|error| Self::api_error(&error))?
                 .items,
             &input.selector,
         )?;
@@ -2189,7 +2133,7 @@ impl KomodoMcp {
             .read
             .repos_inventory(InventoryRequest::Page(input.page))
             .await
-            .map_err(|error| self.api_error(error))?;
+            .map_err(|error| Self::api_error(&error))?;
         let next_page = page.next_page;
         let items = input.filter_health(page.items, repo_health);
         let output = search(items, &input, |item| {
@@ -2203,7 +2147,6 @@ impl KomodoMcp {
             items: output.items,
             next_page,
             next_offset: output.next_offset,
-            truncated: output.truncated,
         })
     }
 
@@ -2217,7 +2160,7 @@ impl KomodoMcp {
             self.read
                 .repos_inventory(InventoryRequest::Selector(&input.selector))
                 .await
-                .map_err(|error| self.api_error(error))?
+                .map_err(|error| Self::api_error(&error))?
                 .items,
             &input.selector,
         )?;
@@ -2234,12 +2177,6 @@ impl KomodoMcp {
     ) -> Result<CallToolResult, McpError> {
         let input = parse::<OperationsSearchInput>(params)?;
         validate_limit(input.limit)?;
-        if input.offset > MAX_OFFSET {
-            return Err(McpError::invalid_params(
-                "offset must not exceed 10000",
-                None,
-            ));
-        }
         let query = validate_query(input.query.as_deref())?;
         let filter = input
             .filter
@@ -2251,7 +2188,7 @@ impl KomodoMcp {
             .read
             .operations_query(input.page, &filter)
             .await
-            .map_err(|error| self.api_error(error))?;
+            .map_err(|error| Self::api_error(&error))?;
         let next_page = page.next_page;
         let matches = page
             .operations
@@ -2261,25 +2198,17 @@ impl KomodoMcp {
         let total = matches.len();
         let items = matches
             .into_iter()
-            .skip(usize::from(input.offset))
+            .skip(input.offset)
             .take(input.limit)
             .map(|operation| self.project_operation(operation, input.projection))
             .collect::<Vec<_>>();
-        let consumed = usize::from(input.offset) + items.len();
-        let next_offset = (consumed < total)
-            .then(|| {
-                u16::try_from(consumed)
-                    .ok()
-                    .filter(|offset| *offset <= MAX_OFFSET)
-            })
-            .flatten();
-        let truncated = consumed < total && next_offset.is_none();
+        let consumed = input.offset.saturating_add(items.len());
+        let next_offset = (consumed < total).then_some(consumed);
         let next_page = if consumed < total { None } else { next_page };
         structured(OperationSearchOutput {
             items,
             next_page,
             next_offset,
-            truncated,
         })
     }
 
@@ -2293,7 +2222,7 @@ impl KomodoMcp {
             .read
             .update(&input.operation_id)
             .await
-            .map_err(|error| self.operation_lookup_error(error))?;
+            .map_err(|error| Self::operation_lookup_error(&error))?;
         structured(self.project_operation(item, input.projection))
     }
 
@@ -2308,7 +2237,7 @@ impl KomodoMcp {
             .read
             .update_logs(&input.operation_id)
             .await
-            .map_err(|error| self.operation_lookup_error(error))?;
+            .map_err(|error| Self::operation_lookup_error(&error))?;
         structured(normalize_operation_logs(logs, input.window))
     }
 
@@ -2329,18 +2258,15 @@ impl KomodoMcp {
             }
             _ => &[],
         };
-        if services.len() > MAX_SELECTED_SERVICES
-            || services.iter().any(|name| {
-                name.is_empty()
-                    || name.len() > MAX_SELECTOR_BYTES
-                    || name.starts_with('-')
-                    || !name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            })
-        {
+        if services.iter().any(|name| {
+            name.is_empty()
+                || name.starts_with('-')
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        }) {
             return Err(McpError::invalid_params(
-                "expected up to 50 Compose service names of 1 to 128 bytes without leading dashes",
+                "expected Compose service names without leading dashes",
                 None,
             ));
         }
@@ -2348,7 +2274,7 @@ impl KomodoMcp {
             self.read
                 .stacks_inventory(InventoryRequest::Selector(&selector))
                 .await
-                .map_err(|error| self.api_error(error))?
+                .map_err(|error| Self::api_error(&error))?
                 .items,
             &selector,
         )?;
@@ -2384,7 +2310,7 @@ impl KomodoMcp {
                     self.read
                         .deployments_inventory(InventoryRequest::Selector(&input.selector))
                         .await
-                        .map_err(|error| self.api_error(error))?
+                        .map_err(|error| Self::api_error(&error))?
                         .items,
                     &input.selector,
                 )?
@@ -2395,7 +2321,7 @@ impl KomodoMcp {
                     self.read
                         .builds_inventory(InventoryRequest::Selector(&input.selector))
                         .await
-                        .map_err(|error| self.api_error(error))?
+                        .map_err(|error| Self::api_error(&error))?
                         .items,
                     &input.selector,
                 )?
@@ -2406,7 +2332,7 @@ impl KomodoMcp {
                     self.read
                         .repos_inventory(InventoryRequest::Selector(&input.selector))
                         .await
-                        .map_err(|error| self.api_error(error))?
+                        .map_err(|error| Self::api_error(&error))?
                         .items,
                     &input.selector,
                 )?
@@ -2425,7 +2351,7 @@ impl KomodoMcp {
             .admin()?
             .execute(action, &target_id)
             .await
-            .map_err(|error| self.mutation_error(error, &target_id, "operations_search"))?;
+            .map_err(|error| Self::mutation_error(&error, &target_id, "operations_search"))?;
         structured(normalize_receipt(receipt, target_id))
     }
 
@@ -2434,7 +2360,7 @@ impl KomodoMcp {
             self.read
                 .stacks_inventory(InventoryRequest::Selector(selector))
                 .await
-                .map_err(|error| self.api_error(error))?
+                .map_err(|error| Self::api_error(&error))?
                 .items,
             selector,
         )?
@@ -2459,12 +2385,6 @@ impl KomodoMcp {
             applied.push("runDirectory".to_owned());
         }
         if let Some(paths) = input.file_paths {
-            if paths.len() > MAX_WRITE_PATHS {
-                return Err(McpError::invalid_params(
-                    "at most 50 file paths may be set",
-                    None,
-                ));
-            }
             for path in &paths {
                 validate_write_path(path)?;
             }
@@ -2486,7 +2406,7 @@ impl KomodoMcp {
         self.admin()?
             .update_stack(&target, &patch)
             .await
-            .map_err(|error| self.mutation_error(error, &target, "stacks_config_read"))?;
+            .map_err(|error| Self::mutation_error(&error, &target, "stacks_config_read"))?;
         structured(ConfigWriteResult { target, applied })
     }
 
@@ -2496,7 +2416,6 @@ impl KomodoMcp {
     ) -> Result<CallToolResult, McpError> {
         let input = parse::<ComposeWriteInput>(params)?;
         validate_selector(&input.selector)?;
-        validate_write_content(&input.contents, self.write_content_limit)?;
         let target = self.resolve_stack_id(&input.selector).await?;
         let patch = StackConfigPatch {
             file_contents: Some(input.contents),
@@ -2505,7 +2424,7 @@ impl KomodoMcp {
         self.admin()?
             .update_stack(&target, &patch)
             .await
-            .map_err(|error| self.mutation_error(error, &target, "stacks_compose_read"))?;
+            .map_err(|error| Self::mutation_error(&error, &target, "stacks_compose_read"))?;
         structured(ConfigWriteResult {
             target,
             applied: vec!["fileContents".to_owned()],
@@ -2518,7 +2437,6 @@ impl KomodoMcp {
     ) -> Result<CallToolResult, McpError> {
         let input = parse::<EnvironmentWriteInput>(params)?;
         validate_selector(&input.selector)?;
-        validate_write_content(&input.environment, self.write_content_limit)?;
         let target = self.resolve_stack_id(&input.selector).await?;
         let patch = StackConfigPatch {
             environment: Some(input.environment),
@@ -2527,7 +2445,7 @@ impl KomodoMcp {
         self.admin()?
             .update_stack(&target, &patch)
             .await
-            .map_err(|error| self.mutation_error(error, &target, "stacks_environment_read"))?;
+            .map_err(|error| Self::mutation_error(&error, &target, "stacks_environment_read"))?;
         structured(ConfigWriteResult {
             target,
             applied: vec!["environment".to_owned()],
@@ -2543,11 +2461,11 @@ impl KomodoMcp {
         let mut patch = StackConfigPatch::default();
         let mut applied = Vec::new();
         if let Some(command) = input.pre_deploy {
-            patch.pre_deploy = Some(validate_command(command, self.write_content_limit)?);
+            patch.pre_deploy = Some(validate_command(command)?);
             applied.push("preDeploy".to_owned());
         }
         if let Some(command) = input.post_deploy {
-            patch.post_deploy = Some(validate_command(command, self.write_content_limit)?);
+            patch.post_deploy = Some(validate_command(command)?);
             applied.push("postDeploy".to_owned());
         }
         if applied.is_empty() {
@@ -2560,7 +2478,7 @@ impl KomodoMcp {
         self.admin()?
             .update_stack(&target, &patch)
             .await
-            .map_err(|error| self.mutation_error(error, &target, "stacks_commands_read"))?;
+            .map_err(|error| Self::mutation_error(&error, &target, "stacks_commands_read"))?;
         structured(ConfigWriteResult { target, applied })
     }
 
@@ -2571,13 +2489,12 @@ impl KomodoMcp {
         let input = parse::<FileWriteInput>(params)?;
         validate_selector(&input.selector)?;
         validate_write_path(&input.file_path)?;
-        validate_write_content(&input.contents, self.write_content_limit)?;
         let target = self.resolve_stack_id(&input.selector).await?;
         let receipt = self
             .admin()?
             .write_stack_file(&target, &input.file_path, &input.contents)
             .await
-            .map_err(|error| self.mutation_error(error, &target, "operations_search"))?;
+            .map_err(|error| Self::mutation_error(&error, &target, "operations_search"))?;
         structured(FileWriteResult {
             target,
             applied: vec!["file".to_owned()],
@@ -2614,7 +2531,7 @@ impl KomodoMcp {
         self.admin()?
             .update_stack(&target, &patch)
             .await
-            .map_err(|error| self.mutation_error(error, &target, "stacks_webhook_status"))?;
+            .map_err(|error| Self::mutation_error(&error, &target, "stacks_webhook_status"))?;
         structured(ConfigWriteResult { target, applied })
     }
 
@@ -2645,7 +2562,6 @@ impl KomodoMcp {
                         None,
                     ));
                 }
-                validate_write_content(text, self.write_content_limit)?;
                 Zeroizing::new(text.to_owned())
             }
         };
@@ -2657,7 +2573,7 @@ impl KomodoMcp {
         self.admin()?
             .update_stack(&target, &patch)
             .await
-            .map_err(|error| self.mutation_error(error, &target, "stacks_webhook_secret_read"))?;
+            .map_err(|error| Self::mutation_error(&error, &target, "stacks_webhook_secret_read"))?;
         structured(ConfigWriteResult {
             target,
             applied: vec!["webhookSecret".to_owned()],
@@ -2744,26 +2660,7 @@ impl KomodoMcp {
                 result = invocation.dispatch(&params) => result,
             }
         };
-        match result {
-            Err(error)
-                if error.data.as_ref().is_some_and(|data| {
-                    data["upstream"].get("diagnosticFile").is_some()
-                        || data["upstream"].get("diagnosticFileUnavailable").is_some()
-                }) =>
-            {
-                let mut result = structured(CredentialFailureOutput {
-                    code: error.code.0,
-                    message: error.message.to_string(),
-                    data: serde_json::from_value(
-                        error.data.expect("credential-bearing diagnostic data"),
-                    )
-                    .expect("fixed diagnostic and reconciliation fields"),
-                })?;
-                result.is_error = Some(true);
-                Ok(trust_annotated(result).into())
-            }
-            result => result.map(Into::into),
-        }
+        result.map(Into::into)
     }
 }
 
@@ -2836,20 +2733,13 @@ impl ToolSpec {
     }
 }
 
-#[derive(Serialize, JsonSchema)]
-struct CredentialFailureOutput {
-    code: i32,
-    message: String,
-    data: errors::CredentialFailureData,
-}
-
 fn tool<I: JsonSchema, O: JsonSchema>(spec: &ToolSpec) -> Tool {
     Tool::new(
         Cow::Borrowed(spec.name),
         Cow::Borrowed(spec.description),
         Arc::new(schema_object::<I>()),
     )
-    .with_raw_output_schema(Arc::new(tool_output_schema::<O>()))
+    .with_raw_output_schema(Arc::new(schema_object::<O>()))
     .with_annotations(
         ToolAnnotations::new()
             .read_only(spec.behavior.read_only)
@@ -2857,32 +2747,6 @@ fn tool<I: JsonSchema, O: JsonSchema>(spec: &ToolSpec) -> Tool {
             .idempotent(spec.behavior.idempotent)
             .open_world(spec.behavior.open_world),
     )
-}
-
-fn tool_output_schema<O: JsonSchema>() -> Map<String, Value> {
-    let mut success = schema_object::<O>();
-    let definitions = success.remove("$defs");
-    let mut failure = schema_object::<CredentialFailureOutput>();
-    let failure_definitions = failure.remove("$defs");
-    let mut schema = serde_json::json!({"type":"object", "anyOf":[success, failure]})
-        .as_object()
-        .expect("fixed schema object")
-        .clone();
-    let mut definitions = definitions.unwrap_or_else(|| serde_json::json!({}));
-    if let Some(Value::Object(failure_definitions)) = failure_definitions {
-        for (name, definition) in failure_definitions {
-            let old = definitions
-                .as_object_mut()
-                .expect("schema definitions object")
-                .insert(name, definition.clone());
-            assert!(
-                old.is_none_or(|old| old == definition),
-                "shared schema definitions must agree"
-            );
-        }
-    }
-    schema.insert("$defs".to_owned(), definitions);
-    schema
 }
 
 fn schema_object<T: JsonSchema>() -> Map<String, Value> {
@@ -3000,8 +2864,9 @@ fn parse<T: DeserializeOwned>(params: &CallToolRequestParams) -> Result<T, McpEr
 }
 
 fn structured<T: Serialize>(output: T) -> Result<CallToolResult, McpError> {
-    let value = serde_json::to_value(output)
-        .map_err(|_| McpError::internal_error("failed to serialize bounded result", None))?;
+    let value = serde_json::to_value(output).map_err(|error| {
+        McpError::internal_error(format!("failed to serialize result: {error}"), None)
+    })?;
     Ok(CallToolResult::structured(value))
 }
 
@@ -3019,8 +2884,7 @@ fn trust_annotated(mut result: CallToolResult) -> CallToolResult {
 
 struct SearchPage<T> {
     items: Vec<T>,
-    next_offset: Option<u16>,
-    truncated: bool,
+    next_offset: Option<usize>,
 }
 
 fn search<I, O>(
@@ -3036,7 +2900,7 @@ fn search<I, O>(
             .cmp(&right.name.to_ascii_lowercase())
             .then_with(|| left.id.cmp(&right.id))
     });
-    let offset = usize::from(input.offset);
+    let offset = input.offset;
     let limit = input.limit;
     let total = resources.len();
     let items = resources
@@ -3046,28 +2910,14 @@ fn search<I, O>(
         .map(normalize)
         .collect::<Vec<_>>();
     let consumed = offset.saturating_add(items.len());
-    let next_offset = if consumed < total {
-        u16::try_from(consumed)
-            .ok()
-            .filter(|offset| *offset <= MAX_OFFSET)
-    } else {
-        None
-    };
     Ok(SearchPage {
         items,
-        next_offset,
-        truncated: consumed < total && next_offset.is_none(),
+        next_offset: (consumed < total).then_some(consumed),
     })
 }
 
 fn validate_search(input: &SearchInput) -> Result<Option<String>, McpError> {
     validate_limit(input.limit)?;
-    if input.offset > MAX_OFFSET {
-        return Err(McpError::invalid_params(
-            "offset must not exceed 10000",
-            None,
-        ));
-    }
     validate_query(input.query.as_deref())
 }
 
@@ -3080,9 +2930,9 @@ fn validate_limit(limit: usize) -> Result<(), McpError> {
 }
 
 fn validate_query(query: Option<&str>) -> Result<Option<String>, McpError> {
-    if query.is_some_and(|value| value.len() > MAX_QUERY_BYTES || has_control(value)) {
+    if query.is_some_and(has_control) {
         return Err(McpError::invalid_params(
-            "query must be at most 128 bytes and contain no control characters",
+            "query must not contain control characters",
             None,
         ));
     }
@@ -3093,9 +2943,9 @@ fn validate_query(query: Option<&str>) -> Result<Option<String>, McpError> {
 }
 
 fn validate_selector(selector: &str) -> Result<(), McpError> {
-    if selector.is_empty() || selector.len() > MAX_SELECTOR_BYTES || has_control(selector) {
+    if selector.is_empty() || has_control(selector) {
         return Err(McpError::invalid_params(
-            "selector must be 1 to 128 bytes with no control characters",
+            "selector must not be empty or contain control characters",
             None,
         ));
     }
@@ -3106,33 +2956,20 @@ fn has_control(value: &str) -> bool {
     value.chars().any(char::is_control)
 }
 
-// Written content may contain newlines and tabs, so only its size is bounded;
-// the value is forwarded to Komodo's typed field, never interpolated.
-fn validate_write_content(value: &str, limit: usize) -> Result<(), McpError> {
-    if value.len() > limit {
-        return Err(McpError::invalid_params(
-            "written content exceeds the maximum size",
-            None,
-        ));
-    }
-    Ok(())
-}
-
 fn validate_write_path(value: &str) -> Result<(), McpError> {
-    if value.is_empty() || value.len() > MAX_WRITE_PATH_BYTES || has_control(value) {
+    if value.is_empty() || has_control(value) {
         return Err(McpError::invalid_params(
-            "path must be 1 to 512 bytes with no control characters",
+            "path must not be empty or contain control characters",
             None,
         ));
     }
     Ok(())
 }
 
-fn validate_command(input: CommandInput, limit: usize) -> Result<SystemCommand, McpError> {
+fn validate_command(input: CommandInput) -> Result<SystemCommand, McpError> {
     if !input.path.is_empty() {
         validate_write_path(&input.path)?;
     }
-    validate_write_content(&input.command, limit)?;
     Ok(SystemCommand {
         path: input.path,
         command: input.command,
@@ -3148,16 +2985,10 @@ fn validate_log_tail(input: &LogTailInput) -> Result<(), McpError> {
             None,
         ));
     }
-    if input.services.len() > MAX_SELECTED_SERVICES {
-        return Err(McpError::invalid_params(
-            "at most 50 services may be selected",
-            None,
-        ));
-    }
     for service in &input.services {
-        if service.is_empty() || service.len() > MAX_SELECTOR_BYTES || has_control(service) {
+        if service.is_empty() || has_control(service) {
             return Err(McpError::invalid_params(
-                "each service must be 1 to 128 bytes with no control characters",
+                "service names must not be empty or contain control characters",
                 None,
             ));
         }
@@ -3925,8 +3756,9 @@ mod tests {
                         return Err(error.clone());
                     }
                     return Ok(serde_json::from_value(json!({
-                        "Id":container, "Config":{"Labels":{"com.docker.compose.project":"demo", "large":"x".repeat(524_288)}}
-                    })).unwrap());
+                        "Id":container, "Config":{"Labels":{"com.docker.compose.project":"demo"}}
+                    }))
+                    .unwrap());
                 }
                 if container == "gone" {
                     return Err(ApiError::NotFound);
@@ -5275,7 +5107,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn project_search_overlaps_inspections_and_pages_by_projected_bytes() {
+    async fn project_search_inspects_the_whole_page_at_once() {
         let handler = KomodoMcp::read_only(Arc::new(FakeApi {
             inspection_pair: Some(tokio::sync::Barrier::new(2)),
             ..Default::default()
@@ -5296,47 +5128,8 @@ mod tests {
             .unwrap();
             let out = result.structured_content.unwrap();
             assert_eq!(out["items"][0]["name"], "app");
-            if summary {
-                assert_eq!(out["items"][1]["name"], "db");
-                assert_eq!(out["itemsPage"]["nextOffset"], 2);
-                assert!(out.to_string().len() < 2048);
-            } else {
-                assert_eq!(out["itemsPage"]["nextOffset"], 1);
-                assert_eq!(out["itemsPage"]["returned"], 1);
-                assert_eq!(
-                    out["items"][0]["labels"]["large"].as_str().unwrap().len(),
-                    524_288
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn inspection_failures_count_toward_the_page_without_creating_a_phantom_page() {
-        for (bytes, query, expected) in [
-            (2048, "", json!(2)),
-            (524_288, "", json!(1)),
-            (524_288, "app", Value::Null),
-        ] {
-            let handler = KomodoMcp::read_only(Arc::new(FakeApi {
-                inspection_pair: Some(tokio::sync::Barrier::new(1)),
-                failure: Some(ApiError::Unavailable("x".repeat(bytes))),
-                ..Default::default()
-            }));
-            let request = CallToolRequestParams::new("servers_containers_search").with_arguments(
-                arguments(&json!({
-                    "server":"mini","compose_project":"demo","query":query,"window":{"limit":2}
-                })),
-            );
-            let out = handler
-                .dispatch(&request)
-                .await
-                .unwrap()
-                .structured_content
-                .unwrap();
-            assert_eq!(out["itemsPage"]["nextOffset"], expected);
-            assert_eq!(out["items"], json!([]));
-            assert!(out["unresolved"][0]["reason"].as_str().unwrap().len() >= bytes);
+            assert_eq!(out["items"][1]["name"], "db");
+            assert_eq!(out["itemsPage"]["nextOffset"], 2);
         }
     }
 
@@ -5620,15 +5413,7 @@ mod tests {
             ),
             (
                 "servers_networks_search",
-                json!({"server":"mini","query":"é".repeat(65)}),
-            ),
-            (
-                "servers_networks_search",
                 json!({"server":"mini","window":{"limit":0}}),
-            ),
-            (
-                "servers_networks_search",
-                json!({"server":"mini","window":{"offset":2_097_153}}),
             ),
             (
                 "servers_networks_read",
@@ -5637,10 +5422,6 @@ mod tests {
             (
                 "servers_networks_read",
                 json!({"server":"\n","network":"network-z"}),
-            ),
-            (
-                "servers_networks_read",
-                json!({"server":"mini","network":"é".repeat(65)}),
             ),
             (
                 "servers_networks_read",
@@ -5683,7 +5464,6 @@ mod tests {
         assert_eq!(info["region"], "east");
         assert_eq!(info["send_cpu_alerts"], true);
         assert_eq!(output["nextOffset"], Value::Null);
-        assert_eq!(output["truncated"], false);
     }
 
     #[tokio::test]
@@ -5792,7 +5572,6 @@ mod tests {
             json!({"server":"mini","container":""}),
             json!({"server":"mini","container":"db*"}),
             json!({"server":"mini","container":"-db"}),
-            json!({"server":"mini","container":"a".repeat(129)}),
         ] {
             let req = CallToolRequestParams::new("servers_containers_destroy")
                 .with_arguments(arguments(&input));
@@ -5869,16 +5648,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lifecycle_accepts_service_count_and_length_boundaries() {
-        let mut services: Vec<_> = (0..50).map(|i| format!("app-web_{i}.v2")).collect();
-        services[0] = "a".repeat(128);
-        let request = CallToolRequestParams::new("stacks_destroy").with_arguments(arguments(
-            &json!({"selector":"stack-1","services":services}),
-        ));
-        handler().dispatch(&request).await.unwrap();
-    }
-
-    #[tokio::test]
     async fn lifecycle_invalid_arguments_never_submit() {
         let admin = Arc::new(FakeApi::default());
         let handler = KomodoMcp::new(Arc::new(FakeApi::default()), admin.clone());
@@ -5894,14 +5663,6 @@ mod tests {
             (
                 "stacks_start",
                 json!({"selector":"stack-1","services":[""]}),
-            ),
-            (
-                "stacks_start",
-                json!({"selector":"stack-1","services":["a".repeat(129)]}),
-            ),
-            (
-                "stacks_destroy",
-                json!({"selector":"stack-1","services":vec!["api";51]}),
             ),
             (
                 "stacks_destroy",
@@ -5984,7 +5745,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejected_arguments_are_named_without_their_values() {
+    async fn rejected_arguments_are_named_with_their_reason() {
         for (name, input, reason) in [
             (
                 "stacks_environment_write",
@@ -5999,22 +5760,22 @@ mod tests {
             (
                 "stacks_config_patch",
                 json!({"selector":"stack-1","files_on_host":"private-sentinel"}),
-                "wrong type or value (path `files_on_host`)",
+                "invalid type: string \"private-sentinel\", expected a boolean (path `files_on_host`)",
             ),
             (
                 "stacks_compose_read",
                 json!({"selector":"stack-1","source":"private-sentinel"}),
-                "wrong type or value (path `source`)",
+                "unknown variant `private-sentinel`, expected one of `configured`, `latest`, `deployed` (path `source`)",
             ),
             (
                 "stacks_compose_read",
                 json!({"selector":"stack-1","window":{"offset":"private-sentinel"}}),
-                "wrong type or value (path `window.offset`)",
+                "invalid type: string \"private-sentinel\", expected u32 (path `window.offset`)",
             ),
             (
                 "stacks_webhook_secret_write",
                 json!({"selector":"stack-1","secret":{"source":"private-sentinel"}}),
-                "wrong type or value (path `secret.source`)",
+                "unknown variant `private-sentinel`, expected `inherited` or `custom` (path `secret.source`)",
             ),
         ] {
             let request = CallToolRequestParams::new(name).with_arguments(arguments(&input));
@@ -6043,14 +5804,7 @@ mod tests {
             "repos_search",
             "operations_search",
         ] {
-            for args in [
-                json!({"limit":0}),
-                json!({"offset":10001}),
-                json!({"query":"x".repeat(129)}),
-                json!({"query":"é".repeat(65)}),
-                json!({"query":"\tmini"}),
-                json!({"query":" ".repeat(129)}),
-            ] {
+            for args in [json!({"limit":0}), json!({"query":"control\ncharacter"})] {
                 cases.push((name, args));
             }
         }
@@ -6069,7 +5823,7 @@ mod tests {
             "builds_status",
             "repos_status",
         ] {
-            for selector in [String::new(), "bad\nselector".into(), "é".repeat(65)] {
+            for selector in [String::new(), "bad\nselector".into()] {
                 cases.push((name, json!({"selector":selector})));
             }
         }
@@ -6078,16 +5832,8 @@ mod tests {
             ("operations_search", json!({"page":-1})),
             ("operations_status", json!({"operation_id":""})),
             (
-                "operations_logs_read",
-                json!({"operation_id":"é".repeat(65)}),
-            ),
-            (
                 "stacks_logs_tail",
                 json!({"selector":"stack-1", "tail":5001}),
-            ),
-            (
-                "stacks_logs_tail",
-                json!({"selector":"stack-1", "services":vec!["api"; 51]}),
             ),
         ]);
         for (name, args) in cases {
@@ -6147,23 +5893,13 @@ mod tests {
             for valid in [
                 json!({}),
                 json!({"query":null}),
-                json!({"query":"é".repeat(64),"limit":50,"offset":10000}),
+                json!({"query":"é".repeat(6400),"limit":50,"offset":100_000}),
             ] {
                 assert!(validates(&input, &valid), "{name} valid boundary");
             }
-            for invalid in [
-                json!({"limit":0}),
-                json!({"offset":10001}),
-                json!({"query":"x".repeat(129)}),
-            ] {
+            for invalid in [json!({"limit":0}), json!({"offset":-1})] {
                 assert!(!validates(&input, &invalid), "{name} invalid boundary");
             }
-            assert!(
-                input["properties"]["query"]["description"]
-                    .as_str()
-                    .unwrap()
-                    .contains("UTF-8 bytes")
-            );
         }
         assert!(validates(
             &schema("operations_search"),
@@ -6189,18 +5925,13 @@ mod tests {
         for (name, valid, invalid) in [
             (
                 "servers_status",
-                json!({"selector":"x".repeat(128)}),
+                json!({"selector":"x".repeat(1280)}),
                 json!({"selector":""}),
             ),
             (
                 "stacks_logs_tail",
-                json!({"selector":"stack", "tail":5000, "services":vec!["api"; 50]}),
-                json!({"selector":"stack", "services":vec!["api"; 51]}),
-            ),
-            (
-                "stacks_config_patch",
-                json!({"selector":"stack", "file_paths":vec!["compose.yaml"; 50]}),
-                json!({"selector":"stack", "file_paths":vec!["compose.yaml"; 51]}),
+                json!({"selector":"stack", "tail":5000, "services":vec!["api"; 500]}),
+                json!({"selector":"stack", "tail":5001}),
             ),
             (
                 "stacks_config_patch",
@@ -6209,18 +5940,13 @@ mod tests {
             ),
             (
                 "stacks_file_write",
-                json!({"selector":"stack", "file_path":"x".repeat(512), "contents":""}),
-                json!({"selector":"stack", "file_path":"x".repeat(513), "contents":""}),
-            ),
-            (
-                "stacks_environment_write",
-                json!({"selector":"stack", "environment":"x".repeat(262_144)}),
-                json!({"selector":"stack", "environment":"x".repeat(262_145)}),
+                json!({"selector":"stack", "file_path":"x".repeat(5120), "contents":""}),
+                json!({"selector":"stack", "file_path":"", "contents":""}),
             ),
             (
                 "stacks_commands_write",
                 json!({"selector":"stack", "pre_deploy":{"command":"", "path":""}}),
-                json!({"selector":"stack", "pre_deploy":{"command":"", "path":"x".repeat(513)}}),
+                json!({"selector":"stack", "pre_deploy":{"command":"", "path":"control\ncharacter"}}),
             ),
             (
                 "stacks_webhook_secret_write",
@@ -6576,7 +6302,7 @@ mod tests {
         let handler = KomodoMcp::read_only(read.clone());
         for filter in [
             json!({"target":{"kind":"Stack","id":""}}),
-            json!({"operation":"x".repeat(129)}),
+            json!({"operation":""}),
             json!({"started_after":-1}),
             json!({"started_after":20,"started_before":10}),
             json!({"outcome":"unknown-outcome"}),
@@ -6649,7 +6375,6 @@ mod tests {
                 output["nextPage"],
                 if offset < 2 { Value::Null } else { json!(3) }
             );
-            assert_eq!(output["truncated"], false);
         }
         assert_eq!(
             ids,
@@ -7006,7 +6731,6 @@ mod tests {
                 .structured_content
                 .unwrap();
             assert!(!output["items"].as_array().unwrap().is_empty());
-            assert!(!output["truncated"].as_bool().unwrap());
         }
         let resources = || {
             (0..125)
@@ -7045,7 +6769,7 @@ mod tests {
     }
 
     #[test]
-    fn resource_pagination_never_advertises_an_unusable_offset() {
+    fn resource_pagination_reaches_every_item() {
         let resources = (0..10_052)
             .map(|index| ResourceListItem {
                 id: index.to_string(),
@@ -7058,7 +6782,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let page = search(
-            resources.clone(),
+            resources,
             &SearchInput {
                 unhealthy_only: false,
                 projection: super::Projection::Detail,
@@ -7071,23 +6795,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(page.items.len(), 50);
-        assert_eq!(page.next_offset, None);
-        assert!(page.truncated);
-        let page = search(
-            resources,
-            &SearchInput {
-                unhealthy_only: false,
-                projection: super::Projection::Detail,
-                page: 0,
-                query: None,
-                offset: 9_950,
-                limit: 50,
-            },
-            |item| item.id,
-        )
-        .unwrap();
-        assert_eq!(page.next_offset, Some(10_000));
-        assert!(!page.truncated);
+        assert_eq!(page.next_offset, Some(10_050));
     }
 
     #[tokio::test]
@@ -7167,14 +6875,10 @@ mod tests {
     }
 
     #[test]
-    fn query_and_selector_validation_bounds() {
+    fn queries_and_selectors_are_validated() {
         for invalid in ["", "line\nbreak"] {
             assert!(validate_selector(invalid).is_err());
         }
-        assert!(validate_selector(&"x".repeat(128)).is_ok());
-        assert!(validate_selector(&"x".repeat(129)).is_err());
-        assert!(validate_query(Some(&"x".repeat(128))).is_ok());
-        assert!(validate_query(Some(&"x".repeat(129))).is_err());
         assert!(validate_query(Some("line\nbreak")).is_err());
         assert_eq!(
             validate_query(Some("  MiNi  ")).expect("query"),
@@ -7262,23 +6966,21 @@ mod tests {
             .is_ok()
         );
 
-        for (offset, limit) in [(10_001, 1), (0, 0)] {
-            assert!(
-                search(
-                    resources.clone(),
-                    &SearchInput {
-                        unhealthy_only: false,
-                        projection: super::Projection::Detail,
-                        page: 0,
-                        query: None,
-                        offset,
-                        limit,
-                    },
-                    name,
-                )
-                .is_err()
-            );
-        }
+        assert!(
+            search(
+                resources.clone(),
+                &SearchInput {
+                    unhealthy_only: false,
+                    projection: super::Projection::Detail,
+                    page: 0,
+                    query: None,
+                    offset: 0,
+                    limit: 0,
+                },
+                name,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -7600,7 +7302,6 @@ mod tests {
         ] {
             for window in [
                 json!({"limit":0}),
-                json!({"offset":2_097_153}),
                 json!({"offset":-1}),
                 json!({"unexpected":1}),
                 Value::Null,
@@ -7807,9 +7508,10 @@ mod tests {
         assert_eq!(malformed["id"], "malformed-history");
         assert_eq!(malformed["outcome"], "succeeded");
         assert_eq!(malformed["currentConfiguration"]["toml"], "");
-        assert_eq!(
-            malformed["currentConfiguration"]["formatError"]["message"],
-            "Core history document is not valid TOML"
+        assert!(
+            malformed["currentConfiguration"]["formatError"]["message"]
+                .as_str()
+                .is_some_and(|message| !message.is_empty())
         );
         assert!(malformed["currentConfiguration"]["originalFile"].is_object());
         let originals = files.published.lock().unwrap();
@@ -7941,7 +7643,7 @@ mod tests {
                 .unwrap()
                 .contains("sentinel-hook")
         );
-        for bytes in [vec![], vec![0xff], vec![b'x'; 262_145]] {
+        for bytes in [vec![], vec![0xff]] {
             let read = Arc::new(FakeApi::default());
             let admin = Arc::new(FakeApi::default());
             let files = TestCredentialFiles {
@@ -8137,7 +7839,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn log_tail_enforces_line_and_service_bounds() {
+    async fn log_tail_enforces_komodos_line_limit() {
         for tail in [0, 5001] {
             let request = CallToolRequestParams::new("stacks_logs_tail")
                 .with_arguments(arguments(&json!({ "selector": "stack-1", "tail": tail })));
@@ -8146,20 +7848,6 @@ mod tests {
                 "tail {tail} must be rejected"
             );
         }
-        let services: Vec<String> = (0..51).map(|index| format!("svc-{index}")).collect();
-        dispatch_read(
-            "stacks_logs_tail",
-            json!({"selector":"stack-1", "services":&services[..50]}),
-        )
-        .await;
-        let request = CallToolRequestParams::new("stacks_logs_tail").with_arguments(arguments(
-            &json!({ "selector": "stack-1", "services": services }),
-        ));
-        assert!(
-            handler().dispatch(&request).await.is_err(),
-            "more than 50 services must be rejected"
-        );
-
         let (log, trust) = dispatch_read(
             "stacks_logs_tail",
             json!({ "selector": "stack-1", "tail": 200, "timestamps": true }),
@@ -8190,7 +7878,7 @@ mod tests {
         // invalid-params code and the exact message prove the mapping rather
         // than any error passing.
         assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
-        assert_eq!(error.message, "operation not found");
+        assert!(error.message.starts_with("operation not found: "));
     }
 
     #[test]
@@ -8400,16 +8088,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn writes_reject_oversized_content_and_bad_paths() {
-        let huge = "x".repeat(super::MAX_WRITE_CONTENT_BYTES + 1);
-        let big = CallToolRequestParams::new("stacks_compose_write").with_arguments(arguments(
-            &json!({ "selector": "stack-1", "contents": huge }),
-        ));
-        assert!(
-            handler().dispatch(&big).await.is_err(),
-            "oversized content must be rejected"
-        );
-
+    async fn writes_reject_bad_paths() {
         let bad_path = CallToolRequestParams::new("stacks_file_write").with_arguments(arguments(
             &json!({ "selector": "stack-1", "file_path": "bad\npath", "contents": "x" }),
         ));

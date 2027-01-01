@@ -13,17 +13,14 @@ use super::{
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SearchInput {
-    /// Exact Komodo server name or id, 1 to 128 UTF-8 bytes without controls.
-    #[schemars(
-        length(min = 1, max = 128),
-        pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$")
-    )]
+    /// Exact Komodo server name or id, without control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     server: String,
     /// Optional ASCII-case-insensitive match against network name or id.
-    /// At most 128 UTF-8 bytes before trimming, without control characters.
-    #[schemars(length(max = 128), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
+    /// No control characters.
+    #[schemars(pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     query: Option<String>,
-    /// Select a page from the bounded network inventory, defaulting to 250 records.
+    /// Select a page from the network inventory, defaulting to 250 records.
     #[serde(default)]
     window: CollectionWindow,
 }
@@ -31,17 +28,11 @@ pub(super) struct SearchInput {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ReadInput {
-    /// Exact Komodo server name or id, 1 to 128 UTF-8 bytes without controls.
-    #[schemars(
-        length(min = 1, max = 128),
-        pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$")
-    )]
+    /// Exact Komodo server name or id, without control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     server: String,
-    /// Network name or id sent to Core, 1 to 128 UTF-8 bytes without controls.
-    #[schemars(
-        length(min = 1, max = 128),
-        pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$")
-    )]
+    /// Network name or id sent to Core, without control characters.
+    #[schemars(length(min = 1), pattern(r"^[^\u0000-\u001F\u007F-\u009F]*$"))]
     network: String,
 }
 
@@ -81,7 +72,7 @@ impl KomodoMcp {
                     &input.server,
                 ))
                 .await
-                .map_err(|error| self.api_error(error))?
+                .map_err(|error| Self::api_error(&error))?
                 .items,
             &input.server,
         )?;
@@ -89,7 +80,7 @@ impl KomodoMcp {
             .read
             .networks(&server.id)
             .await
-            .map_err(|error| self.api_error(error))?;
+            .map_err(|error| Self::api_error(&error))?;
         if let Some(query) = query {
             items.retain(|item| {
                 [&item.name, &item.id].into_iter().any(|field| {
@@ -137,7 +128,7 @@ impl KomodoMcp {
                     &input.server,
                 ))
                 .await
-                .map_err(|error| self.api_error(error))?
+                .map_err(|error| Self::api_error(&error))?
                 .items,
             &input.server,
         )?;
@@ -145,7 +136,7 @@ impl KomodoMcp {
             .read
             .network(&server.id, &input.network)
             .await
-            .map_err(|error| self.api_error(error))?;
+            .map_err(|error| Self::api_error(&error))?;
         structured(ReadOutput {
             server: ServerIdentity {
                 id: server.id,

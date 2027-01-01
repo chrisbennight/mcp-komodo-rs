@@ -61,6 +61,13 @@ pub(crate) fn request_budget(request: &Request) -> Option<ExecutionBudget> {
         .map(|lease| lease.budget.clone())
 }
 
+/// Refuse a request and log the reason.
+pub(crate) fn refuse(status: StatusCode, reason: impl Into<String>) -> Response {
+    let reason = reason.into();
+    tracing::warn!(status = status.as_u16(), "request refused: {reason}");
+    (status, reason).into_response()
+}
+
 pub(crate) async fn admit(
     State(limits): State<RequestLimits>,
     mut request: Request,
@@ -68,11 +75,14 @@ pub(crate) async fn admit(
 ) -> Response {
     let deadline = Instant::now() + limits.timeout;
     if limits.shutdown.is_cancelled() {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, "the server is stopping");
     }
     // Refuse excess work rather than building an unbounded in-memory queue.
     let Ok(permit) = Arc::clone(&limits.permits).try_acquire_owned() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "all request slots are in use (KOMODO_MCP_MAX_CONCURRENT_REQUESTS)",
+        );
     };
     let cancellation = limits.shutdown.child_token();
     let cancel_on_drop = cancellation.clone().drop_guard();
@@ -85,14 +95,14 @@ pub(crate) async fn admit(
     // and this transport lease share ownership until both have finished.
     tokio::select! {
         biased;
-        () = cancellation.cancelled() => (
+        () = cancellation.cancelled() => refuse(
             StatusCode::SERVICE_UNAVAILABLE,
             "request ended; reconcile any submitted mutation before another write",
-        ).into_response(),
-        () = tokio::time::sleep_until(deadline) => (
+        ),
+        () = tokio::time::sleep_until(deadline) => refuse(
             StatusCode::REQUEST_TIMEOUT,
             "request deadline exceeded; reconcile any submitted mutation before another write",
-        ).into_response(),
+        ),
         response = next.run(request) => {
             if response.body().is_end_stream() { return response; }
             let (parts, inner) = response.into_parts();
@@ -229,16 +239,12 @@ impl ServerHandler for ScopedMcp {
         }
         let arguments = params.arguments.get_or_insert_default();
         let to_file = crate::s3::wants_file(&tool, arguments);
-        let (uploaded, upload) =
-            within(&lease.budget, storage.resolve(&name, &owner, arguments)).await?;
+        let upload = within(&lease.budget, storage.resolve(&name, &owner, arguments)).await?;
         let files = crate::s3::RequestFiles {
             shared: self.files.clone(),
             upload: std::sync::Mutex::new(upload),
         };
-        let mut handler = handler.with_credential_files(owner.clone(), Arc::new(files));
-        if uploaded {
-            handler = handler.with_write_content_limit(crate::s3::MAX_UPLOAD_BYTES);
-        }
+        let handler = handler.with_credential_files(owner.clone(), Arc::new(files));
         match handler.call_tool(params, context).await? {
             CallToolResponse::Complete(result) if to_file => {
                 within(&lease.budget, storage.result_file(&name, &owner, result))
@@ -292,18 +298,23 @@ impl ServerHandler for ScopedMcp {
             .get(axum::http::header::HOST)
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| ErrorData::internal_error("file transfer origin unavailable", None))?;
-        let base = url::Url::parse(&format!("http://{host}/"))
-            .map_err(|_| ErrorData::internal_error("file transfer origin unavailable", None))?;
+        let base = url::Url::parse(&format!("http://{host}/")).map_err(|error| {
+            ErrorData::internal_error(format!("file transfer origin: {error}"), None)
+        })?;
         let value = if direction == "upload" {
             let params = request
                 .params_as::<crate::files::UploadParams>()
-                .map_err(|_| ErrorData::invalid_params("invalid upload metadata", None))?
+                .map_err(|error| {
+                    ErrorData::invalid_params(format!("invalid upload metadata: {error}"), None)
+                })?
                 .ok_or_else(|| ErrorData::invalid_params("missing upload metadata", None))?;
             self.files.authorize_upload(&owner, params, &base)?
         } else {
             let params = request
                 .params_as::<crate::files::DownloadParams>()
-                .map_err(|_| ErrorData::invalid_params("invalid download metadata", None))?
+                .map_err(|error| {
+                    ErrorData::invalid_params(format!("invalid download metadata: {error}"), None)
+                })?
                 .ok_or_else(|| ErrorData::invalid_params("missing download metadata", None))?;
             self.files.authorize_download(&owner, &params, &base)?
         };

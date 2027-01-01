@@ -21,8 +21,7 @@ use komodo_mcp::KomodoMcp;
 use crate::{
     auth::{AuthentikVerifier, IdentityVerifier, IngressAuth, require_gateway},
     config::Settings,
-    diagnostics,
-    lifecycle::{RequestLimits, ScopedMcp, admit},
+    lifecycle::{RequestLimits, ScopedMcp, admit, refuse},
 };
 
 #[derive(Debug, Serialize)]
@@ -60,7 +59,9 @@ pub fn build_router(
     );
     let allowed_hosts = settings.allowed_hosts.clone();
     let allowed_origins = settings.allowed_origins.clone();
-    let files = Arc::new(crate::files::TransferFiles::default());
+    let files = Arc::new(crate::files::TransferFiles::new(
+        settings.max_response_bytes,
+    ));
     let cleanup_files = files.clone();
     let cleanup_cancellation = cancellation.child_token();
     tokio::spawn(async move {
@@ -90,7 +91,8 @@ pub fn build_router(
             .with_allowed_hosts(allowed_hosts)
             .with_allowed_origins(allowed_origins)
             .with_legacy_session_mode(false)
-            .with_json_response(true),
+            .with_json_response(true)
+            .with_max_request_body_bytes(settings.max_body_bytes),
     );
 
     let limits = RequestLimits::new(
@@ -132,7 +134,6 @@ pub fn build_router(
                 .on_response(
                     |response: &Response, latency: std::time::Duration, _: &tracing::Span| {
                         tracing::debug!(
-                            target: diagnostics::TARGET,
                             status = response.status().as_u16(),
                             duration_ms = latency.as_secs_f64() * 1000.0,
                             "HTTP request completed"
@@ -144,8 +145,14 @@ pub fn build_router(
 
 async fn enforce_body_limit(State(limit): State<usize>, request: Request, next: Next) -> Response {
     let (parts, body) = request.into_parts();
-    let Ok(bytes) = to_bytes(body, limit).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let bytes = match to_bytes(body, limit).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let message = format!(
+                "request body not read, limit {limit} bytes (KOMODO_MCP_MAX_BODY_BYTES): {error}"
+            );
+            return refuse(StatusCode::PAYLOAD_TOO_LARGE, message);
+        }
     };
     next.run(Request::from_parts(parts, Body::from(bytes)))
         .await
@@ -347,6 +354,7 @@ mod tests {
             request_timeout: Duration::from_secs(2),
             max_concurrent_requests: 4,
             max_body_bytes: 16 * 1024,
+            max_response_bytes: 1024 * 1024,
             bearers: Arc::new(
                 GatewayBearers::new("0123456789abcdef0123456789abcdef".into(), None)
                     .expect("bearer"),

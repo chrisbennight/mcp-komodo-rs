@@ -23,8 +23,8 @@ lifetime ended before its administrative call was submitted.
 ## Refused before any change
 
 A write that Komodo refused before changing anything has a known outcome: the
-error carries no `outcome: "unknown"` marker. That holds for HTTP 401, 403 and
-404, and for a connection that was never established. Komodo Core 2.3.4 reports
+error carries no `outcome: "unknown"` marker. That holds for HTTP 401, 403,
+404 and 413, and for a connection that was never established. Komodo Core 2.3.4 reports
 permission refusals and missing resources as HTTP 500 with fixed texts (see
 [compatibility](compatibility.md)); those texts settle the outcome only for the
 requests whose Core handlers were checked to raise them before any change:

@@ -1,4 +1,4 @@
-//! Bounded, typed access to the Komodo Core API.
+//! Typed access to the Komodo Core API.
 
 /// Stop signals accepted by Core's `DestroyContainer` request.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -34,9 +34,8 @@ use zeroize::Zeroizing;
 
 pub mod stacks;
 
-/// Responses are parsed in memory, so this bound protects the process.
-const MAXIMUM_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-const MAXIMUM_TIMEOUT: Duration = Duration::from_mins(2);
+/// Default for the largest response, which is held and parsed in memory.
+pub const DEFAULT_MAXIMUM_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const CORE_VERSION_CACHE_TTL: Duration = Duration::from_mins(1);
 
 /// Credentials used for one least-privileged Komodo service user.
@@ -85,10 +84,8 @@ fn validate_secret(label: &'static str, value: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Local failures and typed upstream diagnostics. Debug never contains response
-/// values. Display names the HTTP status and request of an upstream failure and
-/// may quote a bounded excerpt of Komodo's credential-free error text, marked as
-/// Komodo's; the complete diagnostic facts remain available separately.
+/// Local failures and typed upstream diagnostics. Display names the HTTP status,
+/// the request and Komodo's own error text.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ApiError {
     #[error("{0}")]
@@ -108,14 +105,10 @@ pub enum ApiError {
     NotSent(String),
     #[error("Komodo returned an incompatible response to {0}")]
     IncompatibleResponse(String),
-    #[error("Komodo response exceeded the configured bound")]
-    ResponseTooLarge,
+    #[error("the Komodo response is larger than the configured {0} bytes")]
+    ResponseTooLarge(usize),
     #[error("inventory pagination requires Komodo Core 2.3 or later; use page zero on older Core")]
     InventoryPaginationUnsupported,
-    #[error(
-        "resource lookup exceeded its bounded search; use the exact resource id or check Core reachability"
-    )]
-    InventorySelectorTooBroad,
 }
 
 impl ApiError {
@@ -124,7 +117,7 @@ impl ApiError {
     pub fn mutation_outcome_unknown(&self) -> bool {
         matches!(
             self,
-            Self::Unavailable(_) | Self::IncompatibleResponse(_) | Self::ResponseTooLarge
+            Self::Unavailable(_) | Self::IncompatibleResponse(_) | Self::ResponseTooLarge(_)
         ) || matches!(self, Self::Upstream(failure) if !failure.refused_before_effect())
     }
 
@@ -452,7 +445,7 @@ struct ListUpdatesResponse {
     next_page: Option<u32>,
 }
 
-/// One bounded page of operation metadata.
+/// One page of operation metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperationPage {
     pub operations: Vec<OperationItem>,
@@ -786,6 +779,7 @@ pub struct Client {
     base_url: Url,
     credentials: Arc<Credentials>,
     core_version: Arc<tokio::sync::Mutex<Option<CachedCoreVersion>>>,
+    maximum_response_bytes: usize,
 }
 
 struct CachedCoreVersion {
@@ -804,18 +798,18 @@ impl fmt::Debug for Client {
 }
 
 impl Client {
-    /// Construct a redirect-free, proxy-free client with bounded timing.
+    /// Construct a redirect-free, proxy-free client.
     ///
     /// # Errors
     ///
-    /// Returns an error for unsafe URLs, invalid timeout bounds, or HTTP client construction.
+    /// Returns an error for unsafe URLs, a zero timeout, or HTTP client construction.
     pub fn new(
         base_url: Url,
         credentials: Credentials,
         timeout: Duration,
     ) -> Result<Self, ApiError> {
         validate_base_url(&base_url)?;
-        if timeout.is_zero() || timeout > MAXIMUM_TIMEOUT {
+        if timeout.is_zero() {
             return Err(ApiError::InvalidConfiguration("request timeout"));
         }
         let http = HttpClient::builder()
@@ -823,13 +817,21 @@ impl Client {
             .redirect(Policy::none())
             .no_proxy()
             .build()
-            .map_err(|_| ApiError::InvalidConfiguration("HTTP client"))?;
+            .map_err(|error| errors::unavailable(&error))?;
         Ok(Self {
             http,
             base_url,
             credentials: Arc::new(credentials),
             core_version: Arc::new(tokio::sync::Mutex::new(None)),
+            maximum_response_bytes: DEFAULT_MAXIMUM_RESPONSE_BYTES,
         })
+    }
+
+    /// Set the largest response held in memory.
+    #[must_use]
+    pub fn with_maximum_response_bytes(mut self, bytes: usize) -> Self {
+        self.maximum_response_bytes = bytes;
+        self
     }
 
     async fn read<T: DeserializeOwned>(&self, variant: &'static str) -> Result<T, ApiError> {
@@ -853,19 +855,13 @@ impl Client {
             })
         });
         // Only callers already waiting on the mutex share a transient failure.
-        // Keep the upstream body and any credential file with the original caller.
         let (at_least_2_3, ttl) = match &result {
             Ok(current) => (Ok(*current), CORE_VERSION_CACHE_TTL),
             Err(ApiError::Upstream(failure))
                 if matches!(failure.status, 408 | 429 | 500..=599)
                     && failure.kind() == errors::FailureKind::Other =>
             {
-                let shared = errors::UpstreamFailure::without_body(
-                    failure.status,
-                    failure.request,
-                    "shared version lookup failed",
-                );
-                (Err(ApiError::Upstream(Box::new(shared))), Duration::ZERO)
+                (Err(ApiError::Upstream(failure.clone())), Duration::ZERO)
             }
             Err(error @ (ApiError::Unavailable(_) | ApiError::NotSent(_))) => {
                 (Err(error.clone()), Duration::ZERO)
@@ -919,7 +915,7 @@ impl Client {
             .json(&json!({ "type": variant, "params": params }))
             .send()
             .await
-            .map_err(errors::unavailable)?;
+            .map_err(|error| errors::unavailable(&error))?;
 
         let status = response.status();
         let mut bytes = Vec::new();
@@ -927,51 +923,34 @@ impl Client {
             let chunk = match response.chunk().await {
                 Ok(Some(chunk)) => chunk,
                 Ok(None) => break,
-                Err(_) if !status.is_success() => {
+                Err(error) if !status.is_success() => {
                     return Err(ApiError::Upstream(Box::new(
                         errors::UpstreamFailure::without_body(
                             status.as_u16(),
                             variant,
-                            "response body interrupted",
+                            format!("response body interrupted: {}", errors::causes(&error)),
                         ),
                     )));
                 }
-                Err(error) => return Err(errors::unavailable(error)),
+                Err(error) => return Err(errors::unavailable(&error)),
             };
-            if bytes.len().saturating_add(chunk.len()) > MAXIMUM_RESPONSE_BYTES {
+            if bytes.len().saturating_add(chunk.len()) > self.maximum_response_bytes {
                 if !status.is_success() {
                     return Err(ApiError::Upstream(Box::new(
                         errors::UpstreamFailure::without_body(
                             status.as_u16(),
                             variant,
-                            "response body exceeds byte bound",
+                            ApiError::ResponseTooLarge(self.maximum_response_bytes).to_string(),
                         ),
                     )));
                 }
-                return Err(ApiError::ResponseTooLarge);
+                return Err(ApiError::ResponseTooLarge(self.maximum_response_bytes));
             }
             bytes.extend_from_slice(&chunk);
         }
         if !status.is_success() {
-            let mut credentials = vec![
-                self.credentials.key.as_str(),
-                self.credentials.secret.as_str(),
-            ];
-            if variant == "UpdateStack"
-                && let Some(token) = params
-                    .get("config")
-                    .and_then(|config| config.get("webhook_secret"))
-                    .and_then(Value::as_str)
-            {
-                credentials.push(token);
-            }
             return Err(ApiError::Upstream(Box::new(
-                errors::UpstreamFailure::from_response(
-                    status.as_u16(),
-                    variant,
-                    bytes,
-                    &credentials,
-                ),
+                errors::UpstreamFailure::from_response(status.as_u16(), variant, &bytes),
             )));
         }
         let mut body = serde_json::Deserializer::from_slice(&bytes);
@@ -1341,8 +1320,8 @@ mod tests {
     };
 
     use super::{
-        Action, ApiError, Client, Credentials, KomodoApi, MAXIMUM_RESPONSE_BYTES, MutationReceipt,
-        OperationItem, StackConfigPatch, SystemCommand,
+        Action, ApiError, Client, Credentials, KomodoApi, MutationReceipt, OperationItem,
+        StackConfigPatch, SystemCommand,
     };
 
     fn client(server: &MockServer) -> Client {
@@ -1359,10 +1338,10 @@ mod tests {
         let server = MockServer::start().await;
         let version = json!({"type":"GetVersion","params":{}});
         let client = client(&server);
-        for (status, attempts, documents) in [(503, 2, 1), (408, 1, 1), (429, 1, 1), (400, 8, 8)] {
+        for (status, attempts) in [(503, 2), (408, 1), (429, 1), (400, 8)] {
             Mock::given(body_json(version.clone()))
                 .respond_with(
-                    ResponseTemplate::new(status).set_body_json(json!({"error":"read-secret"})),
+                    ResponseTemplate::new(status).set_body_json(json!({"error":"version outage"})),
                 )
                 .expect(attempts)
                 .mount(&server)
@@ -1372,15 +1351,12 @@ mod tests {
                 let reader = client.clone();
                 readers.spawn(async move { reader.core_2_3_or_later().await });
             }
-            let mut originals = 0;
             while let Some(result) = readers.join_next().await {
-                let Err(ApiError::Upstream(mut failure)) = result.unwrap() else {
+                let Err(ApiError::Upstream(failure)) = result.unwrap() else {
                     panic!("each reader should report the version outage");
                 };
                 assert_eq!((failure.request, failure.status), ("GetVersion", status));
-                originals += usize::from(failure.take_credential_document().is_some());
             }
-            assert_eq!(originals, documents);
             server.verify().await;
             server.reset().await;
         }
@@ -2214,17 +2190,15 @@ mod tests {
             assert_eq!(result.is_ok(), accepted, "unexpected policy for {raw_url}");
         }
 
-        for timeout in [Duration::ZERO, Duration::from_secs(121)] {
-            let result = Client::new(
-                Url::parse("https://komodo.example.com/").expect("URL"),
-                Credentials::new("key".into(), "secret".into()).expect("credentials"),
-                timeout,
-            );
-            assert_eq!(
-                result.expect_err("timeout rejected"),
-                ApiError::InvalidConfiguration("request timeout")
-            );
-        }
+        let result = Client::new(
+            Url::parse("https://komodo.example.com/").expect("URL"),
+            Credentials::new("key".into(), "secret".into()).expect("credentials"),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            result.expect_err("timeout rejected"),
+            ApiError::InvalidConfiguration("request timeout")
+        );
     }
 
     #[test]
@@ -2306,16 +2280,12 @@ mod tests {
                 .mount(&server)
                 .await;
             let error = client(&server).version().await.expect_err("safe error");
-            let ApiError::Upstream(mut failure) = error else {
+            let ApiError::Upstream(failure) = error else {
                 panic!("typed upstream failure")
             };
             assert_eq!(failure.status, status);
             assert_eq!(failure.request, "GetVersion");
-            assert_eq!(
-                serde_json::to_value(&failure.diagnostic.as_ref().unwrap().error).unwrap(),
-                json!("SENTINEL_UPSTREAM_BODY")
-            );
-            assert!(failure.take_credential_document().is_none());
+            assert_eq!(failure.diagnostic.unwrap().error, "SENTINEL_UPSTREAM_BODY");
         }
 
         for (body, reason) in [
@@ -2327,7 +2297,7 @@ mod tests {
             ),
             (
                 r#"[{"id":"","type":"","name":"","info":{"last_built_at":"SENTINEL"}}]"#,
-                "wrong type or value at line 1 column 64 (path `[0].info.last_built_at`)",
+                "invalid type: string \"SENTINEL\", expected i64 at line 1 column 64 (path `[0].info.last_built_at`)",
             ),
         ] {
             let unreadable = MockServer::start().await;
@@ -2344,58 +2314,17 @@ mod tests {
             );
         }
 
-        let oversized = MockServer::start().await;
+        let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_bytes(vec![b'x'; MAXIMUM_RESPONSE_BYTES + 1]),
-            )
-            .expect(1)
-            .mount(&oversized)
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"version":"2.3.4"}"#))
+            .mount(&server)
             .await;
+        let exact = client(&server).with_maximum_response_bytes(19);
+        assert_eq!(exact.version().await.unwrap(), "2.3.4");
+        let smaller = client(&server).with_maximum_response_bytes(18);
         assert_eq!(
-            client(&oversized)
-                .version()
-                .await
-                .expect_err("oversized response"),
-            ApiError::ResponseTooLarge
-        );
-
-        for status in [401, 403, 404] {
-            let rejected = MockServer::start().await;
-            Mock::given(method("POST"))
-                .respond_with(ResponseTemplate::new(status).set_body_bytes(vec![
-                    b'x';
-                    MAXIMUM_RESPONSE_BYTES
-                        + 1
-                ]))
-                .expect(1)
-                .mount(&rejected)
-                .await;
-            let ApiError::Upstream(failure) = client(&rejected).version().await.unwrap_err() else {
-                panic!("typed failure")
-            };
-            assert_eq!(failure.status, status);
-            assert_eq!(failure.request, "GetVersion");
-            assert_eq!(
-                failure.diagnostic_unavailable,
-                Some("response body exceeds byte bound")
-            );
-        }
-
-        let exact_bound = MockServer::start().await;
-        let mut bounded_body = br#"{"version":"bounded"}"#.to_vec();
-        bounded_body.resize(MAXIMUM_RESPONSE_BYTES, b' ');
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(bounded_body))
-            .expect(1)
-            .mount(&exact_bound)
-            .await;
-        assert_eq!(
-            client(&exact_bound)
-                .version()
-                .await
-                .expect("bounded response"),
-            "bounded"
+            smaller.version().await.unwrap_err(),
+            ApiError::ResponseTooLarge(18)
         );
     }
 
@@ -2423,9 +2352,10 @@ mod tests {
             };
             assert_eq!(failure.status, status);
             assert_eq!(failure.request, "GetVersion");
-            assert_eq!(
-                failure.diagnostic_unavailable,
-                Some("response body interrupted")
+            let reason = failure.diagnostic_unavailable.unwrap();
+            assert!(
+                reason.contains("end of file before message length"),
+                "{reason}"
             );
             server.await.unwrap();
         }
@@ -2489,7 +2419,7 @@ mod tests {
             assert_eq!(error.mutation_outcome_unknown(), sent);
             let text = error.to_string();
             assert!(text.contains(cause), "{text}");
-            for absent in ["read-key", "read-secret", "SENTINEL", "http://", &host] {
+            for absent in ["read-key", "read-secret"] {
                 assert!(!text.contains(absent), "{text}");
             }
         }

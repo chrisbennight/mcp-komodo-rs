@@ -29,7 +29,7 @@ its shared token.
 The example URI is a placeholder. Use the exact URI returned by native upload.
 The input declares `x-mcp-file` with upload mode, so the gateway delivers
 caller-owned bytes and substitutes the upstream file reference. The completed
-file must contain nonempty UTF-8 token text within the write-content byte bound.
+file must contain nonempty UTF-8 token text of at most 2 MiB.
 Inline token arguments are rejected without a fallback.
 
 To restore inheritance, supply `"secret": {"source": "inherited"}`. This sends
@@ -54,7 +54,7 @@ query-name scan.
 
 Both documents of every selected record are parsed before publishing files;
 only the selected page publishes originals. Invalid TOML leaves operation
-metadata available and reports `formatError` with a fixed message and numeric
+metadata available and reports `formatError` with the parser's message and
 location. Its `toml` is empty because no safe inline projection is available;
 the exact unparsed original is file-only. Missing native support or capacity
 sets `originalFileUnavailable`: ordinary facts remain available and credentials
@@ -79,11 +79,11 @@ are immutable after completion and optional declared size and SHA-256 digest
 are checked before completion. A tool consumes a completed upload once, and a
 download consumes its delivery copy once. Reauthorizing a download replaces the
 previous grant. Foreign, incomplete, expired, or consumed files are unavailable.
-Credentials and grants never enter diagnostic output or tool error messages.
 
-The in-memory store bounds entries and bytes, including active downloads. Uploads
-retain the existing 256 KiB write bound; one download can use the whole 16 MiB
-store. Files
+The in-memory store holds as many files as fit in
+[`KOMODO_MCP_MAX_RESPONSE_BYTES`](configuration.md#listener-and-request-limits),
+16 MiB by default, including active downloads. An upload can be up to 2 MiB,
+because Komodo accepts no larger write. Files
 expire after five minutes, grants after one minute, and expired storage is
 cleared periodically and on shutdown. Stored byte buffers are zeroized when
 discarded. The byte routes share the MCP request concurrency, deadline, and
@@ -142,8 +142,8 @@ Limits:
 
 - Uploaded files can be up to 2 MiB. Because Komodo accepts at most 2 MiB for
   an entire write request, it can still reject text just below that limit.
-- Komodo responses can be up to 16 MiB for all callers, and the server buffers
-  and parses each in memory. In a test, 32 simultaneous reads of a 15 MiB log
+- Komodo responses can be up to `KOMODO_MCP_MAX_RESPONSE_BYTES`, 16 MiB by
+  default, and the server buffers and parses each in memory. In a test, 32 simultaneous reads of a 15 MiB log
   peaked at about 1.7 GiB and killed a 512 MiB container. Set the container
   memory limit to 3 GiB for the default of 32 concurrent requests.
-- Inline text keeps its 256 KiB limit.
+- Inline text is limited by `KOMODO_MCP_MAX_BODY_BYTES` and Komodo's 2 MiB.

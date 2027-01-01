@@ -985,7 +985,7 @@ async fn komodo_refusals_reach_the_caller_with_their_reason_and_outcome() {
         inspect["error"]["data"],
         json!({"upstream":{"httpStatus":500,"request":"InspectContainer",
             "diagnostic":{"error":REFUSED,"trace":[]},"diagnosticUnavailable":null,
-            "credentialValuesPresent":false,"untrusted":true}})
+            "untrusted":true}})
     );
 
     // A failed label inspection keeps the same status, request and reason.
@@ -1007,10 +1007,9 @@ async fn komodo_refusals_reach_the_caller_with_their_reason_and_outcome() {
             &json!({"operation_id":"operation-absent"}),
         ))
         .await;
-    assert_eq!(
-        lookup["error"]["message"], "operation not found",
-        "{lookup}"
-    );
+    let message = lookup["error"]["message"].as_str().unwrap();
+    assert!(message.starts_with("operation not found: Komodo returned HTTP 500"));
+    assert!(message.ends_with("no update exists with given id"));
     assert_eq!(lookup["error"]["code"], -32602);
 
     // Core resolves an execution's target before recording it, so a missing

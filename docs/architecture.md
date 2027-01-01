@@ -2,7 +2,7 @@
 
 ## Components and access profiles
 
-- `komodo-api` owns bounded HTTP transport and named typed upstream models.
+- `komodo-api` owns HTTP transport and named typed upstream models.
 - `komodo-mcp` owns schemas, validation, dispatch, annotations, and the tool registry.
 - `komodo-server` owns process configuration, credentials, ingress authentication,
   stdio and Streamable HTTP, health checks, and catalog emission.
@@ -24,19 +24,16 @@ audience, times, subject, and exact gateway actor, rejecting the request if any
 check fails. Without an identity token, all shared-key requests are treated as a
 single caller named `shared-key`.
 
-Identity tokens may be issued at most 240 seconds before verification, allow
-30 seconds of clock skew, and must have a positive lifetime no longer than 300
-seconds. Their expiration may be no more than 330 seconds in the future. These
-bounds prevent an otherwise valid signed token from becoming a long-lived
-credential.
+A token is valid until its `exp` and not before its `nbf`, with 30 seconds of
+clock tolerance. The issuer decides its lifetime.
 
 When configured, an [Authentik token](configuration.md#authentik-tokens) replaces
-the bearer and identity JWT. Its own expiry sets its lifetime, not these bounds.
+the bearer and identity JWT. The same time checks apply.
 
-`komodo-mcp` parses the exact Rust-derived input schema and validates runtime
-bounds before choosing a read-only or administrative API client. `komodo-api`
+`komodo-mcp` parses the exact Rust-derived input schema and validates values
+before choosing a read-only or administrative API client. `komodo-api`
 then sends one typed Komodo envelope over a proxy-free, redirect-free client.
-Responses are streaming-capped before deserialization and normalized into
+Responses are limited in size while they are read, to protect memory, and normalized into
 typed fields. Resource search and status retain normalized health summaries
 alongside complete typed list facts in `resource`; operation metadata retains
 identity and provenance reported by Core. Operators
@@ -68,8 +65,8 @@ container's environment.
 
 Literal password and token values use [native file transfer](file-transfers.md)
 outside model context in both directions. Tool arguments and results contain
-file metadata rather than credential bytes. Values must not be copied into MCP
-or gateway logs, errors, metrics, approvals, or audit payloads. An inherited Core secret is reported as
+file metadata rather than credential bytes. The server
+never logs its own keys or returns them in an error. An inherited Core secret is reported as
 unavailable because the existing Komodo API does not expose its effective
 value; the MCP server does not bypass Komodo through Infisical or direct
 control-plane access.
@@ -92,10 +89,10 @@ Komodo server error while the request lifetime permits it. Mutations are never r
 submission sends no mutation; cancellation after submission does not roll back
 an upstream effect. An unavailable response after a mutation is an ambiguous
 outcome unless the connection was never established. An upstream mutation error names the resolved target and relevant read
-tool without echoing submitted values. Request-lifetime errors can instead lack
+tool. Request-lifetime errors can instead lack
 a target or receipt and conservatively require reconciliation. Follow the
 [operation-specific reconciliation guide](reconciliation.md) instead of
 replaying the intent. Errors Komodo reports are returned as untrusted
 [diagnostics](tool-surface.md#upstream-failure-details). Errors this server
 raises for a failed connection, an unreadable response, or rejected arguments
-name the cause without repeating the response or the submitted values.
+name the cause.

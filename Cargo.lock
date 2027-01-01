@@ -1267,7 +1267,6 @@ dependencies = [
 name = "komodo-api"
 version = "0.1.0"
 dependencies = [
- "aho-corasick",
  "reqwest",
  "schemars",
  "serde",
@@ -1284,6 +1283,7 @@ dependencies = [
 name = "komodo-mcp"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "jsonschema",
  "komodo-api",
  "percent-encoding",

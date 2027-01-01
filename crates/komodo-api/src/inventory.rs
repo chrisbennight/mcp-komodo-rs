@@ -1,4 +1,4 @@
-//! Bounded inventory pages and exact selector resolution.
+//! Inventory pages and exact selector resolution.
 
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -6,7 +6,6 @@ use serde_json::{Value, json};
 use crate::{ApiError, Client, ResourceListItem};
 
 const PAGE_SIZE: usize = 100;
-const MAX_SELECTOR_PAGES: u32 = 16;
 
 /// A single inventory page, or candidates for an exact id/name selector.
 #[derive(Debug, Clone, Copy)]
@@ -48,8 +47,8 @@ mod tests {
     async fn native_pages_and_exact_ids_do_not_download_the_complete_inventory() {
         let server = MockServer::start().await;
         let id = "0123456789abcdef01234567";
-        let all = vec![item(id, "application"); crate::MAXIMUM_RESPONSE_BYTES / 800];
-        assert!(serde_json::to_vec(&all).unwrap().len() > crate::MAXIMUM_RESPONSE_BYTES);
+        let all = vec![item(id, "application"); crate::DEFAULT_MAXIMUM_RESPONSE_BYTES / 800];
+        assert!(serde_json::to_vec(&all).unwrap().len() > crate::DEFAULT_MAXIMUM_RESPONSE_BYTES);
         // The old unfiltered request would exceed the transport's body cap.
         Mock::given(body_json(
             json!({"type":"ListStacks","params":{"query":{},"limit":0}}),
@@ -134,45 +133,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn broad_names_fail_with_id_guidance_instead_of_returning_an_unproven_match() {
-        let server = MockServer::start().await;
-        version(&server, "2.3.3").await;
-        for page in 0..MAX_SELECTOR_PAGES {
-            Mock::given(body_json(json!({"type":"ListStacks","params":{"query":{"terms":["app"]},"page":page,"limit":PAGE_SIZE,"sort_by":"Name","sort_desc":false}})))
-                .respond_with(ResponseTemplate::new(200).set_body_json(vec![item("substring", "app-extra"); PAGE_SIZE]))
-                .expect(1).mount(&server).await;
-        }
-        assert!(matches!(
-            client(&server)
-                .stacks_inventory(InventoryRequest::Selector("app"))
-                .await,
-            Err(ApiError::InventorySelectorTooBroad)
-        ));
-    }
-
-    #[tokio::test]
-    async fn selector_deadline_preserves_stable_id_and_reachability_guidance() {
-        let server = MockServer::start().await;
-        version(&server, "2.3.3").await;
-        Mock::given(body_json(json!({"type":"ListStacks","params":{"query":{"terms":["application"]},"page":0,"limit":PAGE_SIZE,"sort_by":"Name","sort_desc":false}})))
-            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(31)).set_body_json(json!([])))
-            .expect(1).mount(&server).await;
-        let client = Client::new(
-            Url::parse(&server.uri()).unwrap(),
-            Credentials::new("synthetic-read".into(), "synthetic-secret".into()).unwrap(),
-            Duration::from_mins(1),
-        )
-        .unwrap();
-        let error = client
-            .stacks_inventory(InventoryRequest::Selector("application"))
-            .await
-            .unwrap_err();
-        assert_eq!(error, ApiError::InventorySelectorTooBroad);
-        assert!(error.to_string().contains("exact resource id"));
-        assert!(error.to_string().contains("Core reachability"));
-    }
-
-    #[tokio::test]
     async fn older_core_keeps_bounded_legacy_page_zero_without_claiming_pagination() {
         let server = MockServer::start().await;
         version(&server, "2.1.2").await;
@@ -203,7 +163,7 @@ mod tests {
     }
 }
 
-/// One bounded Core response and its continuation.
+/// One Core response and its continuation.
 #[derive(Debug)]
 pub struct InventoryPage<I> {
     pub items: Vec<ResourceListItem<I>>,
@@ -235,24 +195,8 @@ impl Client {
         variant: &'static str,
         request: InventoryRequest<'_>,
     ) -> Result<InventoryPage<I>, ApiError> {
-        let read = self.inventory_inner(variant, request);
-        if matches!(request, InventoryRequest::Selector(_)) {
-            tokio::time::timeout(std::time::Duration::from_secs(30), read)
-                .await
-                .map_err(|_| ApiError::InventorySelectorTooBroad)?
-        } else {
-            read.await
-        }
-    }
-
-    async fn inventory_inner<I: DeserializeOwned>(
-        &self,
-        variant: &'static str,
-        request: InventoryRequest<'_>,
-    ) -> Result<InventoryPage<I>, ApiError> {
         if let InventoryRequest::Selector(selector) = request {
-            if selector.is_empty() || selector.len() > 128 || selector.chars().any(char::is_control)
-            {
+            if selector.is_empty() || selector.chars().any(char::is_control) {
                 return Err(ApiError::InvalidConfiguration("inventory selector"));
             }
             // Object ids can be queried directly on every supported Core release.
@@ -285,7 +229,8 @@ impl Client {
                 // Core escapes terms before matching names case-insensitively. Retain
                 // exact matches locally so substring matches cannot select a mutation.
                 let mut matches = Vec::new();
-                for page in 0..MAX_SELECTOR_PAGES {
+                let mut page = 0;
+                loop {
                     let response = self
                         .inventory_page::<I>(variant, json!({"terms":[selector]}), page)
                         .await?;
@@ -300,14 +245,14 @@ impl Client {
                             }
                         }
                     }
-                    if response.next_page.is_none() {
+                    let Some(next) = response.next_page else {
                         return Ok(InventoryPage {
                             items: matches,
                             next_page: None,
                         });
-                    }
+                    };
+                    page = next;
                 }
-                Err(ApiError::InventorySelectorTooBroad)
             }
         }
     }

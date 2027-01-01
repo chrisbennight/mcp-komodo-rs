@@ -132,7 +132,7 @@ Both transports can expose a smaller catalog with `--tool-profile status`, `read
 `operations`; the default is `full`. See the [capability matrix](docs/configuration.md#select-a-profile)
 before choosing: every read-only profile includes content reads; literal credentials require native file transfer.
 
-The server exposes typed, bounded operations. It does not provide a raw Komodo
+The server exposes typed operations. It does not provide a raw Komodo
 API proxy, arbitrary shell access, or unrestricted container inspection. Authorized sensitive
 reads can return sensitive content to the caller. Komodo may retain submitted
 write content in its own traces; see the [tool contract](docs/tool-surface.md)

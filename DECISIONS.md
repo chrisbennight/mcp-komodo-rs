@@ -26,7 +26,7 @@ descriptions, network addresses, paths, public keys, and resource metadata do
 not acquire a blanket secret classification from this library.
 
 Typed contracts, input validation, authentication, appropriate upstream
-credentials, cancellation, and bounded request costs protect runtime integrity.
+credentials, cancellation, and resource limits protect runtime integrity.
 They do not justify silently discarding supported facts or imposing categorical
 capability bans. An unsupported upstream operation is a coverage question;
 presumed sensitivity is not an architectural prohibition.
@@ -50,9 +50,9 @@ check.
 
 Compact status views and caller-selected searches or projections can make
 operational work easier. Supported facts omitted from a summary should remain
-available through an appropriate typed view. Resource limits bound each request
-and preserve useful continuation rather than limiting which records can ever
-be reached. Errors preserve actionable non-credential information.
+available through an appropriate typed view. Limits protect memory or come from
+Komodo; they never restrict which records can be reached. Errors and logs give
+the real cause, including Komodo's answer.
 
 ## MCP annotations describe behavior; the gateway owns policy
 

@@ -34,7 +34,7 @@ pub trait CredentialFiles: Send + Sync {
     /// Publish literal credential bytes for an authorized native download.
     ///
     /// # Errors
-    /// Returns an error when the bounded transfer store cannot admit the file.
+    /// Returns an error when the transfer store cannot admit the file.
     fn publish(
         &self,
         owner: &str,
