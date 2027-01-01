@@ -23,6 +23,8 @@ use super::{build_router, tests::settings};
 
 #[path = "migration_tests.rs"]
 mod migration;
+#[path = "s3_tests.rs"]
+mod s3;
 
 struct Fixture {
     upstream: MockServer,

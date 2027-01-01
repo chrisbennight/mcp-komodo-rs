@@ -30,9 +30,10 @@ use zeroize::Zeroizing;
 const URI_PREFIX: &str = "mcp-file://komodo/";
 const HTTP_PREFIX: &str = "/file-transfers/";
 const MAX_UPLOAD_BYTES: usize = 256 * 1024;
-const MAX_DOWNLOAD_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ENTRIES: usize = 64;
 const MAX_STORED_BYTES: usize = 16 * 1024 * 1024;
+/// One original may use the whole store, so no result loses it by size alone.
+const MAX_DOWNLOAD_BYTES: usize = MAX_STORED_BYTES;
 const FILE_TTL: Duration = Duration::from_mins(5);
 const GRANT_TTL: Duration = Duration::from_mins(1);
 
@@ -141,7 +142,7 @@ impl HttpBody for DownloadBody {
     }
 }
 
-fn random_id() -> Result<String, ErrorData> {
+pub(crate) fn random_id() -> Result<String, ErrorData> {
     let mut bytes = [0_u8; 32];
     getrandom::fill(&mut bytes)
         .map_err(|_| ErrorData::internal_error("file authorization entropy unavailable", None))?;
@@ -253,6 +254,36 @@ impl TransferFiles {
             }
         }
     }
+    /// Copy one waiting download for its verified owner. It stays available
+    /// until [`Self::discard`], so a failed delivery can be repeated.
+    pub(crate) fn waiting_download(
+        &self,
+        owner: &str,
+        uri: &str,
+    ) -> Result<(FileValue, Zeroizing<Vec<u8>>), ErrorData> {
+        let id = file_id(uri)?;
+        let mut entries = self
+            .entries
+            .lock()
+            .expect("credential transfer registry poisoned");
+        prune(&mut entries);
+        entries
+            .get(id)
+            .filter(|entry| entry.owner == owner && !entry.uploaded)
+            .and_then(|entry| Some((entry.file.clone(), entry.bytes.as_ref()?.bytes.clone())))
+            .ok_or_else(unavailable)
+    }
+
+    /// Erase one delivered download.
+    pub(crate) fn discard(&self, file: &FileValue) {
+        if let Ok(id) = file_id(&file.uri) {
+            self.entries
+                .lock()
+                .expect("credential transfer registry poisoned")
+                .remove(id);
+        }
+    }
+
     pub(crate) fn authorize_upload(
         &self,
         owner: &str,
@@ -585,13 +616,14 @@ mod tests {
 
     #[test]
     fn pending_downloads_keep_their_byte_capacity_after_leaving_the_registry() {
+        const SHARE: usize = MAX_STORED_BYTES / 8;
         let files = TransferFiles::default();
         let file = files
             .publish(
                 "alice",
                 "token",
                 "text/plain",
-                Zeroizing::new(vec![1; MAX_DOWNLOAD_BYTES]),
+                Zeroizing::new(vec![1; SHARE]),
             )
             .unwrap();
         let authorization = files
@@ -611,17 +643,14 @@ mod tests {
             )
             .unwrap();
         assert!(files.entries.lock().unwrap().is_empty());
-        assert_eq!(
-            files.capacity.available_permits(),
-            MAX_STORED_BYTES - MAX_DOWNLOAD_BYTES
-        );
-        for _ in 1..MAX_STORED_BYTES / MAX_DOWNLOAD_BYTES {
+        assert_eq!(files.capacity.available_permits(), MAX_STORED_BYTES - SHARE);
+        for _ in 1..MAX_STORED_BYTES / SHARE {
             files
                 .publish(
                     "alice",
                     "token",
                     "text/plain",
-                    Zeroizing::new(vec![1; MAX_DOWNLOAD_BYTES]),
+                    Zeroizing::new(vec![1; SHARE]),
                 )
                 .unwrap();
         }

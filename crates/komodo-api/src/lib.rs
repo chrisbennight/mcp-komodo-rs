@@ -34,7 +34,8 @@ use zeroize::Zeroizing;
 
 pub mod stacks;
 
-const MAXIMUM_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+/// Responses are parsed in memory, so this bound protects the process.
+const MAXIMUM_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAXIMUM_TIMEOUT: Duration = Duration::from_mins(2);
 const CORE_VERSION_CACHE_TTL: Duration = Duration::from_mins(1);
 
@@ -2346,7 +2347,7 @@ mod tests {
         let oversized = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(
-                ResponseTemplate::new(200).set_body_bytes(vec![b'x'; 2 * 1024 * 1024 + 1]),
+                ResponseTemplate::new(200).set_body_bytes(vec![b'x'; MAXIMUM_RESPONSE_BYTES + 1]),
             )
             .expect(1)
             .mount(&oversized)

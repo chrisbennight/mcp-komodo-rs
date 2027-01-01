@@ -21,7 +21,7 @@ not change stdio limits.
 | Server container and volume inventory and inspection | Available with read credentials | Available with read credentials | Core requires inspect permission on the server for container inspection. |
 | Ordinary status and search | Available | Available when admitted by the gateway | Restrict the read service user to the intended resources. |
 | Diagnostics, logs, configuration, Compose, environment, and commands | Available with read credentials | Available with read credentials | The operator chooses disclosure and authorization policy outside this library. |
-| Literal credential values | Require a native file-transfer adapter | Native file-transfer capability | Passwords and tokens stay outside model context; source/presence metadata remains ordinary data. |
+| Literal credential values | Require a native file-transfer adapter | Native file-transfer capability or [S3 links](#s3-file-storage) | Passwords and tokens stay outside model context; source/presence metadata remains ordinary data. |
 | Deploy, restart, stack start, stack stop, stack destroy, container removal, build, cancel, and repository pull | Available in a mutating profile with an admin credential pair | Named mutation tools when admin credentials are supplied | Administrative upstream identity and operator authorization and approval policy. |
 | Configuration, content, file, and webhook writes | Available in the full profile with admin credentials; credential writes also require file transfer | Typed partial intents when admin credentials are supplied | Administrative upstream identity and operator authorization and approval policy. |
 
@@ -101,6 +101,25 @@ sent without `X-MCP-Identity`. Setting only some of them stops startup.
 
 Tokens must be RS256. The verified `sub` is the caller. The `identity …` reasons
 under [rejected gateway logins](#rejected-gateway-logins) then refer to these settings.
+
+## S3 file storage
+
+Set these variables to allow agentgateway callers to [transfer files through S3
+links](file-transfers.md#s3-links-for-agentgateway-callers). Storage is
+disabled when the credentials are unset or empty. Once they are set, the other
+three variables are required.
+
+| Variable | Contract |
+| --- | --- |
+| `KOMODO_MCP_AGW_S3_CREDENTIALS` | JSON object with `accessKeyId` and `secretAccessKey` |
+| `KOMODO_MCP_AGW_S3_BUCKET` | Private bucket used only by this server |
+| `KOMODO_MCP_S3_ENDPOINT` | HTTPS address reachable by both this server and clients. HTTP is allowed only for a loopback IP address |
+| `KOMODO_MCP_S3_REGION` | Region name used for signing |
+
+Restrict the key to read and write access on that bucket only. Configure the
+bucket to delete objects and incomplete uploads after one day, because the
+server does not delete them. Each storage request uses the
+`KOMODO_MCP_UPSTREAM_TIMEOUT_SECONDS` limit.
 
 ## Listener and request limits
 

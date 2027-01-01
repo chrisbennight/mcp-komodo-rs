@@ -81,13 +81,67 @@ previous grant. Foreign, incomplete, expired, or consumed files are unavailable.
 Credentials and grants never enter diagnostic output or tool error messages.
 
 The in-memory store bounds entries and bytes, including active downloads. Uploads
-retain the existing 256 KiB write bound; downloads are bounded to 2 MiB. Files
+retain the existing 256 KiB write bound; one download can use the whole 16 MiB
+store. Files
 expire after five minutes, grants after one minute, and expired storage is
 cleared periodically and on shutdown. Stored byte buffers are zeroized when
 discarded. The byte routes share the MCP request concurrency, deadline, and
 shutdown limits through response delivery. Downloads return `Cache-Control: no-store` and declare
 the credential file's `secret` retention hint to the gateway.
 
-Other transports need a native file adapter to carry credential values. Their
+Except for the S3 links below, other transports need a native file adapter to carry credential values. Their
 absence is reported explicitly; it does not cause tokens to be returned inline
 or remove ordinary read capabilities.
+
+## S3 links for agentgateway callers
+
+Waygate uses the native transfer methods described above. Callers connecting
+through agentgateway with an [Authentik
+token](configuration.md#authentik-tokens) use S3 links instead when the [S3
+settings](configuration.md#s3-file-storage) are present. Only those callers see
+the tools and arguments in this section. For Waygate, tool definitions,
+results, and transfer methods remain the same with or without S3.
+
+To send a file:
+
+1. Call `prepare_upload`. It returns `file` and `upload`. The optional `name`
+   and `mimeType` are only echoed in `file`.
+2. Upload the bytes to `upload.url` using the returned `method` and `headers`.
+   Do not send any other credentials.
+3. Pass `file` to the next tool.
+
+| Tool | Argument for the file |
+| --- | --- |
+| `stacks_compose_write`, `stacks_file_write` | `contents_file` instead of `contents` |
+| `stacks_environment_write` | `environment_file` instead of `environment` |
+| `stacks_commands_write` | `command_file` instead of `command`, inside `pre_deploy` or `post_deploy` |
+| `stacks_webhook_secret_write` | `secret.file` |
+
+Supplying both the text and the file is an error. The file must contain UTF-8
+text. You can reuse the same file until the bucket deletes it.
+
+To get the result of any read tool as a file, set `"s3": true`. The response
+then includes `file` (with its `size` and hexadecimal `sha256`) and `download`
+(a link to the full JSON result). Failed reads are still returned inline.
+
+To download a credential file, such as a webhook token or an original
+configuration, pass the `file` value from the tool result to
+`prepare_download`. Until then, the credential stays in this server's memory.
+Each credential file can be prepared only once; repeat the read to get another
+link. The result does not include a size or hash.
+
+Links expire after two minutes and work for anyone who has them. Files belong
+to the verified caller and cannot be used by another caller. Because the server
+does not delete objects, the bucket needs an expiry rule. Uploaded files do not
+declare a size or hash, since hashing a short secret would let anyone who sees
+the hash test guesses against it. As a result, a bad upload is only caught if
+it is missing, too large, not UTF-8 text, or rejected by Komodo.
+
+Limits:
+
+- Uploaded files can be up to 2 MiB. Because Komodo accepts at most 2 MiB for
+  an entire write request, it can still reject text just below that limit.
+- Responses from Komodo can be up to 16 MiB for all callers. The server buffers
+  and parses each response in memory. One 15 MiB log peaked at about 105 MiB of
+  memory, so allocate at least 512 MiB for the container.
+- Inline text keeps its 256 KiB limit.

@@ -22,6 +22,7 @@ komodo-api.workspace = true
 komodo-mcp.workspace = true
 reqwest.workspace = true
 rmcp.workspace = true
+rusty-s3.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

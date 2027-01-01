@@ -5,6 +5,7 @@ pub mod config;
 pub mod diagnostics;
 mod files;
 mod lifecycle;
+mod s3;
 pub mod server;
 pub mod stdio;
 

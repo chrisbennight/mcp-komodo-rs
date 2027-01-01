@@ -1533,6 +1533,7 @@ pub struct KomodoMcp {
     profile: ToolProfile,
     inspections: Arc<tokio::sync::Semaphore>,
     credential_files: Option<(String, Arc<dyn files::CredentialFiles>)>,
+    write_content_limit: usize,
 }
 
 impl KomodoMcp {
@@ -1549,6 +1550,7 @@ impl KomodoMcp {
             profile: ToolProfile::Full,
             inspections: Arc::new(tokio::sync::Semaphore::new(docker::MAX_INSPECTIONS)),
             credential_files: None,
+            write_content_limit: MAX_WRITE_CONTENT_BYTES,
         }
     }
 
@@ -1565,6 +1567,7 @@ impl KomodoMcp {
             profile: ToolProfile::Status,
             inspections: Arc::new(tokio::sync::Semaphore::new(docker::MAX_INSPECTIONS)),
             credential_files: None,
+            write_content_limit: MAX_WRITE_CONTENT_BYTES,
         }
     }
 
@@ -1603,6 +1606,13 @@ impl KomodoMcp {
         files: Arc<dyn files::CredentialFiles>,
     ) -> Self {
         self.credential_files = Some((owner, files));
+        self
+    }
+
+    /// Raise the written text bound for a call whose text came from a file.
+    #[must_use]
+    pub fn with_write_content_limit(mut self, bytes: usize) -> Self {
+        self.write_content_limit = bytes;
         self
     }
 
@@ -2486,7 +2496,7 @@ impl KomodoMcp {
     ) -> Result<CallToolResult, McpError> {
         let input = parse::<ComposeWriteInput>(params)?;
         validate_selector(&input.selector)?;
-        validate_write_content(&input.contents)?;
+        validate_write_content(&input.contents, self.write_content_limit)?;
         let target = self.resolve_stack_id(&input.selector).await?;
         let patch = StackConfigPatch {
             file_contents: Some(input.contents),
@@ -2508,7 +2518,7 @@ impl KomodoMcp {
     ) -> Result<CallToolResult, McpError> {
         let input = parse::<EnvironmentWriteInput>(params)?;
         validate_selector(&input.selector)?;
-        validate_write_content(&input.environment)?;
+        validate_write_content(&input.environment, self.write_content_limit)?;
         let target = self.resolve_stack_id(&input.selector).await?;
         let patch = StackConfigPatch {
             environment: Some(input.environment),
@@ -2533,11 +2543,11 @@ impl KomodoMcp {
         let mut patch = StackConfigPatch::default();
         let mut applied = Vec::new();
         if let Some(command) = input.pre_deploy {
-            patch.pre_deploy = Some(validate_command(command)?);
+            patch.pre_deploy = Some(validate_command(command, self.write_content_limit)?);
             applied.push("preDeploy".to_owned());
         }
         if let Some(command) = input.post_deploy {
-            patch.post_deploy = Some(validate_command(command)?);
+            patch.post_deploy = Some(validate_command(command, self.write_content_limit)?);
             applied.push("postDeploy".to_owned());
         }
         if applied.is_empty() {
@@ -2561,7 +2571,7 @@ impl KomodoMcp {
         let input = parse::<FileWriteInput>(params)?;
         validate_selector(&input.selector)?;
         validate_write_path(&input.file_path)?;
-        validate_write_content(&input.contents)?;
+        validate_write_content(&input.contents, self.write_content_limit)?;
         let target = self.resolve_stack_id(&input.selector).await?;
         let receipt = self
             .admin()?
@@ -2635,7 +2645,7 @@ impl KomodoMcp {
                         None,
                     ));
                 }
-                validate_write_content(text)?;
+                validate_write_content(text, self.write_content_limit)?;
                 Zeroizing::new(text.to_owned())
             }
         };
@@ -3098,8 +3108,8 @@ fn has_control(value: &str) -> bool {
 
 // Written content may contain newlines and tabs, so only its size is bounded;
 // the value is forwarded to Komodo's typed field, never interpolated.
-fn validate_write_content(value: &str) -> Result<(), McpError> {
-    if value.len() > MAX_WRITE_CONTENT_BYTES {
+fn validate_write_content(value: &str, limit: usize) -> Result<(), McpError> {
+    if value.len() > limit {
         return Err(McpError::invalid_params(
             "written content exceeds the maximum size",
             None,
@@ -3118,11 +3128,11 @@ fn validate_write_path(value: &str) -> Result<(), McpError> {
     Ok(())
 }
 
-fn validate_command(input: CommandInput) -> Result<SystemCommand, McpError> {
+fn validate_command(input: CommandInput, limit: usize) -> Result<SystemCommand, McpError> {
     if !input.path.is_empty() {
         validate_write_path(&input.path)?;
     }
-    validate_write_content(&input.command)?;
+    validate_write_content(&input.command, limit)?;
     Ok(SystemCommand {
         path: input.path,
         command: input.command,
