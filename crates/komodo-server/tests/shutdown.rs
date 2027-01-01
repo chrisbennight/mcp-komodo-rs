@@ -2,9 +2,6 @@
 
 use std::{net::TcpListener, process::Stdio, time::Duration};
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
-use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde_json::{Value, json};
 use tokio::{
     io::AsyncWriteExt,
@@ -13,7 +10,7 @@ use tokio::{
 };
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{body_partial_json, method, path},
+    matchers::{body_partial_json, method},
 };
 
 const BEARER: &str = "synthetic-bearer-for-shutdown-test";
@@ -22,7 +19,6 @@ struct Fixture {
     upstream: MockServer,
     child: Child,
     port: u16,
-    identity: String,
 }
 
 impl Fixture {
@@ -31,15 +27,6 @@ impl Fixture {
         Mock::given(method("POST"))
             .and(body_partial_json(json!({"type":"GetVersion"})))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"version":"2.3.3"})))
-            .mount(&upstream)
-            .await;
-        let signing = SigningKey::from_bytes(&[7; 32]);
-        Mock::given(method("GET"))
-            .and(path("/jwks"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"keys":[{
-                "kty":"OKP", "use":"sig", "crv":"Ed25519", "kid":"test-key", "alg":"EdDSA",
-                "x":URL_SAFE_NO_PAD.encode(signing.verifying_key().as_bytes())
-            }]})))
             .mount(&upstream)
             .await;
         Mock::given(method("POST"))
@@ -52,25 +39,11 @@ impl Fixture {
             )
             .mount(&upstream)
             .await;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let mut header = Header::new(Algorithm::EdDSA);
-        header.kid = Some("test-key".into());
-        let identity = encode(
-            &header,
-            &json!({"sub":"test-user", "iss":"https://gateway.test", "aud":"komodo",
-                "iat":now, "exp":now+240, "groups":[], "act":{"sub":"gateway.test"}}),
-            &EncodingKey::from_ed_der(signing.to_pkcs8_der().unwrap().as_bytes()),
-        )
-        .unwrap();
         let (child, port) = start_binary(&upstream).await;
         Self {
             upstream,
             child,
             port,
-            identity,
         }
     }
 
@@ -80,8 +53,7 @@ impl Fixture {
             "params":{"name":"stacks_stop", "arguments":{"selector":"stack-1"}}})
         .to_string();
         let request = format!(
-            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nAuthorization: Bearer {BEARER}\r\nX-Mcp-Identity: {}\r\nMcp-Protocol-Version: 2025-11-25\r\nContent-Length: {}\r\n\r\n{body}",
-            self.identity,
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nAuthorization: Bearer {BEARER}\r\nMcp-Protocol-Version: 2025-11-25\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
         socket.write_all(request.as_bytes()).await.unwrap();
@@ -162,7 +134,6 @@ async fn real_client_disconnect_cancels_resolution_and_releases_admission() {
         .header("host", "localhost")
         .header("accept", "application/json, text/event-stream")
         .header("authorization", format!("Bearer {BEARER}"))
-        .header("x-mcp-identity", &fixture.identity)
         .header("mcp-protocol-version", "2025-11-25")
         .json(&json!({"jsonrpc":"2.0", "id":2,"method":"tools/list"}))
         .timeout(Duration::from_secs(3))
@@ -205,12 +176,6 @@ async fn start_binary(upstream: &MockServer) -> (Child, u16) {
         .env("KOMODO_MCP_ADMIN_API_KEY", "synthetic-admin")
         .env("KOMODO_MCP_ADMIN_API_SECRET", "synthetic-admin-secret")
         .env("KOMODO_MCP_GATEWAY_BEARER_CURRENT", BEARER)
-        .env(
-            "KOMODO_MCP_IDENTITY_JWKS_URL",
-            format!("{}/jwks", upstream.uri()),
-        )
-        .env("KOMODO_MCP_IDENTITY_ISSUER", "https://gateway.test")
-        .env("KOMODO_MCP_IDENTITY_ACTOR", "gateway.test")
         .env("KOMODO_MCP_ALLOWED_HOSTS", "localhost")
         .env("KOMODO_MCP_REQUEST_TIMEOUT_SECONDS", "10")
         .env("KOMODO_MCP_MAX_CONCURRENT_REQUESTS", "1")

@@ -45,9 +45,6 @@ export KOMODO_MCP_READ_API_SECRET=smoke-read-secret
 export KOMODO_MCP_ADMIN_API_KEY=smoke-admin-key
 export KOMODO_MCP_ADMIN_API_SECRET=smoke-admin-secret
 export KOMODO_MCP_GATEWAY_BEARER_CURRENT=0123456789abcdef0123456789abcdef
-export KOMODO_MCP_IDENTITY_JWKS_URL=http://127.0.0.1:65533/jwks
-export KOMODO_MCP_IDENTITY_ISSUER=https://gateway.test
-export KOMODO_MCP_IDENTITY_ACTOR=gateway.test
 container_created=1
 docker create --name "$container_name" --network none \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
@@ -56,9 +53,6 @@ docker create --name "$container_name" --network none \
   -e KOMODO_MCP_ADMIN_API_KEY \
   -e KOMODO_MCP_ADMIN_API_SECRET \
   -e KOMODO_MCP_GATEWAY_BEARER_CURRENT \
-  -e KOMODO_MCP_IDENTITY_JWKS_URL \
-  -e KOMODO_MCP_IDENTITY_ISSUER \
-  -e KOMODO_MCP_IDENTITY_ACTOR \
   mcp-komodo-rs:ci >/dev/null
 docker start "$container_name" >/dev/null
 for _ in $(seq 1 30); do

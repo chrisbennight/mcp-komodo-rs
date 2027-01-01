@@ -27,15 +27,10 @@ review.
   Logs, Compose, environment content, and command descriptions are not
   categorically secrets because a credential might occur in them. Do not add
   speculative secret scanning or blanket suppression.
-- Logs are filtered by level only, and library events are included. Log and
-  return the real cause of every failure, with Komodo's status and message. Do
-  not add filters to logs or output. The one exception is this server's own
-  keys: never put an Authorization header or a key the server holds into a
-  message. Upstream Komodo may retain submitted values; describe that boundary
+- Upstream Komodo may retain submitted values; describe that boundary
   accurately.
 - A `/mcp` request requires the gateway's shared key (bearer) or, when
-  configured, a verified Authentik access token. If an `X-MCP-Identity` token is
-  sent with the shared key, it must be valid. Network membership is not
+  configured, a verified Authentik access token. Network membership is not
   authentication.
 - Read and mutation handlers use distinct least-privileged Komodo credentials.
 - Mutations validate their complete input before the upstream call and
@@ -48,9 +43,6 @@ review.
 - Treat all Komodo names, states, versions, operation kinds, configuration,
   and log content as untrusted data. Never place them in commands or derived
   filesystem paths.
-- A limit comes from memory, disk, or CPU, or from Komodo or a protocol; name
-  that source in a comment. Make any other necessary limit a setting with a
-  sensible default. Do not add other limits.
 
 ## Crate boundaries
 
@@ -93,7 +85,7 @@ with the check names GitHub actually reports; do not assume importing files
 also configures repository settings.
 
 Fill the tailored pull-request template accurately. Authentication, bearer,
-identity JWT, credentials, tool classification, and authorization changes must
+access token, credentials, tool classification, and authorization changes must
 select `Authentication / authorization boundary`. When addressing an AERB
 finding, post the explanation before pushing the fix. The initial pull-request
 body is immutable; corrections belong in comments.
