@@ -140,7 +140,7 @@ struct Refresh {
     /// Earliest time of the next fetch.
     next: Option<Instant>,
     /// Why the last fetch failed.
-    failure: Option<IdentityError>,
+    failure: Option<String>,
 }
 
 #[derive(Debug)]
@@ -193,7 +193,7 @@ impl IdentityPrincipal {
 }
 
 /// Messages are logged and returned as rejection reasons.
-#[derive(Clone, Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Error, PartialEq, Eq)]
 pub enum IdentityError {
     #[error("identity token is invalid: {0}")]
     Invalid(String),
@@ -303,8 +303,7 @@ impl IdentityVerifier {
             // Recorded first, so a caller that is cancelled during the fetch still
             // spaces out the next one.
             refresh.next = Some(Instant::now() + pause);
-            let interrupted = "the last fetch was interrupted".into();
-            refresh.failure = Some(IdentityError::Unavailable(interrupted));
+            refresh.failure = Some("the last fetch was interrupted".into());
             let fetched = self.fetch_keys().await;
             let now = Instant::now();
             refresh.next = Some(now + pause);
@@ -317,17 +316,29 @@ impl IdentityVerifier {
                     refresh.failure = None;
                 }
                 Err(error) => {
-                    tracing::warn!("{error}");
+                    tracing::warn!("identity keys could not be fetched: {error}");
                     refresh.failure = Some(error);
                 }
             }
         }
-        // Keys past their cache time are still here only when no newer set could be fetched.
+        if let Some(key) = self.cached_key(key_id).await {
+            return Ok(key);
+        }
+        let Some(failure) = &refresh.failure else {
+            return Err(IdentityError::KeyUnavailable);
+        };
         let cache = self.cache.read().await;
-        let key = cache.as_ref().and_then(|cache| cache.keys.find(key_id));
-        let failure = refresh.failure.clone();
-        key.cloned()
-            .ok_or_else(|| failure.unwrap_or(IdentityError::KeyUnavailable))
+        let too_old = cache
+            .as_ref()
+            .is_some_and(|cache| cache.keys.find(key_id).is_some());
+        Err(IdentityError::Unavailable(if too_old {
+            let limit = self.settings.cache_ttl.as_secs();
+            format!(
+                "the loaded keys are older than {limit} seconds, and the last fetch failed: {failure}"
+            )
+        } else {
+            failure.clone()
+        }))
     }
 
     async fn cached_key(&self, key_id: &str) -> Option<jsonwebtoken::jwk::Jwk> {
@@ -340,13 +351,13 @@ impl IdentityVerifier {
             .cloned()
     }
 
-    async fn fetch_keys(&self) -> Result<JwkSet, IdentityError> {
-        let failed = |error: reqwest::Error| IdentityError::Unavailable(causes(&error));
+    async fn fetch_keys(&self) -> Result<JwkSet, String> {
+        let failed = |error: reqwest::Error| causes(&error);
         let request = self.client.get(self.settings.jwks_url.clone());
         let response = request.send().await.map_err(failed)?;
         if !response.status().is_success() {
             let status = response.status();
-            return Err(IdentityError::Unavailable(format!("HTTP {status}")));
+            return Err(format!("HTTP {status}"));
         }
         response.json().await.map_err(failed)
     }
@@ -845,9 +856,14 @@ pub(crate) mod tests {
         let error = verifier.key("missing").await.unwrap_err().to_string();
         assert!(error.contains("503 Service Unavailable"), "{error}");
         assert!(verifier.key("another-missing").await.is_err());
-        // An expired cache still serves its keys while the key server fails.
+        assert!(
+            verifier.verify(&identity).await.is_ok(),
+            "the keys are still fresh"
+        );
         verifier.cache.write().await.as_mut().unwrap().expires_at = std::time::Instant::now();
-        assert!(verifier.verify(&identity).await.is_ok());
+        let error = verifier.verify(&identity).await.unwrap_err().to_string();
+        assert!(error.contains("older than 60 seconds"), "{error}");
+        assert!(error.contains("503 Service Unavailable"), "{error}");
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 

@@ -85,9 +85,10 @@ treated as a single caller named `shared-key`, so they share files. A request
 with an invalid `X-MCP-Identity` token is rejected, as is any request with that
 header when the three settings are not set.
 
-JWKS fetches have a three-second timeout and a five-minute cache lifetime, and
-there is at most one fetch per thirty seconds. While fetches fail, the last good
-keys stay valid. A new signing key is found on the next fetch. The checks on identity tokens are in
+JWKS fetches have a three-second timeout, and there is at most one fetch per
+thirty seconds. Loaded keys are used for five minutes, also while fetches fail.
+After that, logins are refused until a fetch succeeds, and the reason names the
+last fetch error. A new signing key is found on the next fetch. The checks on identity tokens are in
 [the architecture](architecture.md#request-path). A previous bearer remains
 valid until removed from configuration and the process restarted. Generate
 bearers with a trusted secret manager or platform cryptographic random generator.
