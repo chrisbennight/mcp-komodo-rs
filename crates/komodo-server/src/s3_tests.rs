@@ -505,6 +505,26 @@ async fn storage_failures_name_the_address_and_cause() {
 }
 
 #[tokio::test]
+async fn a_storage_refusal_names_the_address_and_status() {
+    let fixture = S3Fixture::new().await;
+    // Prepared but never uploaded, so storage has no such object.
+    let prepared = fixture.call("person", "prepare_upload", json!({})).await;
+    let content = &prepared["result"]["structuredContent"];
+    let address = content["upload"]["url"].as_str().unwrap();
+    let object = address.split('?').next().unwrap();
+    let refused = fixture
+        .call(
+            "person",
+            "stacks_compose_write",
+            json!({"selector":"stack","contents_file":content["file"]}),
+        )
+        .await;
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(message.contains(object), "{message}");
+    assert!(message.contains("HTTP 404"), "{message}");
+}
+
+#[tokio::test]
 async fn a_failed_delivery_keeps_the_credential_file() {
     let fixture = S3Fixture::with_endpoint("http://127.0.0.1:9", Objects::default()).await;
     let request = fixture.waiting_credential().await;

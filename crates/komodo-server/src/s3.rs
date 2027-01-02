@@ -108,11 +108,12 @@ fn unreachable(action: &str, error: &reqwest::Error) -> ErrorData {
 
 async fn refused(action: &str, response: reqwest::Response) -> ErrorData {
     let status = response.status();
+    let url = response.url().clone();
     let body = match response.text().await {
         Ok(body) => body,
         Err(error) => causes(&error),
     };
-    storage_failed(action, &format!("HTTP {status}: {body}"))
+    storage_failed(action, &format!("{url} answered HTTP {status}: {body}"))
 }
 
 fn owner_key(owner: &str, direction: &str, id: &str) -> String {
