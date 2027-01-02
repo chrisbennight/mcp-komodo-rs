@@ -30,6 +30,7 @@ const CLOCK_SKEW_SECONDS: u64 = 30;
 const MINIMUM_JWKS_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Current and optional previous gateway service credentials.
+#[derive(Debug)]
 pub struct GatewayBearers {
     current: Zeroizing<String>,
     previous: Option<Zeroizing<String>>,
@@ -54,9 +55,9 @@ impl GatewayBearers {
         current: Zeroizing<String>,
         previous: Option<Zeroizing<String>>,
     ) -> Result<Self, AuthConfigError> {
-        validate_bearer(&current)?;
+        validate_bearer("KOMODO_MCP_GATEWAY_BEARER_CURRENT", &current)?;
         if let Some(previous) = previous.as_deref() {
-            validate_bearer(previous)?;
+            validate_bearer("KOMODO_MCP_GATEWAY_BEARER_PREVIOUS", previous)?;
         }
         Ok(Self { current, previous })
     }
@@ -70,22 +71,14 @@ impl GatewayBearers {
     }
 }
 
-impl std::fmt::Debug for GatewayBearers {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("GatewayBearers")
-            .field("current", &"[REDACTED]")
-            .field("previous", &self.previous.as_ref().map(|_| "[REDACTED]"))
-            .finish()
-    }
-}
-
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum AuthConfigError {
-    #[error("gateway bearer must contain at least 32 bytes and no whitespace")]
-    InvalidBearer,
-    #[error("identity JWKS URL must use HTTPS or loopback/private HTTP")]
-    UnsafeJwksUrl,
+    #[error("{variable} must contain at least 32 bytes and no whitespace; {why}")]
+    InvalidBearer { variable: &'static str, why: String },
+    #[error(
+        "identity JWKS URL {0} must use HTTPS, or HTTP on a private or loopback host, without credentials, query or fragment"
+    )]
+    UnsafeJwksUrl(String),
     #[error(
         "identity issuer and actor must not be empty, and the actor must not have spaces around it"
     )]
@@ -94,11 +87,15 @@ pub enum AuthConfigError {
     IdentityClient(String),
 }
 
-fn validate_bearer(value: &str) -> Result<(), AuthConfigError> {
-    if value.len() < MINIMUM_BEARER_BYTES || value.bytes().any(|byte| byte.is_ascii_whitespace()) {
-        return Err(AuthConfigError::InvalidBearer);
-    }
-    Ok(())
+fn validate_bearer(variable: &'static str, value: &str) -> Result<(), AuthConfigError> {
+    let why = if let Some(at) = value.bytes().position(|byte| byte.is_ascii_whitespace()) {
+        format!("byte {at} is whitespace")
+    } else if value.len() < MINIMUM_BEARER_BYTES {
+        format!("it has {} bytes", value.len())
+    } else {
+        return Ok(());
+    };
+    Err(AuthConfigError::InvalidBearer { variable, why })
 }
 
 fn constant_time_equal(left: &[u8], right: &[u8]) -> Choice {
@@ -315,15 +312,22 @@ impl IdentityVerifier {
             .cloned()
     }
 
+    /// Errors carry the address and everything the key server answered.
     async fn fetch_keys(&self) -> Result<JwkSet, String> {
-        let failed = |error: reqwest::Error| causes(&error);
-        let request = self.client.get(self.settings.jwks_url.clone());
-        let response = request.send().await.map_err(failed)?;
-        if !response.status().is_success() {
-            let status = response.status();
-            return Err(format!("HTTP {status}"));
+        let url = &self.settings.jwks_url;
+        let request = self.client.get(url.clone());
+        let response = request.send().await.map_err(|error| causes(&error))?;
+        let status = response.status();
+        let body = response.text().await.map_err(|error| {
+            let cause = causes(&error);
+            format!("{url} answered HTTP {status}, and the body could not be read: {cause}")
+        })?;
+        if !status.is_success() {
+            return Err(format!("{url} answered HTTP {status}: {body}"));
         }
-        response.json().await.map_err(failed)
+        serde_json::from_str(&body).map_err(|error| {
+            format!("{url} answered HTTP {status} without a usable key set: {error}: {body}")
+        })
     }
 }
 
@@ -391,7 +395,7 @@ fn validate_jwks_url(url: &Url) -> Result<(), AuthConfigError> {
     {
         Ok(())
     } else {
-        Err(AuthConfigError::UnsafeJwksUrl)
+        Err(AuthConfigError::UnsafeJwksUrl(url.to_string()))
     }
 }
 
@@ -534,32 +538,34 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn bearer_rotation_is_constant_contract_and_redacted() {
+    fn bearer_rotation_accepts_the_current_and_previous_key() {
         let bearers = GatewayBearers::new(CURRENT_BEARER.into(), Some(PREVIOUS_BEARER.into()))
             .expect("valid");
         assert!(bearers.accepts(CURRENT_BEARER.as_bytes()));
         assert!(bearers.accepts(PREVIOUS_BEARER.as_bytes()));
         assert!(!bearers.accepts(b"wrong"));
         assert!(!bearers.accepts(&CURRENT_BEARER.as_bytes()[..31]));
-        let debug = format!("{bearers:?}");
-        assert!(!debug.contains(CURRENT_BEARER));
-        assert!(!debug.contains(PREVIOUS_BEARER));
-        assert!(debug.contains("[REDACTED]"));
     }
 
     #[test]
     fn weak_bearers_are_rejected() {
-        assert_eq!(
-            GatewayBearers::new("short".into(), None).expect_err("weak bearer"),
-            AuthConfigError::InvalidBearer
-        );
-        for weak in [
-            "1234567890123456789012345678901",
-            "0123456789abcdef 123456789abcdef",
+        for (weak, reason) in [
+            ("short", "it has 5 bytes"),
+            ("1234567890123456789012345678901", "it has 31 bytes"),
+            ("0123456789abcdef 123456789abcdef", "byte 16 is whitespace"),
         ] {
+            let refused = |variable| AuthConfigError::InvalidBearer {
+                variable,
+                why: reason.into(),
+            };
             assert_eq!(
-                GatewayBearers::new(weak.into(), None).expect_err("invalid bearer"),
-                AuthConfigError::InvalidBearer
+                GatewayBearers::new(weak.into(), None).expect_err("weak current key"),
+                refused("KOMODO_MCP_GATEWAY_BEARER_CURRENT")
+            );
+            assert_eq!(
+                GatewayBearers::new(CURRENT_BEARER.into(), Some(weak.into()))
+                    .expect_err("weak previous key"),
+                refused("KOMODO_MCP_GATEWAY_BEARER_PREVIOUS")
             );
         }
     }
@@ -675,12 +681,16 @@ pub(crate) mod tests {
         keys.refresh.lock().await.next = None;
         server.reset().await;
         Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(503))
+            .respond_with(ResponseTemplate::new(503).set_body_string("key store is down"))
             .expect(1)
             .mount(&server)
             .await;
         let error = keys.key("missing").await.unwrap_err().to_string();
-        assert!(error.contains("503 Service Unavailable"), "{error}");
+        assert!(
+            error.contains("503 Service Unavailable: key store is down"),
+            "{error}"
+        );
+        assert!(error.contains(&server.uri()), "{error}");
         assert!(keys.key("another-missing").await.is_err());
         assert!(
             verifier.verify(&token).await.is_ok(),

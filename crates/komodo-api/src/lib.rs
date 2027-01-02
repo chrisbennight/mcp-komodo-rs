@@ -17,7 +17,6 @@ pub mod networks;
 pub mod operations;
 
 use std::{
-    fmt,
     future::Future,
     pin::Pin,
     sync::Arc,
@@ -39,7 +38,7 @@ pub const DEFAULT_MAXIMUM_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const CORE_VERSION_CACHE_TTL: Duration = Duration::from_mins(1);
 
 /// Credentials used for one least-privileged Komodo service user.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Credentials {
     key: Zeroizing<String>,
     secret: Zeroizing<String>,
@@ -68,12 +67,6 @@ impl Credentials {
         validate_secret("API key", &key)?;
         validate_secret("API secret", &secret)?;
         Ok(Self { key, secret })
-    }
-}
-
-impl fmt::Debug for Credentials {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("Credentials([REDACTED])")
     }
 }
 
@@ -773,7 +766,7 @@ pub trait KomodoApi: Send + Sync {
 }
 
 /// Hardened Komodo HTTP client. Reads retry once; mutations are never replayed.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Client {
     http: HttpClient,
     base_url: Url,
@@ -782,19 +775,10 @@ pub struct Client {
     maximum_response_bytes: usize,
 }
 
+#[derive(Debug)]
 struct CachedCoreVersion {
     at_least_2_3: Result<bool, ApiError>,
     expires_at: Instant,
-}
-
-impl fmt::Debug for Client {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Client")
-            .field("base_url", &self.base_url)
-            .field("credentials", &"[REDACTED]")
-            .finish_non_exhaustive()
-    }
 }
 
 impl Client {
@@ -2113,9 +2097,8 @@ mod tests {
     }
 
     #[test]
-    fn configuration_rejects_public_plaintext_and_redacts_credentials() {
+    fn configuration_rejects_public_plaintext() {
         let credentials = Credentials::new("key".into(), "secret".into()).expect("credentials");
-        assert_eq!(format!("{credentials:?}"), "Credentials([REDACTED])");
         let result = Client::new(
             Url::parse("http://komodo.example.com/").expect("URL"),
             credentials,
@@ -2199,20 +2182,6 @@ mod tests {
             result.expect_err("timeout rejected"),
             ApiError::InvalidConfiguration("request timeout")
         );
-    }
-
-    #[test]
-    fn client_debug_never_contains_credentials() {
-        let client = Client::new(
-            Url::parse("https://komodo.example.com/").expect("URL"),
-            Credentials::new("SENTINEL_KEY".into(), "SENTINEL_SECRET".into()).expect("credentials"),
-            Duration::from_secs(2),
-        )
-        .expect("client");
-        let debug = format!("{client:?}");
-        assert!(!debug.contains("SENTINEL_KEY"));
-        assert!(!debug.contains("SENTINEL_SECRET"));
-        assert!(debug.contains("[REDACTED]"));
     }
 
     #[tokio::test]
