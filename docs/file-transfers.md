@@ -129,7 +129,7 @@ To download a credential file, such as a webhook token or an original
 configuration, pass the `file` value from the tool result to
 `prepare_download`. Until then, the credential stays in this server's memory.
 Each credential file can be prepared only once; repeat the read to get another
-link. The result does not include a size or hash.
+link. The result includes the size, but no hash.
 
 Links expire after two minutes and work for anyone who has them. Files belong
 to the verified caller and cannot be used by another caller. Because the server

@@ -44,16 +44,11 @@ const TEXT_ARGUMENTS: [(&str, Option<&str>, &str); 5] = [
     ("stacks_commands_write", Some("post_deploy"), "command"),
 ];
 
+#[derive(Debug)]
 pub struct Storage {
     bucket: Bucket,
     credentials: Credentials,
     client: reqwest::Client,
-}
-
-impl std::fmt::Debug for Storage {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("Storage").finish_non_exhaustive()
-    }
 }
 
 #[derive(Deserialize)]
@@ -107,18 +102,18 @@ fn storage_failed(action: &str, reason: &str) -> ErrorData {
     ErrorData::internal_error(message, None)
 }
 
-/// The signed link in a request error would give access to the file.
-fn unreachable(action: &str, error: reqwest::Error) -> ErrorData {
-    storage_failed(action, &causes(&error.without_url()))
+fn unreachable(action: &str, error: &reqwest::Error) -> ErrorData {
+    storage_failed(action, &causes(error))
 }
 
 async fn refused(action: &str, response: reqwest::Response) -> ErrorData {
     let status = response.status();
+    let url = response.url().clone();
     let body = match response.text().await {
         Ok(body) => body,
-        Err(error) => causes(&error.without_url()),
+        Err(error) => causes(&error),
     };
-    storage_failed(action, &format!("HTTP {status}: {body}"))
+    storage_failed(action, &format!("{url} answered HTTP {status}: {body}"))
 }
 
 fn owner_key(owner: &str, direction: &str, id: &str) -> String {
@@ -149,8 +144,9 @@ impl Storage {
         if endpoint.scheme() != "https" && !local {
             return Err("endpoint must use HTTPS".into());
         }
-        let key: StorageKey = serde_json::from_str(key)
-            .map_err(|_| "credentials must be JSON with accessKeyId and secretAccessKey")?;
+        let key: StorageKey = serde_json::from_str(key).map_err(|error| {
+            format!("credentials must be JSON with accessKeyId and secretAccessKey: {error}")
+        })?;
         Ok(Self {
             bucket: Bucket::new(endpoint, UrlStyle::Path, bucket, region)
                 .map_err(|error| format!("endpoint or bucket is not usable: {error}"))?,
@@ -176,7 +172,7 @@ impl Storage {
             .body(bytes)
             .send()
             .await
-            .map_err(|error| unreachable("upload", error))?;
+            .map_err(|error| unreachable("upload", &error))?;
         if !response.status().is_success() {
             return Err(refused("upload", response).await);
         }
@@ -214,8 +210,7 @@ impl Storage {
         }))
     }
 
-    /// Hand over one waiting credential file. The size is left out because it
-    /// describes a secret.
+    /// Hand over one waiting credential file.
     async fn prepare_download(
         &self,
         owner: &str,
@@ -227,8 +222,7 @@ impl Storage {
         let key = owner_key(owner, "outputs", &crate::files::random_id()?);
         self.put(&key, "application/octet-stream", claimed.bytes.clone())
             .await?;
-        let mut file = claimed.delivered();
-        file.size = None;
+        let file = claimed.delivered();
         Ok(json!({"file": file, "download": self.download(&key)}))
     }
 
@@ -269,7 +263,7 @@ impl Storage {
             .get(url)
             .send()
             .await
-            .map_err(|error| unreachable("download", error))?;
+            .map_err(|error| unreachable("download", &error))?;
         match response.status() {
             reqwest::StatusCode::OK => {}
             _ => return Err(refused("download", response).await),
@@ -278,7 +272,7 @@ impl Storage {
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|error| unreachable("download", error))?
+            .map_err(|error| unreachable("download", &error))?
         {
             if bytes.len() + chunk.len() > MAX_FILE_BYTES {
                 return Err(ErrorData::invalid_params(

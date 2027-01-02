@@ -44,9 +44,9 @@ Annotations are security-relevant claims and disappearance or drift must fail
 closed at the gateway.
 
 Secret and sensitive values may cross the MCP response boundary only for an
-explicitly authorized capability. This server never logs its own keys or puts
-them in an error. It does not filter other log or error content, so logs can
-contain request data and Komodo's answers; restrict who can read them. Komodo Core may retain
+explicitly authorized capability. This server does not filter log or error
+content, so both can contain request data, signed file links, and Komodo's
+answers; restrict who can read the logs. Komodo Core may retain
 values submitted through its own API in traces or operation history; tools that
 send such values must disclose that upstream limitation before approval.
 

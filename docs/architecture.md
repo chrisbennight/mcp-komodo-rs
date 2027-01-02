@@ -63,8 +63,7 @@ container's environment.
 
 Literal password and token values use [native file transfer](file-transfers.md)
 outside model context in both directions. Tool arguments and results contain
-file metadata rather than credential bytes. The server
-never logs its own keys or returns them in an error. An inherited Core secret is reported as
+file metadata rather than credential bytes. An inherited Core secret is reported as
 unavailable because the existing Komodo API does not expose its effective
 value; the MCP server does not bypass Komodo through Infisical or direct
 control-plane access.

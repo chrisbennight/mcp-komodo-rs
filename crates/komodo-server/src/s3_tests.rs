@@ -470,7 +470,7 @@ async fn a_credential_file_reaches_storage_only_when_its_owner_asks() {
         .call("person", "prepare_download", request.clone())
         .await;
     let prepared = &prepared["result"]["structuredContent"];
-    assert!(prepared["file"].get("size").is_none());
+    assert_eq!(prepared["file"]["size"], "fixture-read-token".len());
     assert!(prepared["file"].get("sha256").is_none());
     assert_eq!(fetch(&prepared["download"]).await, "fixture-read-token");
     let repeated = fixture.call("person", "prepare_download", request).await;
@@ -478,7 +478,7 @@ async fn a_credential_file_reaches_storage_only_when_its_owner_asks() {
 }
 
 #[tokio::test]
-async fn storage_failures_do_not_reveal_links() {
+async fn storage_failures_name_the_address_and_cause() {
     // Nothing listens on the discard port.
     let fixture = S3Fixture::with_endpoint("http://127.0.0.1:9", Objects::default()).await;
     fixture
@@ -499,8 +499,29 @@ async fn storage_failures_do_not_reveal_links() {
         let failed = fixture.call("person", tool, arguments).await;
         let error = failed["error"].to_string();
         assert!(error.contains("file storage"), "{error}");
-        assert!(!error.contains("X-Amz") && !error.contains("127.0.0.1"));
+        assert!(error.contains("http://127.0.0.1:9/"), "{error}");
+        assert!(error.contains("Connection refused"), "{error}");
     }
+}
+
+#[tokio::test]
+async fn a_storage_refusal_names_the_address_and_status() {
+    let fixture = S3Fixture::new().await;
+    // Prepared but never uploaded, so storage has no such object.
+    let prepared = fixture.call("person", "prepare_upload", json!({})).await;
+    let content = &prepared["result"]["structuredContent"];
+    let address = content["upload"]["url"].as_str().unwrap();
+    let object = address.split('?').next().unwrap();
+    let refused = fixture
+        .call(
+            "person",
+            "stacks_compose_write",
+            json!({"selector":"stack","contents_file":content["file"]}),
+        )
+        .await;
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(message.contains(object), "{message}");
+    assert!(message.contains("HTTP 404"), "{message}");
 }
 
 #[tokio::test]
